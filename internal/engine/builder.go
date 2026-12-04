@@ -813,6 +813,10 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 		})
 	}
 
+	mhFallbackDNS := []string{p.ProxyDNS}
+	if len(nodes) == 0 {
+		mhFallbackDNS = []string{p.DirectDNS}
+	}
 	mhRuleProviders, mhRules := buildMihomoRulesAndProviders(p, seenGroup, enabledGroup)
 	cfg := map[string]any{
 		"mixed-port":          p.MixedPort,
@@ -832,7 +836,7 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 			"enable":        true,
 			"enhanced-mode": "fake-ip",
 			"nameserver":    []string{p.DirectDNS},
-			"fallback":      []string{p.ProxyDNS},
+			"fallback":      mhFallbackDNS,
 			"fallback-filter": map[string]any{
 				"geoip": false,
 			},
