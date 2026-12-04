@@ -1,16 +1,25 @@
 #!/bin/sh
 # Jbox 一键安装脚本 (Debian / Ubuntu x86_64)
-# 用法:
-#   私有仓库: curl -fsSL -H "Authorization: Bearer <TOKEN>" https://raw.githubusercontent.com/jerryfang527/j-box/main/install.sh | GH_TOKEN=<TOKEN> sh
-#   公开仓库: curl -fsSL https://raw.githubusercontent.com/jerryfang527/j-box/main/install.sh | sh
+# 直接访问 GitHub:
+#   curl -fsSL https://raw.githubusercontent.com/jerryfang527/j-box/main/install.sh | sh
+# 国内/无法直连 GitHub (加前缀代理，例如 https://ghfast.top/ 或 https://gh-proxy.com/):
+#   curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jerryfang527/j-box/main/install.sh | GH_PROXY=https://ghfast.top/ sh
 set -e
 
 REPO="${JBOX_REPO:-jerryfang527/j-box}"
-VERSION="${JBOX_VERSION:-latest}"
+VERSION="${JBOX_VERSION:-v1.0.0}"
 JBOX_ROOT="${JBOX_ROOT:-/opt/jbox}"
 DEFAULT_PORT="${PORT:-3036}"
 TARBALL="${JBOX_TARBALL:-}"
-TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+GH_PROXY="${GH_PROXY:-}"
+
+# 规范化代理前缀（确保末尾带 /）
+if [ -n "$GH_PROXY" ]; then
+  case "$GH_PROXY" in
+    */) ;;
+    *) GH_PROXY="${GH_PROXY}/" ;;
+  esac
+fi
 
 echo "[jbox] 开始预检..."
 ARCH="$(uname -m)"
@@ -53,37 +62,26 @@ if [ -t 0 ] && [ -z "${PORT:-}" ]; then
 fi
 
 if [ -z "$TARBALL" ]; then
-  TARBALL="/tmp/jbox-${ARCH_TAG}.tar.gz"
+  TARBALL="/tmp/jbox-${VERSION}-${ARCH_TAG}.tar.gz"
   if [ -n "${JBOX_URL:-}" ]; then
-    echo "[jbox] 正在下载安装包: $JBOX_URL"
-    if [ -n "$TOKEN" ]; then
-      curl -fsSL -H "Authorization: Bearer $TOKEN" -o "$TARBALL" "$JBOX_URL"
-    else
-      curl -fsSL -o "$TARBALL" "$JBOX_URL"
-    fi
+    DL_URL="${GH_PROXY}${JBOX_URL}"
+    echo "[jbox] 正在下载安装包: $DL_URL"
+    curl -fsSL -o "$TARBALL" "$DL_URL"
   else
-    if [ "$VERSION" = "latest" ]; then
-      API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+    RAW_DL="https://github.com/${REPO}/releases/download/${VERSION}/jbox-${VERSION}-${ARCH_TAG}.tar.gz"
+    if [ -n "$GH_PROXY" ]; then
+      DL_URL="${GH_PROXY}${RAW_DL}"
+      echo "[jbox] 正在通过代理下载安装包: $DL_URL"
+      curl -fsSL -o "$TARBALL" "$DL_URL"
     else
-      API_URL="https://api.github.com/repos/${REPO}/releases/tags/${VERSION}"
-    fi
-    echo "[jbox] 正在获取 ${REPO} (${VERSION}) 发布信息..."
-    if [ -n "$TOKEN" ]; then
-      REL_JSON="$(curl -fsSL -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" "$API_URL")"
-    else
-      REL_JSON="$(curl -fsSL -H "Accept: application/vnd.github+json" "$API_URL")"
-    fi
-    ASSET_URL="$(printf '%s' "$REL_JSON" | tr ',' '\n' | grep '"url":' | grep '/releases/assets/' | head -n1 | sed 's/.*"url":[[:space:]]*"\([^"]*\)".*/\1/')"
-    BROWSER_URL="$(printf '%s' "$REL_JSON" | tr ',' '\n' | grep '"browser_download_url":' | grep "${ARCH_TAG}\.tar\.gz" | head -n1 | sed 's/.*"browser_download_url":[[:space:]]*"\([^"]*\)".*/\1/')"
-    if [ -n "$TOKEN" ] && [ -n "$ASSET_URL" ]; then
-      echo "[jbox] 正在通过 GitHub Release API 下载安装包..."
-      curl -fsSL -H "Authorization: Bearer $TOKEN" -H "Accept: application/octet-stream" -o "$TARBALL" "$ASSET_URL"
-    elif [ -n "$BROWSER_URL" ]; then
-      echo "[jbox] 正在下载安装包: $BROWSER_URL"
-      curl -fsSL -o "$TARBALL" "$BROWSER_URL"
-    else
-      echo "[jbox] 未找到 ${ARCH_TAG} 安装包资源，请确认 Release 已上传或传入 JBOX_URL / JBOX_TARBALL" >&2
-      exit 1
+      echo "[jbox] 正在下载安装包: $RAW_DL"
+      if ! curl -fsSL --connect-timeout 10 -o "$TARBALL" "$RAW_DL"; then
+        echo "[jbox] 直连 GitHub 失败，尝试使用代理前缀 https://ghfast.top/ ..."
+        if ! curl -fsSL -o "$TARBALL" "https://ghfast.top/${RAW_DL}"; then
+          echo "[jbox] 尝试备用代理前缀 https://gh-proxy.com/ ..."
+          curl -fsSL -o "$TARBALL" "https://gh-proxy.com/${RAW_DL}"
+        fi
+      fi
     fi
   fi
 fi
