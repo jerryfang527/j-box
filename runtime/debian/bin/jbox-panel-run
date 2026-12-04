@@ -12,7 +12,10 @@ fi
 mkdir -p "$DATA"
 
 # 命令行 jbox(看面板密码 / 检查升级):Debian 放 /usr/local/bin,每次启动补一次软链接,不覆盖别人的真文件
-if [ -f "$JBOX_ROOT/openwrt/bin/jbox" ] && { [ ! -e /usr/local/bin/jbox ] || [ -L /usr/local/bin/jbox ]; }; then
+if [ -f "$JBOX_ROOT/debian/bin/jbox" ] && { [ ! -e /usr/local/bin/jbox ] || [ -L /usr/local/bin/jbox ]; }; then
+	chmod +x "$JBOX_ROOT/debian/bin/jbox" 2>/dev/null
+	ln -sf "$JBOX_ROOT/debian/bin/jbox" /usr/local/bin/jbox 2>/dev/null
+elif [ -f "$JBOX_ROOT/openwrt/bin/jbox" ] && { [ ! -e /usr/local/bin/jbox ] || [ -L /usr/local/bin/jbox ]; }; then
 	chmod +x "$JBOX_ROOT/openwrt/bin/jbox" 2>/dev/null
 	ln -sf "$JBOX_ROOT/openwrt/bin/jbox" /usr/local/bin/jbox 2>/dev/null
 fi
