@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	kvPasswordHash = "__internal_auth_password_hash"
-	kvSessionKey   = "__internal_auth_session_key"
-	cookieName     = "jbox_session"
+	kvPasswordHash  = "__internal_auth_password_hash"
+	kvPasswordPlain = "__internal_auth_password_plain"
+	kvSessionKey    = "__internal_auth_session_key"
+	cookieName      = "jbox_session"
 )
 
 // Manager handles panel authentication and session cookies.
@@ -181,6 +182,7 @@ func (m *Manager) HandleSetup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"code": "INTERNAL_ERROR", "message": err.Error()})
 		return
 	}
+	_ = m.store.SetKV(kvPasswordPlain, req.Password)
 	m.setSessionCookie(w)
 	writeJSON(w, http.StatusOK, StatusResponse{Enabled: true, Authenticated: true, PasswordSet: true})
 }
@@ -212,6 +214,9 @@ func (m *Manager) HandleLogin(w http.ResponseWriter, r *http.Request) {
 			"message": "Invalid access password",
 		})
 		return
+	}
+	if _, ok, _ := m.store.GetKV(kvPasswordPlain); !ok {
+		_ = m.store.SetKV(kvPasswordPlain, req.Password)
 	}
 	m.setSessionCookie(w)
 	writeJSON(w, http.StatusOK, StatusResponse{Enabled: true, Authenticated: true, PasswordSet: true})
@@ -260,8 +265,38 @@ func (m *Manager) HandleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"code": "INTERNAL_ERROR", "message": err.Error()})
 		return
 	}
+	_ = m.store.SetKV(kvPasswordPlain, req.NewPassword)
 	m.setSessionCookie(w)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// GetPlainPassword returns the locally stored panel password for root CLI recovery.
+func (m *Manager) GetPlainPassword() (string, bool) {
+	if _, set := m.passwordHash(); !set {
+		return "", false
+	}
+	val, ok, err := m.store.GetKV(kvPasswordPlain)
+	if err != nil || !ok || val == "" {
+		return "(已设置，需在面板登录一次后可明文查看)", true
+	}
+	return val, true
+}
+
+// ResetPassword resets or clears the panel password.
+func (m *Manager) ResetPassword(newPassword string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if newPassword == "" {
+		_ = m.store.DeleteKV(kvPasswordHash)
+		_ = m.store.DeleteKV(kvPasswordPlain)
+		return nil
+	}
+	salt := make([]byte, 16)
+	_, _ = rand.Read(salt)
+	if err := m.store.SetKV(kvPasswordHash, hashPassword(hex.EncodeToString(salt), newPassword)); err != nil {
+		return err
+	}
+	return m.store.SetKV(kvPasswordPlain, newPassword)
 }
 
 func (m *Manager) setSessionCookie(w http.ResponseWriter) {

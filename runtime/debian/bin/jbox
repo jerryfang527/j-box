@@ -1,0 +1,194 @@
+#!/bin/sh
+# Jbox 命令行管理工具 (/usr/local/bin/jbox)
+set -e
+
+JBOX_ROOT="${JBOX_ROOT:-/opt/jbox}"
+REPO="${JBOX_REPO:-jerryfang527/j-box}"
+
+get_port() {
+  if [ -f "$JBOX_ROOT/data/panel-port" ]; then
+    tr -d '[:space:]' < "$JBOX_ROOT/data/panel-port"
+  else
+    echo "3036"
+  fi
+}
+
+get_host_ip() {
+  ip_addr="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1)"
+  [ -n "$ip_addr" ] || ip_addr="127.0.0.1"
+  echo "$ip_addr"
+}
+
+get_password() {
+  if [ -x "$JBOX_ROOT/bin/jbox-panel" ]; then
+    JBOX_ROOT="$JBOX_ROOT" "$JBOX_ROOT/bin/jbox-panel" password 2>/dev/null || echo "(读取失败)"
+  else
+    echo "(未找到 jbox-panel)"
+  fi
+}
+
+show_info() {
+  port="$(get_port)"
+  ip_addr="$(get_host_ip)"
+  pw="$(get_password)"
+  echo ""
+  echo "  面板地址: http://${ip_addr}:${port}"
+  echo "  当前端口: ${port}"
+  echo "  当前密码: ${pw}"
+  echo "  服务状态: 面板=$(systemctl is-active jbox-panel 2>/dev/null || echo unknown) 内核=$(systemctl is-active jbox 2>/dev/null || echo unknown)"
+  echo ""
+}
+
+check_port_free() {
+  p="$1"
+  case "$p" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ "$p" -ge 1 ] && [ "$p" -le 65535 ] || return 1
+  if command -v ss >/dev/null 2>&1; then
+    ss -tln 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${p}$" && return 2
+  fi
+  return 0
+}
+
+change_port() {
+  new_port="$1"
+  cur_port="$(get_port)"
+  if [ -z "$new_port" ]; then
+    printf "当前端口 %s，请输入新端口 [1-65535]: " "$cur_port"
+    read -r new_port || return 0
+  fi
+  [ -n "$new_port" ] || return 0
+  if ! check_port_free "$new_port"; then
+    rc=$?
+    if [ "$rc" -eq 2 ] && [ "$new_port" != "$cur_port" ]; then
+      echo "[jbox] 端口 $new_port 已被占用，请更换端口" >&2
+      return 1
+    elif [ "$rc" -eq 1 ]; then
+      echo "[jbox] 无效端口: $new_port" >&2
+      return 1
+    fi
+  fi
+  mkdir -p "$JBOX_ROOT/data"
+  echo "$new_port" > "$JBOX_ROOT/data/panel-port"
+  systemctl restart jbox-panel
+  echo "[jbox] 面板端口已修改为 $new_port，新地址: http://$(get_host_ip):${new_port}"
+}
+
+do_restart() {
+  echo "[jbox] 正在重启服务..."
+  systemctl restart jbox-panel
+  if systemctl is-active --quiet jbox 2>/dev/null || [ -f "$JBOX_ROOT/etc/router-kernel" ]; then
+    systemctl restart jbox >/dev/null 2>&1 || true
+  fi
+  echo "[jbox] 服务已重启 (面板=$(systemctl is-active jbox-panel 2>/dev/null), 内核=$(systemctl is-active jbox 2>/dev/null))"
+}
+
+do_stop() {
+  echo "[jbox] 正在停止内核与面板服务..."
+  systemctl stop jbox >/dev/null 2>&1 || true
+  systemctl stop jbox-panel >/dev/null 2>&1 || true
+  echo "[jbox] 已停止（网络已恢复直连）"
+}
+
+do_update() {
+  echo "[jbox] 正在从 GitHub 获取最新安装脚本进行升级..."
+  PORT="$(get_port)"
+  export PORT
+  if curl -fsSL --connect-timeout 8 "https://raw.githubusercontent.com/${REPO}/main/install.sh" | sh -s -- --port "$PORT"; then
+    return 0
+  fi
+  for mirror in "https://ghfast.top/" "https://gh-proxy.com/" "https://gh.llkk.cc/"; do
+    echo "[jbox] 尝试镜像: ${mirror}..."
+    if curl -fsSL --connect-timeout 10 "${mirror}https://raw.githubusercontent.com/${REPO}/main/install.sh" | GH_PROXY="$mirror" sh -s -- --port "$PORT"; then
+      return 0
+    fi
+  done
+  echo "[jbox] 自动升级失败，请检查网络连接" >&2
+  return 1
+}
+
+do_uninstall() {
+  printf "确认彻底卸载 Jbox 并删除 %s？[y/N]: " "$JBOX_ROOT"
+  read -r ans || true
+  case "$ans" in
+    y|Y|yes|YES)
+      systemctl stop jbox >/dev/null 2>&1 || true
+      systemctl stop jbox-panel >/dev/null 2>&1 || true
+      systemctl disable jbox >/dev/null 2>&1 || true
+      systemctl disable jbox-panel >/dev/null 2>&1 || true
+      rm -f /etc/systemd/system/jbox.service /etc/systemd/system/jbox-panel.service /usr/local/bin/jbox
+      systemctl daemon-reload
+      if command -v nft >/dev/null 2>&1; then
+        nft delete table inet jbox >/dev/null 2>&1 || true
+        nft delete table inet sing-box >/dev/null 2>&1 || true
+        nft delete table inet mihomo >/dev/null 2>&1 || true
+      fi
+      rm -rf "$JBOX_ROOT"
+      echo "[jbox] 已卸载完成"
+      exit 0
+      ;;
+    *)
+      echo "[jbox] 已取消卸载"
+      ;;
+  esac
+}
+
+case "${1:-}" in
+  password)
+    show_info
+    exit 0
+    ;;
+  port)
+    if [ -n "${2:-}" ]; then
+      change_port "$2"
+    else
+      echo "当前面板端口: $(get_port)"
+    fi
+    exit 0
+    ;;
+  status)
+    show_info
+    exit 0
+    ;;
+  restart)
+    do_restart
+    exit 0
+    ;;
+  stop)
+    do_stop
+    exit 0
+    ;;
+  update)
+    do_update
+    exit 0
+    ;;
+  uninstall)
+    do_uninstall
+    exit 0
+    ;;
+esac
+
+while true; do
+  echo ""
+  echo "Jbox 管理菜单 (端口 $(get_port))"
+  echo "  1) 当前面板地址与密码"
+  echo "  2) 启动 / 重启服务"
+  echo "  3) 停止服务（恢复直连）"
+  echo "  4) 修改面板端口"
+  echo "  5) 自动升级"
+  echo "  6) 卸载 Jbox"
+  echo "  0) 退出"
+  printf "请选择 [0-6]: "
+  read -r choice || exit 0
+  case "$choice" in
+    1) show_info ;;
+    2) do_restart ;;
+    3) do_stop ;;
+    4) change_port "" ;;
+    5) do_update ;;
+    6) do_uninstall ;;
+    0|q|Q) exit 0 ;;
+    *) echo "无效选择: $choice" ;;
+  esac
+done

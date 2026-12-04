@@ -15,8 +15,9 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] != "serve" {
-		log.Fatalf("unknown subcommand %q (usage: jbox-panel serve)", os.Args[1])
+	subcmd := "serve"
+	if len(os.Args) > 1 {
+		subcmd = os.Args[1]
 	}
 
 	rootDir := envOr("JBOX_ROOT", "/opt/jbox")
@@ -46,6 +47,34 @@ func main() {
 	authMgr, err := auth.NewManager(store)
 	if err != nil {
 		log.Fatalf("init auth: %v", err)
+	}
+
+	switch subcmd {
+	case "serve":
+	case "password":
+		pw, set := authMgr.GetPlainPassword()
+		if !set {
+			fmt.Println("(未设置，请打开面板设置初始密码)")
+		} else {
+			fmt.Println(pw)
+		}
+		return
+	case "reset-password":
+		newPW := ""
+		if len(os.Args) > 2 {
+			newPW = os.Args[2]
+		}
+		if err := authMgr.ResetPassword(newPW); err != nil {
+			log.Fatalf("reset password: %v", err)
+		}
+		if newPW == "" {
+			fmt.Println("面板密码已清除，下次打开面板可重新设置")
+		} else {
+			fmt.Println("面板密码已重置")
+		}
+		return
+	default:
+		log.Fatalf("unknown subcommand %q (usage: jbox-panel [serve|password|reset-password])", subcmd)
 	}
 
 	handler := server.New(server.Dependencies{

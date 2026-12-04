@@ -14,7 +14,7 @@ systemctl stop jbox-panel >/dev/null 2>&1 || true
 systemctl disable jbox >/dev/null 2>&1 || true
 systemctl disable jbox-panel >/dev/null 2>&1 || true
 
-rm -f /etc/systemd/system/jbox.service /etc/systemd/system/jbox-panel.service
+rm -f /etc/systemd/system/jbox.service /etc/systemd/system/jbox-panel.service /usr/local/bin/jbox
 systemctl daemon-reload
 
 if command -v nft >/dev/null 2>&1; then
