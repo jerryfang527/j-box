@@ -90,9 +90,10 @@ if ! command -v curl >/dev/null 2>&1 || ! command -v nft >/dev/null 2>&1 || ! co
   if command -v apt-get >/dev/null 2>&1; then
     systemctl stop jbox >/dev/null 2>&1 || true
     echo "[jbox] 正在检查并补齐系统依赖 (curl ca-certificates nftables iproute2)..."
-    DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::http::Timeout=15 update -qq >/dev/null 2>&1 || \
+    _apt_opts="-o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1"
+    DEBIAN_FRONTEND=noninteractive apt-get $_apt_opts update -qq >/dev/null 2>&1 || \
       echo "[jbox] 警告: apt-get update 失败(软件源不通?), 仍尝试安装..."
-    if DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates nftables iproute2 >/dev/null 2>&1; then
+    if DEBIAN_FRONTEND=noninteractive apt-get $_apt_opts install -y -qq curl ca-certificates nftables iproute2 >/dev/null 2>&1; then
       echo "[jbox] 系统依赖已补齐。"
     else
       echo "[jbox] 警告: 部分依赖安装失败，继续尝试安装..."
