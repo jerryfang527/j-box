@@ -589,6 +589,11 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 		sbFinal = "direct"
 	}
 
+	dnsFinal := "proxy-dns"
+	if len(supportedNodes) == 0 {
+		dnsFinal = "direct-dns"
+	}
+
 	cfg := map[string]any{
 		"log": map[string]any{"level": "info", "timestamp": true},
 		"dns": map[string]any{
@@ -599,7 +604,7 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 			"rules": []map[string]any{
 				{"rule_set": []string{"geosite-cn"}, "server": "direct-dns"},
 			},
-			"final": "proxy-dns",
+			"final": dnsFinal,
 		},
 		"inbounds":  inbounds,
 		"outbounds": allOutbounds,
