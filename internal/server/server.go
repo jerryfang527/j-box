@@ -34,6 +34,7 @@ func New(deps Dependencies) http.Handler {
 		return p.ControllerAddr, p.ControllerSec
 	}
 	kernelMgr := kernel.NewManager(deps.RootDir, deps.Platform, deps.Store, cfgSvc)
+	_ = kernelMgr.EnsureConfig()
 	ctrlProxy := proxy.NewController(cfgSvc)
 	probeMgr := probe.NewManager(deps.Store, ctrlCfg)
 	ctrlProxy.OnDelayMeasured = probeMgr.RecordExternalDelays

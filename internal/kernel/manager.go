@@ -304,6 +304,19 @@ func (m *Manager) HandleServiceCoreAction(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "action": action, "output": out})
 }
 
+// EnsureConfig generates the initial kernel config file if missing.
+func (m *Manager) EnsureConfig() error {
+	profile := m.cfgSvc.GetProfile()
+	cfgName := "sing-box.json"
+	if profile.Kernel == "mihomo" {
+		cfgName = "mihomo.yaml"
+	}
+	if _, err := os.Stat(filepath.Join(m.rootDir, "etc", cfgName)); err == nil {
+		return nil
+	}
+	return m.writeKernelConfig(profile)
+}
+
 func (m *Manager) writeKernelConfig(profile engine.Profile) error {
 	nodes, err := m.store.ListNodes(true)
 	if err != nil {

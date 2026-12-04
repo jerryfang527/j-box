@@ -175,6 +175,7 @@ if ! systemctl is-active --quiet jbox-panel; then
   echo "[jbox] 面板启动失败，请查看: journalctl -u jbox-panel -n 30" >&2
   exit 1
 fi
+systemctl restart jbox >/dev/null 2>&1 || true
 
 HOST_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1)"
 [ -n "$HOST_IP" ] || HOST_IP="127.0.0.1"
