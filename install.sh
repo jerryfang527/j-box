@@ -9,7 +9,7 @@
 set -e
 
 REPO="${JBOX_REPO:-jerryfang527/j-box}"
-VERSION="${JBOX_VERSION:-v1.0.0}"
+VERSION="${JBOX_VERSION:-v1.0.1}"
 JBOX_ROOT="${JBOX_ROOT:-/opt/jbox}"
 DEFAULT_PORT="${PORT:-3036}"
 TARBALL="${JBOX_TARBALL:-}"
@@ -153,6 +153,7 @@ chmod +x "$JBOX_ROOT"/bin/* \
   "$JBOX_ROOT"/openwrt/initd/* 2>/dev/null || true
 
 if [ -x "$JBOX_ROOT/debian/bin/jbox" ]; then
+  rm -f /usr/local/bin/jbox
   ln -sf "$JBOX_ROOT/debian/bin/jbox" /usr/local/bin/jbox
   chmod +x /usr/local/bin/jbox
 fi
