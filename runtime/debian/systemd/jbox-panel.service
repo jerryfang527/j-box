@@ -1,0 +1,18 @@
+# Jbox 面板(Debian / Ubuntu)。对应 OpenWrt 的 /etc/init.d/jbox-panel:procd 的 respawn 3600 5 0(不限次数)
+# 换成 Restart=always 且不限流;端口 / 堆上限在 debian/bin/jbox-panel-run 里算。PATH 最前面是 logread 替身所在目录
+[Unit]
+Description=Jbox panel
+Documentation=https://github.com/liandu2024/Jbox
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/opt/jbox/debian/bin/jbox-panel-run
+WorkingDirectory=/opt/jbox
+Restart=always
+RestartSec=3
+Environment=PATH=/opt/jbox/debian/shim:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+[Install]
+WantedBy=multi-user.target

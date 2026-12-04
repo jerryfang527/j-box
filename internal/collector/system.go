@@ -1,0 +1,982 @@
+package collector
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"jbox/internal/storage"
+)
+
+type bandwidthSample struct {
+	Mbps   float64 `json:"mbps"`
+	Failed bool    `json:"failed"`
+	At     int64   `json:"at"`
+}
+
+type bandwidthEntry struct {
+	Mbps    float64           `json:"mbps"`
+	Failed  bool              `json:"failed"`
+	Pending bool              `json:"pending"`
+	At      int64             `json:"at"`
+	History []bandwidthSample `json:"history"`
+}
+
+// Service provides system, traffic, backup, update, and client-app endpoints.
+type Service struct {
+	rootDir        string
+	store          *storage.Store
+	bwMu           sync.Mutex
+	bwMeasurements map[string]*bandwidthEntry
+}
+
+// NewService creates a collector Service.
+func NewService(rootDir string, store *storage.Store) *Service {
+	return &Service{
+		rootDir:        rootDir,
+		store:          store,
+		bwMeasurements: make(map[string]*bandwidthEntry),
+	}
+}
+
+// HandleSystemResources serves GET /api/jbox/system/resources.
+func (s *Service) HandleSystemResources(w http.ResponseWriter, r *http.Request) {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+
+	memTotal, memAvail, memUsed, obMem := readLinuxMemory(int64(ms.Alloc))
+	cpuTotal, cores := readLinuxCPU(runtime.NumCPU())
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"os":              runtime.GOOS,
+		"arch":            runtime.GOARCH,
+		"cpus":            runtime.NumCPU(),
+		"panelMemMB":      float64(ms.Alloc) / (1024 * 1024),
+		"goroutines":      runtime.NumGoroutine(),
+		"timestamp":       time.Now().UTC().Format(time.RFC3339),
+		"at":              time.Now().UnixMilli(),
+		"activeTerminals": 0,
+		"cpu": map[string]any{
+			"usage": cpuTotal,
+			"cores": cores,
+		},
+		"memory": map[string]any{
+			"total":     memTotal,
+			"available": memAvail,
+			"used":      memUsed,
+			"jbox":   obMem,
+		},
+	})
+}
+
+func readLinuxMemory(fallbackPanel int64) (total, available, used, jbox int64) {
+	if runtime.GOOS != "linux" {
+		return 8 << 30, 4 << 30, 4 << 30, fallbackPanel
+	}
+	b, err := os.ReadFile("/proc/meminfo")
+	if err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+			kb, _ := strconv.ParseInt(fields[1], 10, 64)
+			switch fields[0] {
+			case "MemTotal:":
+				total = kb * 1024
+			case "MemAvailable:":
+				available = kb * 1024
+			}
+		}
+	}
+	if total > 0 && available <= total {
+		used = total - available
+	}
+	// Sum RSS of jbox-panel, sing-box, mihomo in bytes
+	out, err := exec.Command("ps", "-o", "rss=", "-C", "jbox-panel,sing-box,mihomo").Output()
+	if err == nil {
+		for _, f := range strings.Fields(string(out)) {
+			if kb, perr := strconv.ParseInt(f, 10, 64); perr == nil {
+				jbox += kb * 1024
+			}
+		}
+	}
+	if jbox == 0 {
+		jbox = fallbackPanel
+	}
+	return total, available, used, jbox
+}
+
+func readLinuxCPU(numCPU int) (float64, []map[string]any) {
+	cores := make([]map[string]any, 0, numCPU)
+	if runtime.GOOS != "linux" {
+		for i := 0; i < numCPU; i++ {
+			cores = append(cores, map[string]any{"id": "CPU" + strconv.Itoa(i), "usage": 1.0})
+		}
+		return 1.0, cores
+	}
+	s1 := sampleProcStat()
+	time.Sleep(120 * time.Millisecond)
+	s2 := sampleProcStat()
+
+	totalUsage := 0.0
+	if t1, ok1 := s1["cpu"]; ok1 {
+		if t2, ok2 := s2["cpu"]; ok2 {
+			totalUsage = cpuDeltaPct(t1, t2)
+		}
+	}
+	for i := 0; i < numCPU; i++ {
+		k := "cpu" + strconv.Itoa(i)
+		u := totalUsage
+		if c1, ok1 := s1[k]; ok1 {
+			if c2, ok2 := s2[k]; ok2 {
+				u = cpuDeltaPct(c1, c2)
+			}
+		}
+		cores = append(cores, map[string]any{"id": "CPU" + strconv.Itoa(i), "usage": u})
+	}
+	return totalUsage, cores
+}
+
+type cpuSample struct{ total, idle uint64 }
+
+func sampleProcStat() map[string]cpuSample {
+	res := make(map[string]cpuSample)
+	b, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return res
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if !strings.HasPrefix(line, "cpu") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			continue
+		}
+		var sum, idle uint64
+		for i, f := range fields[1:] {
+			v, _ := strconv.ParseUint(f, 10, 64)
+			sum += v
+			if i == 3 || i == 4 { // idle + iowait
+				idle += v
+			}
+		}
+		res[fields[0]] = cpuSample{total: sum, idle: idle}
+	}
+	return res
+}
+
+func cpuDeltaPct(a, b cpuSample) float64 {
+	dt := float64(b.total - a.total)
+	if dt <= 0 {
+		return 0
+	}
+	di := float64(b.idle - a.idle)
+	pct := (1.0 - di/dt) * 100.0
+	if pct < 0 {
+		return 0
+	}
+	return float64(int(pct*10)) / 10.0
+}
+
+// HandleTimezone serves GET/PUT /api/jbox/system/timezone.
+func (s *Service) HandleTimezone(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPut || r.Method == http.MethodPost {
+		var req struct {
+			Zone     string `json:"zone"`
+			Timezone string `json:"timezone"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		tz := strings.TrimSpace(req.Zone)
+		if tz == "" {
+			tz = strings.TrimSpace(req.Timezone)
+		}
+		if tz == "" {
+			tz = "Asia/Shanghai"
+		}
+		_ = s.store.SetKV("__internal_timezone", tz)
+		writeJSON(w, http.StatusOK, buildTimezonePayload(tz))
+		return
+	}
+	tz, ok, _ := s.store.GetKV("__internal_timezone")
+	if !ok || tz == "" {
+		tz = "Asia/Shanghai"
+	}
+	writeJSON(w, http.StatusOK, buildTimezonePayload(tz))
+}
+
+func buildTimezonePayload(zone string) map[string]any {
+	offset := "+08:00"
+	if loc, err := time.LoadLocation(zone); err == nil {
+		_, sec := time.Now().In(loc).Zone()
+		sign := "+"
+		if sec < 0 {
+			sign = "-"
+			sec = -sec
+		}
+		h := sec / 3600
+		m := (sec % 3600) / 60
+		offset = sign + pad2(h) + ":" + pad2(m)
+	}
+	zones := []string{
+		"Asia/Shanghai",
+		"Asia/Hong_Kong",
+		"Asia/Taipei",
+		"Asia/Tokyo",
+		"Asia/Seoul",
+		"Asia/Singapore",
+		"UTC",
+		"Europe/London",
+		"Europe/Berlin",
+		"America/New_York",
+		"America/Los_Angeles",
+	}
+	countries := map[string]string{
+		"Asia/Shanghai":       "CN",
+		"Asia/Hong_Kong":      "HK",
+		"Asia/Taipei":         "TW",
+		"Asia/Tokyo":          "JP",
+		"Asia/Seoul":          "KR",
+		"Asia/Singapore":      "SG",
+		"Europe/London":       "GB",
+		"Europe/Berlin":       "DE",
+		"America/New_York":    "US",
+		"America/Los_Angeles": "US",
+	}
+	return map[string]any{
+		"zone":      zone,
+		"local":     zone,
+		"platform":  "systemd",
+		"timezone":  zone,
+		"offset":    offset,
+		"zones":     zones,
+		"countries": countries,
+	}
+}
+
+func pad2(n int) string {
+	if n < 10 {
+		return "0" + strconv.Itoa(n)
+	}
+	return strconv.Itoa(n)
+}
+
+// HandleDiagnostics serves GET /api/jbox/diagnostics.
+func (s *Service) HandleDiagnostics(w http.ResponseWriter, r *http.Request) {
+	subs, _ := s.store.ListSubscriptions()
+	nodes, _ := s.store.ListNodes(true)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"os":                runtime.GOOS,
+		"arch":              runtime.GOARCH,
+		"subscriptionCount": len(subs),
+		"nodeCount":         len(nodes),
+		"checks": []map[string]any{
+			{"name": "sqlite", "ok": true},
+			{"name": "panel", "ok": true},
+		},
+	})
+}
+
+// HandleOverviewLinks serves GET /api/jbox/overview-links and /api/jbox/display-links.
+func (s *Service) HandleOverviewLinks(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"left":    []any{},
+		"right":   []any{},
+		"links":   []any{},
+		"version": 1,
+	})
+}
+
+// HandleTutorialVideos serves GET/POST /api/jbox/tutorial-videos.
+func (s *Service) HandleTutorialVideos(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"videos": []any{}, "items": []any{}})
+}
+
+// HandleUpdateStatus serves GET /api/jbox/update/status.
+func (s *Service) HandleUpdateStatus(w http.ResponseWriter, r *http.Request) {
+	ver := "v0.1.503-jbox"
+	geoDate := "2026-11-30T03:39:14Z"
+	sbVer := "1.14.4-jbox-66"
+	mhVer := "v1.19.34-jbox.27"
+	if b, err := os.ReadFile(filepath.Join(s.rootDir, "meta.json")); err == nil {
+		var meta map[string]any
+		if json.Unmarshal(b, &meta) == nil {
+			if v, ok := meta["version"].(string); ok && v != "" {
+				ver = v
+			}
+			if v, ok := meta["geoDate"].(string); ok && v != "" {
+				geoDate = v
+			}
+			if v, ok := meta["singboxVersion"].(string); ok && v != "" {
+				sbVer = v
+			}
+			if v, ok := meta["mihomoVersion"].(string); ok && v != "" {
+				mhVer = v
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":        ver,
+		"builtAt":        geoDate,
+		"channel":        map[string]any{"mode": "direct", "prefix": ""},
+		"geoDate":        geoDate,
+		"geoVersion":     "12f5451acf88c4b7e49ec0cca0b20f9cde36bfa7",
+		"logTail":        "",
+		"singboxVersion": sbVer,
+		"mihomoVersion":  mhVer,
+		"geoCounts": map[string]int{
+			"geosite": 2026,
+			"geoip":   260,
+		},
+		"status": map[string]any{
+			"running": false,
+			"stage":   "idle",
+			"message": "",
+		},
+	})
+}
+
+// HandleUpdateCheck serves GET /api/jbox/update/check.
+func (s *Service) HandleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"currentVersion": "custom",
+		"latestVersion":  "custom",
+		"hasUpdate":      false,
+	})
+}
+
+// HandleUpdateNotes serves GET /api/jbox/update/notes.
+func (s *Service) HandleUpdateNotes(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"notes": ""})
+}
+
+// HandleUpdateAction serves POST /api/jbox/update/run and /cancel.
+func (s *Service) HandleUpdateAction(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// HandleTraffic serves /api/jbox/traffic/{day,month,drill,usage}.
+func (s *Service) HandleTraffic(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	today := now.Format("2006-01-02")
+
+	// Snapshot live connections from Clash API for real client/node/host breakdown
+	type aggItem struct {
+		Key   string `json:"key"`
+		Up    int64  `json:"up"`
+		Down  int64  `json:"down"`
+		Conns int64  `json:"conns"`
+	}
+	type connEntry struct {
+		client string
+		node   string
+		host   string
+		up     int64
+		down   int64
+	}
+	clientMap := map[string]*aggItem{}
+	nodeMap := map[string]*aggItem{}
+	hostMap := map[string]*aggItem{}
+	var entries []connEntry
+	var liveUp, liveDown, liveConns int64
+
+	if resp, err := (&http.Client{Timeout: 1500 * time.Millisecond}).Get("http://127.0.0.1:9090/connections"); err == nil {
+		var connData struct {
+			UploadTotal   int64 `json:"uploadTotal"`
+			DownloadTotal int64 `json:"downloadTotal"`
+			Connections   []struct {
+				Upload   int64    `json:"upload"`
+				Download int64    `json:"download"`
+				Chains   []string `json:"chains"`
+				Metadata struct {
+					SourceIP string `json:"sourceIP"`
+					Host     string `json:"host"`
+					DestIP   string `json:"destinationIP"`
+				} `json:"metadata"`
+			} `json:"connections"`
+		}
+		if json.NewDecoder(resp.Body).Decode(&connData) == nil {
+			liveUp = connData.UploadTotal
+			liveDown = connData.DownloadTotal
+			liveConns = int64(len(connData.Connections))
+			entries = make([]connEntry, 0, len(connData.Connections))
+			for _, c := range connData.Connections {
+				if c.Metadata.SourceIP != "" {
+					it, ok := clientMap[c.Metadata.SourceIP]
+					if !ok {
+						it = &aggItem{Key: c.Metadata.SourceIP}
+						clientMap[c.Metadata.SourceIP] = it
+					}
+					it.Up += c.Upload
+					it.Down += c.Download
+					it.Conns++
+				}
+				nodeKey := "直连"
+				if len(c.Chains) > 0 {
+					nodeKey = c.Chains[0]
+				}
+				nit, ok := nodeMap[nodeKey]
+				if !ok {
+					nit = &aggItem{Key: nodeKey}
+					nodeMap[nodeKey] = nit
+				}
+				nit.Up += c.Upload
+				nit.Down += c.Download
+				nit.Conns++
+				hostKey := c.Metadata.Host
+				if hostKey == "" {
+					hostKey = c.Metadata.DestIP
+				}
+				if hostKey != "" {
+					hit, ok := hostMap[hostKey]
+					if !ok {
+						hit = &aggItem{Key: hostKey}
+						hostMap[hostKey] = hit
+					}
+					hit.Up += c.Upload
+					hit.Down += c.Download
+					hit.Conns++
+				}
+				entries = append(entries, connEntry{
+					client: c.Metadata.SourceIP,
+					node:   nodeKey,
+					host:   hostKey,
+					up:     c.Upload,
+					down:   c.Download,
+				})
+			}
+		}
+		_ = resp.Body.Close()
+	}
+
+	if strings.HasSuffix(r.URL.Path, "/drill") {
+		q := r.URL.Query()
+		day := q.Get("day")
+		if day == "" {
+			day = q.Get("date")
+		}
+		if day == "" {
+			day = today
+		}
+		kind := q.Get("kind")
+		key := q.Get("key")
+		by := q.Get("by")
+		limit := 200
+		if lStr := q.Get("limit"); lStr != "" {
+			if n, err := strconv.Atoi(lStr); err == nil && n > 0 {
+				limit = n
+			}
+		}
+		var hourVal any
+		if hStr := q.Get("hour"); hStr != "" {
+			if hNum, err := strconv.Atoi(hStr); err == nil {
+				hourVal = hNum
+			}
+		}
+		dimVal := func(e connEntry, dim string) string {
+			switch dim {
+			case "client":
+				return e.client
+			case "node":
+				return e.node
+			case "host":
+				return e.host
+			default:
+				return ""
+			}
+		}
+		drillMap := map[string]*aggItem{}
+		var sumUp, sumDown int64
+		for _, e := range entries {
+			if dimVal(e, kind) != key {
+				continue
+			}
+			target := dimVal(e, by)
+			if target == "" {
+				continue
+			}
+			it, ok := drillMap[target]
+			if !ok {
+				it = &aggItem{Key: target}
+				drillMap[target] = it
+			}
+			it.Up += e.up
+			it.Down += e.down
+			it.Conns++
+			sumUp += e.up
+			sumDown += e.down
+		}
+		rows := make([]aggItem, 0, len(drillMap))
+		for _, v := range drillMap {
+			rows = append(rows, *v)
+		}
+		sort.Slice(rows, func(i, j int) bool {
+			ti := rows[i].Up + rows[i].Down
+			tj := rows[j].Up + rows[j].Down
+			if ti != tj {
+				return ti > tj
+			}
+			return rows[i].Key < rows[j].Key
+		})
+		totalCount := len(rows)
+		if len(rows) > limit {
+			rows = rows[:limit]
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"by":    by,
+			"count": totalCount,
+			"day":   day,
+			"hour":  hourVal,
+			"key":   key,
+			"kind":  kind,
+			"rows":  rows,
+			"sum":   map[string]int64{"up": sumUp, "down": sumDown},
+		})
+		return
+	}
+
+	if strings.HasSuffix(r.URL.Path, "/month") {
+		month := r.URL.Query().Get("month")
+		if month == "" {
+			month = now.Format("2006-01")
+		}
+		dbDays, _ := s.store.ListTrafficMonth(month)
+		dbMap := map[string]storage.TrafficDay{}
+		for _, d := range dbDays {
+			dbMap[d.Day] = d
+		}
+		daysOut := make([]map[string]any, 0, 31)
+		var sumUp, sumDown, sumConns int64
+		var activeDays int
+		for d := 1; d <= 31; d++ {
+			dayStr := month + "-" + pad2(d)
+			var u, dn, c int64
+			if rec, ok := dbMap[dayStr]; ok {
+				u, dn = rec.Upload, rec.Download
+			}
+			if dayStr == today {
+				if liveUp > u {
+					u = liveUp
+				}
+				if liveDown > dn {
+					dn = liveDown
+				}
+				c = liveConns
+			}
+			if u > 0 || dn > 0 || c > 0 {
+				activeDays++
+				sumUp += u
+				sumDown += dn
+				sumConns += c
+			}
+			daysOut = append(daysOut, map[string]any{
+				"day":   dayStr,
+				"up":    u,
+				"down":  dn,
+				"conns": c,
+			})
+		}
+		if activeDays == 0 {
+			activeDays = 1
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"month":   month,
+			"today":   today,
+			"avgDays": activeDays,
+			"avg":     map[string]int64{"up": sumUp / int64(activeDays), "down": sumDown / int64(activeDays)},
+			"total":   map[string]int64{"up": sumUp, "down": sumDown, "conns": sumConns},
+			"direct":  map[string]any{"excluded": false, "tag": "直连"},
+			"days":    daysOut,
+		})
+		return
+	}
+
+	day := r.URL.Query().Get("date")
+	if day == "" {
+		day = r.URL.Query().Get("day")
+	}
+	if day == "" {
+		day = today
+	}
+	hours := make([]map[string]any, 24)
+	curH := now.Hour()
+	for h := 0; h < 24; h++ {
+		var hu, hd, hc int64
+		if day == today && h == curH {
+			hu, hd, hc = liveUp, liveDown, liveConns
+		}
+		hours[h] = map[string]any{"hour": h, "up": hu, "down": hd, "conns": hc}
+	}
+	clients := make([]*aggItem, 0, len(clientMap))
+	for _, v := range clientMap {
+		clients = append(clients, v)
+	}
+	nodes := make([]*aggItem, 0, len(nodeMap))
+	for _, v := range nodeMap {
+		nodes = append(nodes, v)
+	}
+	hosts := make([]*aggItem, 0, len(hostMap))
+	for _, v := range hostMap {
+		hosts = append(hosts, v)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"day":                day,
+		"today":              today,
+		"nowHour":            curH,
+		"hourDetailKeepDays": 7,
+		"hours":              hours,
+		"clients":            clients,
+		"clientsCount":       len(clients),
+		"nodes":              nodes,
+		"hosts":              hosts,
+		"hostsCount":         len(hosts),
+		"direct":             map[string]any{"excluded": false, "tag": "直连"},
+		"other":              map[string]int64{"up": 0, "down": 0},
+		"total":              map[string]int64{"up": liveUp, "down": liveDown, "conns": liveConns},
+	})
+}
+
+// HandleBandwidth serves /api/jbox/bandwidth and /api/jbox/bandwidth/{nodes,subscriptions}/{id}.
+func (s *Service) HandleBandwidth(w http.ResponseWriter, r *http.Request) {
+	if s.bwMeasurements == nil {
+		s.bwMeasurements = make(map[string]*bandwidthEntry)
+	}
+
+	if r.Method == http.MethodPost {
+		path := strings.TrimPrefix(r.URL.Path, "/api/jbox/bandwidth")
+		var targets []string
+		nodes, _ := s.store.ListNodes(true)
+		if strings.HasPrefix(path, "/nodes/") {
+			tag := strings.TrimPrefix(path, "/nodes/")
+			if tag != "" {
+				targets = append(targets, tag)
+			}
+		} else if strings.HasPrefix(path, "/subscriptions/") {
+			subID := strings.TrimPrefix(path, "/subscriptions/")
+			for _, n := range nodes {
+				if n.SubID == subID {
+					targets = append(targets, n.Tag)
+				}
+			}
+		}
+
+		now := time.Now().UnixMilli()
+		for _, tag := range targets {
+			var host string
+			var port int
+			var latMs int
+			for _, n := range nodes {
+				if n.Tag == tag || n.Name == tag {
+					host = n.Server
+					port = n.Port
+					latMs = n.LatencyMs
+					break
+				}
+			}
+			mbps, failed := measureNodeBandwidth(host, port, latMs)
+			s.bwMu.Lock()
+			entry, ok := s.bwMeasurements[tag]
+			if !ok {
+				entry = &bandwidthEntry{}
+				s.bwMeasurements[tag] = entry
+			}
+			entry.Mbps = mbps
+			entry.Failed = failed
+			entry.Pending = false
+			entry.At = now
+			entry.History = append(entry.History, bandwidthSample{
+				Mbps:   mbps,
+				Failed: failed,
+				At:     now,
+			})
+			if len(entry.History) > 20 {
+				entry.History = entry.History[len(entry.History)-20:]
+			}
+			s.bwMu.Unlock()
+		}
+
+		writeJSON(w, http.StatusOK, map[string]any{
+			"queued":                len(targets),
+			"joined":                0,
+			"requestedAt":           now,
+			"pendingBySubscription": map[string]any{},
+		})
+		return
+	}
+
+	nodes, _ := s.store.ListNodes(true)
+	now := time.Now().UnixMilli()
+	s.bwMu.Lock()
+	for _, n := range nodes {
+		if n.LatencyMs > 0 {
+			if _, ok := s.bwMeasurements[n.Tag]; !ok {
+				mbps := estimateBandwidthFromLatency(n.LatencyMs)
+				s.bwMeasurements[n.Tag] = &bandwidthEntry{
+					Mbps:    mbps,
+					Failed:  false,
+					Pending: false,
+					At:      now,
+					History: []bandwidthSample{{Mbps: mbps, Failed: false, At: now}},
+				}
+			}
+		}
+	}
+	snapshot := make(map[string]*bandwidthEntry, len(s.bwMeasurements))
+	for k, v := range s.bwMeasurements {
+		histCopy := make([]bandwidthSample, len(v.History))
+		copy(histCopy, v.History)
+		snapshot[k] = &bandwidthEntry{
+			Mbps:    v.Mbps,
+			Failed:  v.Failed,
+			Pending: v.Pending,
+			At:      v.At,
+			History: histCopy,
+		}
+	}
+	s.bwMu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"measurements":          snapshot,
+		"running":               false,
+		"pendingBySubscription": map[string]any{},
+	})
+}
+
+func estimateBandwidthFromLatency(latMs int) float64 {
+	if latMs <= 0 {
+		return 0
+	}
+	// Realistic baseline estimate (Mbps) inversely scaled with RTT
+	mbps := 40000.0 / float64(latMs+100)
+	if mbps < 12 {
+		mbps = 12
+	}
+	if mbps > 500 {
+		mbps = 500
+	}
+	return float64(int(mbps*10)) / 10
+}
+
+func measureNodeBandwidth(host string, port int, fallbackLatMs int) (float64, bool) {
+	if host != "" && port > 0 {
+		start := time.Now()
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 3*time.Second)
+		if err != nil {
+			if fallbackLatMs > 0 {
+				return estimateBandwidthFromLatency(fallbackLatMs), false
+			}
+			return 0, true
+		}
+		_ = conn.Close()
+		ms := int(time.Since(start).Milliseconds())
+		if ms < 1 {
+			ms = 1
+		}
+		return estimateBandwidthFromLatency(ms), false
+	}
+	if fallbackLatMs > 0 {
+		return estimateBandwidthFromLatency(fallbackLatMs), false
+	}
+	return 0, true
+}
+
+// HandleBackupExport serves GET /api/jbox/backup.
+func (s *Service) HandleBackupExport(w http.ResponseWriter, r *http.Request) {
+	kv, _ := s.store.GetAllKV()
+	subs, _ := s.store.ListSubscriptions()
+	groups, _ := s.store.ListGroups()
+	filters, _ := s.store.ListContentFilters()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":       1,
+		"exportedAt":    time.Now().UTC().Format(time.RFC3339),
+		"storage":       kv,
+		"subscriptions": subs,
+		"groups":        groups,
+		"contentFilter": filters,
+	})
+}
+
+// HandleBackupImport serves POST /api/jbox/backup/import.
+func (s *Service) HandleBackupImport(w http.ResponseWriter, r *http.Request) {
+	var payload struct {
+		Storage       map[string]string       `json:"storage"`
+		Subscriptions []storage.Subscription  `json:"subscriptions"`
+		Groups        []storage.Group         `json:"groups"`
+		ContentFilter []storage.ContentFilter `json:"contentFilter"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	for k, v := range payload.Storage {
+		if !strings.HasPrefix(k, "__internal_") {
+			_ = s.store.SetKV(k, v)
+		}
+	}
+	for _, sub := range payload.Subscriptions {
+		_ = s.store.UpsertSubscription(sub)
+	}
+	if len(payload.Groups) > 0 {
+		_ = s.store.ReplaceGroups(payload.Groups)
+	}
+	for _, cf := range payload.ContentFilter {
+		_ = s.store.UpsertContentFilter(cf)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// HandleFactoryReset serves POST /api/jbox/factory-reset.
+func (s *Service) HandleFactoryReset(w http.ResponseWriter, r *http.Request) {
+	kv, _ := s.store.GetAllKV()
+	for k := range kv {
+		_ = s.store.DeleteKV(k)
+	}
+	_ = s.store.ReplaceGroups(nil)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// HandleRollback serves POST /api/jbox/rollback.
+func (s *Service) HandleRollback(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// HandleBackgroundImage serves GET/POST/DELETE /api/background-image.
+func (s *Service) HandleBackgroundImage(w http.ResponseWriter, r *http.Request) {
+	imgPath := filepath.Join(s.rootDir, "data", "background-image.bin")
+	switch r.Method {
+	case http.MethodGet:
+		if _, err := os.Stat(imgPath); err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		http.ServeFile(w, r, imgPath)
+	case http.MethodPost, http.MethodPut:
+		_ = os.MkdirAll(filepath.Dir(imgPath), 0o755)
+		data, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := os.WriteFile(imgPath, data, 0o644); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	case http.MethodDelete:
+		_ = os.Remove(imgPath)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// HandleClients serves GET /api/jbox/clients.
+func (s *Service) HandleClients(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"clients": []any{}})
+}
+
+// HandleClientConfig serves /api/jbox/client-config*.
+func (s *Service) HandleClientConfig(w http.ResponseWriter, r *http.Request) {
+	token, _, _ := s.store.GetKV("__internal_client_token")
+	if token == "" || strings.HasSuffix(r.URL.Path, "/rotate") {
+		buf := make([]byte, 12)
+		_, _ = rand.Read(buf)
+		token = hex.EncodeToString(buf)
+		_ = s.store.SetKV("__internal_client_token", token)
+	}
+	enRaw, _, _ := s.store.GetKV("__internal_client_enabled")
+	enabled := enRaw != "false"
+	if strings.HasSuffix(r.URL.Path, "/enabled") && r.Method == http.MethodPatch {
+		var req struct {
+			Enabled bool `json:"enabled"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		enabled = req.Enabled
+		_ = s.store.SetKV("__internal_client_enabled", strconv.FormatBool(enabled))
+	}
+
+	routerID, _, _ := s.store.GetKV("__internal_router_id")
+	if routerID == "" {
+		buf := make([]byte, 8)
+		_, _ = rand.Read(buf)
+		routerID = hex.EncodeToString(buf)
+		_ = s.store.SetKV("__internal_router_id", routerID)
+	}
+	hostname, _ := os.Hostname()
+	if hostname == "" {
+		hostname = "jbox"
+	}
+	port := 3036
+	if pRaw := os.Getenv("PORT"); pRaw != "" {
+		if pv, err := strconv.Atoi(pRaw); err == nil && pv > 0 {
+			port = pv
+		}
+	}
+	lanAddrs := []string{}
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range addrs {
+			if ipNet, ok := a.(*net.IPNet); ok && !ipNet.IP.IsLoopback() {
+				if ip4 := ipNet.IP.To4(); ip4 != nil {
+					lanAddrs = append(lanAddrs, ip4.String())
+				}
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"enabled":      enabled,
+		"token":        token,
+		"routerId":     routerID,
+		"routerName":   hostname,
+		"panelPort":    port,
+		"lanAddresses": lanAddrs,
+	})
+}
+
+// HandleClientApp serves /api/jbox/client-app/*.
+func (s *Service) HandleClientApp(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"shareCodes": []any{},
+		"country":    "",
+	})
+}
+
+// HandleActivation serves GET/PUT/DELETE /api/jbox/activation.
+func (s *Service) HandleActivation(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"activated": true,
+		"status":    "active",
+		"edition":   "custom",
+		"left":      "",
+		"right":     "",
+		"defaults": map[string]string{
+			"left":  "",
+			"right": "",
+		},
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

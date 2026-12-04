@@ -1,0 +1,90 @@
+#!/bin/sh /etc/rc.common
+# Jbox management panel service
+
+USE_PROCD=1
+START=98
+STOP=11
+
+JBOX_ROOT=/opt/jbox
+PANEL_BIN="$JBOX_ROOT/bin/jbox-panel"
+DATA="$JBOX_ROOT/data"
+# dnsmasq 查询日志(openwrt/initd/jbox、dnsmasq-query-log 里同一个路径)
+DNSMASQ_QUERY_LOG=/var/run/dnsmasq/jbox-query.log
+
+start_service() {
+	if [ ! -x "$PANEL_BIN" ]; then
+		echo "jbox-panel: binary not found at $PANEL_BIN" >&2
+		return 1
+	fi
+
+	mkdir -p "$DATA"
+
+	# 命令行 jbox(SSH 下看面板密码 / 检查升级,见 openwrt/bin/jbox)。
+	if [ -f "$JBOX_ROOT/openwrt/bin/jbox" ] && { [ ! -e /usr/bin/jbox ] || [ -L /usr/bin/jbox ]; }; then
+		chmod +x "$JBOX_ROOT/openwrt/bin/jbox" 2>/dev/null
+		ln -sf "$JBOX_ROOT/openwrt/bin/jbox" /usr/bin/jbox 2>/dev/null
+	fi
+
+	# LuCI 视图与兼容入口兜底同步
+	_luci_view_src="$JBOX_ROOT/openwrt/luci/htdocs/luci-static/resources/view/jbox/main.js"
+	_luci_view_dst=/www/luci-static/resources/view/jbox/main.js
+	if [ -f "$_luci_view_src" ]; then
+		if [ ! -f "$_luci_view_dst" ] || ! cmp -s "$_luci_view_src" "$_luci_view_dst"; then
+			mkdir -p /www/luci-static/resources/view/jbox 2>/dev/null
+			cp "$_luci_view_src" "$_luci_view_dst" 2>/dev/null && chmod 644 "$_luci_view_dst" 2>/dev/null
+		fi
+		rm -f /www/luci-static/resources/view/jbox/status.js 2>/dev/null
+	fi
+	if [ -f "$JBOX_ROOT/openwrt/bin/luci-compat.sh" ]; then
+		. "$JBOX_ROOT/openwrt/bin/luci-compat.sh"
+		if jbox_install_luci_compat "$JBOX_ROOT"; then
+			[ "$JBOX_LUCI_COMPAT_CHANGED" = 1 ] && rm -rf /tmp/luci-*cache* 2>/dev/null
+		else
+			echo "jbox-panel: failed to install Lua LuCI compatibility entry" >&2
+		fi
+	fi
+
+	# 面板端口:装的时候可以选(install.sh),之后能在 LuCI 页面或 jbox port 改。
+	# 文件跟着 data/ 走 —— 升级不动它,卸载保留数据时也留着。没有这个文件的是老版本装的机器,继续用 2026。
+	panel_port=$(cat "$DATA/panel-port" 2>/dev/null | tr -dc '0-9')
+	[ -n "$panel_port" ] || panel_port=2026
+
+	_panel_tz=""
+	if command -v uci >/dev/null 2>&1; then
+		_panel_tz=$(uci -q get system.@system[0].zonename 2>/dev/null | tr ' ' '_')
+	fi
+	if [ -z "$_panel_tz" ] && [ -r /etc/TZ ]; then
+		_panel_tz=$(head -n 1 /etc/TZ 2>/dev/null | tr -d '\r\n')
+	fi
+
+	procd_open_instance jbox-panel
+	procd_set_param command "$PANEL_BIN" serve
+	# HOST=:::IPv4 / IPv6 双栈(GitHub #276),系统没开 IPv6 时面板自己退回 0.0.0.0。
+	# jbox-panel 启动时会自动按 /proc/meminfo 设定自适应 GOMEMLIMIT 与 GOGC。
+	procd_set_param env \
+		PORT="$panel_port" \
+		HOST=:: \
+		JBOX_ROOT="$JBOX_ROOT" \
+		ZASHBOARD_DB_PATH="$DATA/jbox.sqlite"
+	if [ -n "$_panel_tz" ]; then
+		procd_append_param env TZ="$_panel_tz"
+	fi
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+}
+
+# 面板停了就没人读 dnsmasq 的查询日志:换回指向 /dev/null 的软链接、让 dnsmasq 重开日志(USR2),免得它往 /tmp 里
+# 一直写。面板再起来会换回普通文件。面板崩溃由 procd 几秒内拉起,接着读,不走这里。
+stop_service() {
+	if [ -f "$DNSMASQ_QUERY_LOG" ] && [ ! -L "$DNSMASQ_QUERY_LOG" ]; then
+		ln -sf /dev/null "$DNSMASQ_QUERY_LOG.sink" && mv -f "$DNSMASQ_QUERY_LOG.sink" "$DNSMASQ_QUERY_LOG" || return 0
+		for _pid in $(pidof dnsmasq); do
+			case "$(readlink "/proc/$_pid/exe" 2>/dev/null)" in
+				*/dnsmasq) kill -USR2 "$_pid" 2>/dev/null ;;
+			esac
+		done
+	fi
+	return 0
+}

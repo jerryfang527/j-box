@@ -1,0 +1,23 @@
+{
+	"luci-app-jbox": {
+		"description": "Grant access to Jbox service controls",
+		"read": {
+			"ubus": { "luci": [ "getInitList" ], "service": [ "list" ] },
+			"file": {
+				"/opt/jbox/meta.json": [ "read" ],
+				"/tmp/jbox-update.log": [ "read" ],
+				"/tmp/jbox-update.status": [ "read" ],
+				"/tmp/jbox-uninstall.log": [ "read" ],
+				"/tmp/jbox-uninstall.status": [ "read" ]
+			}
+		},
+		"write": {
+			"ubus": { "luci": [ "setInitAction" ] },
+			"file": {
+				"/opt/jbox/uninstall.sh": [ "exec" ],
+				"/opt/jbox/update.sh": [ "exec" ],
+				"/opt/jbox/openwrt/bin/jbox": [ "exec" ]
+			}
+		}
+	}
+}

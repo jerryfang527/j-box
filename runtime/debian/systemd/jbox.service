@@ -1,0 +1,28 @@
+# Jbox sing-box 内核(Debian / Ubuntu)。对应 OpenWrt 的 /etc/init.d/jbox:procd 的 respawn 120 5 5 换成
+# Restart=on-failure + 启动限流(120 秒内最多拉 5 次);起内核前后的系统层动作在 debian/bin/jbox-ctl 里
+[Unit]
+Description=Jbox router core
+Documentation=https://github.com/liandu2024/Jbox
+After=network-online.target jbox-panel.service
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStartPre=/opt/jbox/debian/bin/jbox-ctl pre-start
+ExecStart=/opt/jbox/openwrt/bin/jbox-kernel
+ExecStopPost=/opt/jbox/debian/bin/jbox-ctl post-stop
+Restart=on-failure
+RestartSec=5
+# 让 sing-box 正常收到 SIGTERM 收尾(删自己的 nft 表和路由),超时才强杀
+KillMode=mixed
+TimeoutStopSec=15
+LimitNOFILE=65535
+LimitCORE=infinity
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# 直连应答放行的开关文件(内核 tcp10 起,见 panel/server/system/direct-answer-bypass.mjs)
+Environment=JBOX_DIRECT_ANSWER_FLAG=/opt/jbox/data/flip/direct-answer.on
+
+[Install]
+WantedBy=multi-user.target

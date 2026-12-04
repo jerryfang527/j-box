@@ -1,0 +1,104 @@
+#!/bin/sh
+# Resolve the router's persisted kernel selection for each service start.
+jbox_kernel_paths() {
+	JBOX_KERNEL=sing-box
+	if [ -f "$JBOX_ROOT/etc/router-kernel" ]; then
+		JBOX_KERNEL=$(cat "$JBOX_ROOT/etc/router-kernel") || return 1
+	fi
+	case "$JBOX_KERNEL" in
+		sing-box)
+			BIN="$JBOX_ROOT/bin/sing-box"
+			CONF="$JBOX_ROOT/etc/config.json"
+			KERNEL_HOME="$JBOX_ROOT/data"
+			;;
+		mihomo)
+			BIN="$JBOX_ROOT/bin/mihomo"
+			CONF="$JBOX_ROOT/etc/mihomo.yaml"
+			KERNEL_HOME="$JBOX_ROOT/data/mihomo"
+			;;
+		*)
+			echo 'jbox: invalid router kernel selection' >&2
+			return 1
+			;;
+	esac
+}
+
+jbox_kernel_ready() {
+	jbox_kernel_paths || return 1
+	[ -x "$BIN" ] || { echo "jbox: kernel binary not found at $BIN" >&2; return 1; }
+	[ -s "$CONF" ] || { echo "jbox: config not found at $CONF" >&2; return 1; }
+}
+
+jbox_kernel_mem_env() {
+	JBOX_KERNEL_GOMEMLIMIT="${GOMEMLIMIT:-}"
+	JBOX_KERNEL_GOGC="${GOGC:-}"
+	[ -n "$JBOX_KERNEL_GOMEMLIMIT" ] && return 0
+
+	_ob_meminfo=${JBOX_MEMINFO_PATH:-/proc/meminfo}
+	_ob_cg_root=${JBOX_CGROUP_ROOT:-/sys/fs/cgroup}
+	_ob_mem_kb=$(awk '/^MemTotal:/ {print $2}' "$_ob_meminfo" 2>/dev/null)
+	for _ob_cg in "$_ob_cg_root/memory.max" "$_ob_cg_root/memory/memory.limit_in_bytes" "$_ob_cg_root/memory.limit_in_bytes"; do
+		[ -r "$_ob_cg" ] || continue
+		_ob_cg_kb=$(awk '$1 ~ /^[0-9]+$/ && $1 > 0 && $1 < 1125899906842624 {printf "%.0f", $1 / 1024}' "$_ob_cg" 2>/dev/null)
+		if [ -n "$_ob_cg_kb" ] && [ "$_ob_cg_kb" -gt 0 ]; then
+			if [ -z "$_ob_mem_kb" ] || [ "$_ob_cg_kb" -lt "$_ob_mem_kb" ]; then
+				_ob_mem_kb="$_ob_cg_kb"
+			fi
+		fi
+	done
+	case "$_ob_mem_kb" in
+		''|*[!0-9]*) return 0 ;;
+	esac
+	[ "$_ob_mem_kb" -gt 0 ] || return 0
+
+	case "${JBOX_KERNEL:-sing-box}" in
+		mihomo)
+			if [ "$_ob_mem_kb" -lt 393216 ]; then
+				JBOX_KERNEL_GOMEMLIMIT=96MiB; _ob_default_gogc=30
+			elif [ "$_ob_mem_kb" -lt 786432 ]; then
+				JBOX_KERNEL_GOMEMLIMIT=144MiB; _ob_default_gogc=40
+			elif [ "$_ob_mem_kb" -lt 1572864 ]; then
+				JBOX_KERNEL_GOMEMLIMIT=224MiB; _ob_default_gogc=50
+			elif [ "$_ob_mem_kb" -lt 3145728 ]; then
+				JBOX_KERNEL_GOMEMLIMIT=320MiB; _ob_default_gogc=60
+			else
+				JBOX_KERNEL_GOMEMLIMIT=512MiB; _ob_default_gogc=75
+			fi
+			;;
+		*)
+			if [ "$_ob_mem_kb" -lt 393216 ]; then
+				JBOX_KERNEL_GOMEMLIMIT=72MiB; _ob_default_gogc=35
+			elif [ "$_ob_mem_kb" -lt 786432 ]; then
+				JBOX_KERNEL_GOMEMLIMIT=112MiB; _ob_default_gogc=50
+			elif [ "$_ob_mem_kb" -lt 1572864 ]; then
+				JBOX_KERNEL_GOMEMLIMIT=176MiB; _ob_default_gogc=60
+			elif [ "$_ob_mem_kb" -lt 3145728 ]; then
+				JBOX_KERNEL_GOMEMLIMIT=256MiB; _ob_default_gogc=75
+			else
+				JBOX_KERNEL_GOMEMLIMIT=384MiB; _ob_default_gogc=80
+			fi
+			;;
+	esac
+	[ -n "$JBOX_KERNEL_GOGC" ] || JBOX_KERNEL_GOGC="$_ob_default_gogc"
+}
+
+jbox_kernel_exec() {
+	jbox_kernel_ready || return 1
+	jbox_kernel_mem_env
+	[ -n "$JBOX_KERNEL_GOMEMLIMIT" ] && export GOMEMLIMIT="$JBOX_KERNEL_GOMEMLIMIT"
+	[ -n "$JBOX_KERNEL_GOGC" ] && export GOGC="$JBOX_KERNEL_GOGC"
+	case "$JBOX_KERNEL" in
+		mihomo)
+			if [ -s "$JBOX_ROOT/etc/mihomo-entry-bypass.nft" ]; then
+				export JBOX_MIHOMO_ENTRY_BYPASS=1
+			fi
+			exec "$BIN" -d "$KERNEL_HOME" -f "$CONF"
+			;;
+		sing-box) exec "$BIN" run -c "$CONF" -D "$KERNEL_HOME" ;;
+	esac
+}
+
+if [ "${0##*/}" = jbox-kernel ]; then
+	JBOX_ROOT=/opt/jbox
+	jbox_kernel_exec
+fi
