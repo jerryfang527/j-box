@@ -37,14 +37,18 @@ func New(deps Dependencies) http.Handler {
 	_ = kernelMgr.EnsureConfig()
 	ctrlProxy := proxy.NewController(cfgSvc)
 	probeMgr := probe.NewManager(deps.Store, ctrlCfg)
+	probeMgr.SetOnGroupsUpdated(kernelMgr.ReloadIfRunning)
+	probeMgr.SetOnAutoRestart(func() { _ = kernelMgr.RestartCore() })
 	ctrlProxy.OnDelayMeasured = probeMgr.RecordExternalDelays
 	dnsMgr := dnsdiag.NewManager(deps.Store)
 	cfSvc := contentfilter.NewService(deps.Store)
 	colSvc := collector.NewService(deps.RootDir, deps.Store)
 	cfgSvc.OnConfigChanged = kernelMgr.ReloadIfRunning
+	cfgSvc.OnSubRefreshed = probeMgr.TriggerAIFilterAsync
 
 	bgCtx := context.Background()
 	go probeMgr.StartFailoverLoop(bgCtx)
+	go probeMgr.StartAIFilterLoop(bgCtx)
 	go colSvc.StartTrafficLoop(bgCtx, ctrlCfg)
 
 	root := http.NewServeMux()
@@ -107,6 +111,8 @@ func New(deps Dependencies) http.Handler {
 
 	// Probe, latency, node info, route & failover
 	api.HandleFunc("POST /api/jbox/nodes/latency", probeMgr.HandleNodesLatency)
+	api.HandleFunc("/api/jbox/probe/ai-filter", probeMgr.HandleAIFilter)
+	api.HandleFunc("/api/jbox/probe/ai-filter/config", probeMgr.HandleAIFilterConfig)
 	api.HandleFunc("GET /api/jbox/nodes/latency/queue", probeMgr.HandleLatencyQueue)
 	api.HandleFunc("GET /api/jbox/node-quality", probeMgr.HandleNodeQuality)
 	api.HandleFunc("GET /api/jbox/node-quality/scores", probeMgr.HandleNodeQualityScores)

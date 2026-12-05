@@ -308,6 +308,12 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 	}
 
 	allOutbounds := []map[string]any{proxyGroup, autoGroup}
+	var sbGroupNames []string
+	for _, g := range groups {
+		if g.Name != "" {
+			sbGroupNames = append(sbGroupNames, g.Name)
+		}
+	}
 	for _, g := range groups {
 		if !g.Enabled || g.Kind == "direct" || g.Kind == "block" || g.Type == "direct" || g.Type == "block" {
 			continue
@@ -369,7 +375,7 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 		case "url-test":
 			gType = "urltest"
 		}
-		obs := resolveGroupMembers(g, nodes, nodeTags)
+		obs := resolveGroupMembers(g, nodes, nodeTags, sbGroupNames...)
 		allOutbounds = append(allOutbounds, map[string]any{
 			"type":      gType,
 			"tag":       g.Name,
@@ -430,6 +436,11 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 			"outbounds": obs,
 		})
 	}
+	allOutbounds = append(allOutbounds, map[string]any{
+		"type":      "selector",
+		"tag":       "__AI_PROBE__",
+		"outbounds": nodeTags,
+	})
 	allOutbounds = append(allOutbounds, outbounds...)
 	allOutbounds = append(allOutbounds,
 		map[string]any{"type": "direct", "tag": "direct"},
@@ -442,6 +453,12 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 			"tag":         "mixed-in",
 			"listen":      "0.0.0.0",
 			"listen_port": p.MixedPort,
+		},
+		{
+			"type":        "mixed",
+			"tag":         "ai-probe-in",
+			"listen":      "127.0.0.1",
+			"listen_port": 17890,
 		},
 	}
 	if p.TunEnable {
@@ -465,6 +482,7 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 	sbRules = append(sbRules,
 		map[string]any{"action": "sniff"},
 		map[string]any{"protocol": "dns", "action": "hijack-dns"},
+		map[string]any{"inbound": []string{"ai-probe-in"}, "outbound": "__AI_PROBE__"},
 	)
 	if p.Rules.BypassLAN || p.Routing.Rules.BypassLAN {
 		sbRules = append(sbRules, map[string]any{"ip_is_private": true, "outbound": "direct"})
@@ -666,6 +684,12 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 		{"name": "PROXY", "type": "select", "proxies": append([]string{"AUTO"}, names...)},
 		{"name": "AUTO", "type": "url-test", "proxies": names, "url": "http://www.gstatic.com/generate_204", "interval": 300},
 	}
+	var mhGroupNames []string
+	for _, g := range groups {
+		if g.Name != "" {
+			mhGroupNames = append(mhGroupNames, g.Name)
+		}
+	}
 	for _, g := range groups {
 		if !g.Enabled || g.Kind == "direct" || g.Kind == "block" || g.Type == "direct" || g.Type == "block" {
 			continue
@@ -745,7 +769,7 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 		case "loadbalance":
 			gType = "load-balance"
 		}
-		obs := resolveGroupMembers(g, nodes, names)
+		obs := resolveGroupMembers(g, nodes, names, mhGroupNames...)
 		grp := map[string]any{
 			"name":    g.Name,
 			"type":    gType,
@@ -813,6 +837,13 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 		})
 	}
 
+	proxyGroups = append(proxyGroups, map[string]any{
+		"name":    "__AI_PROBE__",
+		"type":    "select",
+		"hidden":  true,
+		"proxies": names,
+	})
+
 	mhFallbackDNS := []string{p.ProxyDNS}
 	if len(nodes) == 0 {
 		mhFallbackDNS = []string{p.DirectDNS}
@@ -826,6 +857,15 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 		"ipv6":                p.IPv6,
 		"external-controller": p.ControllerAddr,
 		"secret":              p.ControllerSec,
+		"listeners": []map[string]any{
+			{
+				"name":   "ai-probe",
+				"type":   "mixed",
+				"port":   17890,
+				"listen": "127.0.0.1",
+				"proxy":  "__AI_PROBE__",
+			},
+		},
 		"tun": map[string]any{
 			"enable":                p.TunEnable,
 			"stack":                 p.TunStack,

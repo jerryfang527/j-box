@@ -397,6 +397,16 @@ func (m *Manager) ensureEntryBypassNFT(profile engine.Profile, etcDir, dataDir s
 	_ = os.WriteFile(mhPath, []byte(nftBody), 0o644)
 }
 
+// RestartCore regenerates the active kernel config and restarts the core service.
+func (m *Manager) RestartCore() error {
+	profile := m.cfgSvc.GetProfile()
+	if err := m.writeKernelConfig(profile); err != nil {
+		return err
+	}
+	_, err := m.runControl("restart")
+	return err
+}
+
 // ReloadIfRunning regenerates kernel config and marks pendingRestart when the core is running
 // so the user is prompted to restart manually without interrupting active connections.
 func (m *Manager) ReloadIfRunning() {

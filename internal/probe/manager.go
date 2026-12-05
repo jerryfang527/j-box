@@ -26,11 +26,24 @@ type Manager struct {
 	ctrlConfig ControllerConfigFunc
 	client     *http.Client
 
-	mu         sync.RWMutex
-	last       string
-	activeTag  string
-	failCounts map[string]int
-	latencyVer atomic.Int64
+	mu              sync.RWMutex
+	last            string
+	activeTag       string
+	failCounts      map[string]int
+	latencyVer      atomic.Int64
+	aiFilter        aiFilterState
+	onGroupsUpdated func()
+	onAutoRestart   func()
+}
+
+// SetOnGroupsUpdated registers a callback invoked after AI-filtered groups are persisted.
+func (m *Manager) SetOnGroupsUpdated(fn func()) {
+	m.onGroupsUpdated = fn
+}
+
+// SetOnAutoRestart registers a callback to restart the core after AI-filtered groups update.
+func (m *Manager) SetOnAutoRestart(fn func()) {
+	m.onAutoRestart = fn
 }
 
 // NewManager creates a probe Manager.

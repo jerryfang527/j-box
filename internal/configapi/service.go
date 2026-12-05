@@ -20,6 +20,7 @@ type Service struct {
 	store           *storage.Store
 	client          *http.Client
 	OnConfigChanged func()
+	OnSubRefreshed  func()
 }
 
 func (s *Service) notifyConfigChanged() {
@@ -471,7 +472,11 @@ func (s *Service) fetchAndSaveSub(sub storage.Subscription) error {
 	sub.LastError = ""
 	sub.NodeCount = len(kept)
 	_ = s.store.UpsertSubscription(sub)
-	return s.store.ReplaceSubNodes(sub.ID, kept)
+	err = s.store.ReplaceSubNodes(sub.ID, kept)
+	if err == nil && s.OnSubRefreshed != nil {
+		go s.OnSubRefreshed()
+	}
+	return err
 }
 
 // HandleGroups handles GET/PUT /api/jbox/groups.
