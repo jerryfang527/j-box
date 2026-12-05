@@ -1,28 +1,61 @@
 (() => {
   const BAR_ID = "jbox-ai-filter-bar";
   let pollTimer = null;
+  let rafScheduled = false;
   let currentCfg = { autoOnSub: true, scheduleAuto: true, intervalHours: 6, autoRestart: false };
+
+  function getActiveSettingsTabName() {
+    if (!location.hash.startsWith("#/settings")) return "";
+    // Find the horizontal settings tab links/buttons
+    const candidates = document.querySelectorAll("a, button");
+    for (const el of candidates) {
+      const t = (el.textContent || "").trim();
+      if (!t || t.length > 20) continue;
+      if (t === "订阅管理" || t === "出站节点" || t === "目标分流" || t === "终端分流" ||
+          t === "链式代理" || t === "共享网络" || t === "客户端" || t === "DNS 设置" ||
+          t === "前端面板" || t === "后端设置") {
+        const cls = el.className || "";
+        if (cls.includes("btn-primary") || cls.includes("tab-active") || cls.includes("bg-primary") ||
+            cls.includes("bg-base-100") || cls.includes("text-primary") ||
+            el.getAttribute("aria-selected") === "true" || el.getAttribute("aria-current") === "page") {
+          return t;
+        }
+      }
+    }
+    return "";
+  }
 
   function isTargetSettingsTab() {
     if (!location.hash.startsWith("#/settings")) return false;
-    const activeTab = document.querySelector(".tab-active, [aria-selected='true'], button.bg-base-100, a.bg-base-100");
-    const txt = (activeTab && activeTab.textContent) || "";
-    if (txt.includes("出站节点") || txt.includes("订阅管理")) return true;
-    const main = document.querySelector("main") || document.body;
-    const content = main ? main.textContent || "" : "";
-    return content.includes("新增节点组") || content.includes("添加订阅");
+    const tab = getActiveSettingsTabName();
+    if (tab) {
+      return tab === "订阅管理" || tab === "出站节点";
+    }
+    // Fallback only if tab bar classes weren't matched: check visible headings inside <main>
+    const main = document.querySelector("main");
+    if (!main) return false;
+    const txt = main.textContent || "";
+    return (txt.includes("订阅分享") || txt.includes("新增节点组")) &&
+           !txt.includes("后端设置") && !txt.includes("DNS 上游");
   }
 
   function findMountTarget() {
-    const main = document.querySelector("main") || document.querySelector("#app");
+    const main = document.querySelector("main");
     if (!main) return null;
-    const cards = main.querySelectorAll(".card, .space-y-4, .space-y-3");
-    for (const el of cards) {
-      if (el.offsetParent !== null && (el.textContent || "").match(/新增节点组|添加订阅|出站节点|订阅列表/)) {
-        return el.parentElement || main;
+    // Find the content wrapper inside <main> that holds the settings cards (below the tab bar)
+    const wrappers = main.querySelectorAll("div");
+    for (const div of wrappers) {
+      if (div.id === BAR_ID || div.closest("#" + BAR_ID)) continue;
+      const firstCard = Array.from(div.children).find((ch) =>
+        ch.id !== BAR_ID &&
+        (ch.classList.contains("card") || ch.querySelector(".card")) &&
+        (ch.textContent || "").match(/订阅分享|新增节点组|订阅|出站节点/)
+      );
+      if (firstCard && div !== document.body && div.id !== "app") {
+        return { container: div, before: firstCard };
       }
     }
-    return main;
+    return null;
   }
 
   async function api(path, opts = {}) {
@@ -139,20 +172,10 @@
     } catch {}
   }
 
-  function ensureBar() {
-    const existing = document.getElementById(BAR_ID);
-    if (!isTargetSettingsTab()) {
-      if (existing) existing.remove();
-      return;
-    }
-    if (existing) return;
-
-    const mount = findMountTarget();
-    if (!mount) return;
-
+  function buildBar() {
     const bar = document.createElement("div");
     bar.id = BAR_ID;
-    bar.className = "mb-3 flex flex-col gap-2.5 rounded-xl border border-base-300/70 bg-base-100 px-4 py-3 shadow-sm";
+    bar.className = "card bg-base-100 border border-base-300/60 mb-3 px-4 py-3 shadow-sm";
     bar.innerHTML = `
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-col gap-0.5">
@@ -168,7 +191,7 @@
           <button type="button" data-ai-btn class="btn btn-sm btn-primary">立即手动筛选</button>
         </div>
       </div>
-      <div class="flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-base-300/50 pt-2 text-xs">
+      <div class="mt-2.5 flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-base-300/50 pt-2 text-xs">
         <label class="inline-flex cursor-pointer items-center gap-2">
           <input type="checkbox" data-ai-autosub class="toggle toggle-xs toggle-primary" />
           <span>订阅更新后自动筛选</span>
@@ -241,20 +264,52 @@
       }
     });
 
-    mount.insertBefore(bar, mount.firstChild);
+    return bar;
+  }
+
+  function ensureBar() {
+    rafScheduled = false;
+    const existing = document.getElementById(BAR_ID);
+    if (!isTargetSettingsTab()) {
+      if (existing) existing.remove();
+      return;
+    }
+    if (existing && document.body.contains(existing)) {
+      return;
+    }
+
+    const target = findMountTarget();
+    if (!target) return;
+
+    const bar = buildBar();
+    target.container.insertBefore(bar, target.before);
     loadConfig(bar);
     refreshStatus(bar);
   }
 
-  const observer = new MutationObserver(() => ensureBar());
-  window.addEventListener("hashchange", () => setTimeout(ensureBar, 150));
+  function scheduleEnsure() {
+    if (rafScheduled) return;
+    rafScheduled = true;
+    requestAnimationFrame(ensureBar);
+  }
+
+  const observer = new MutationObserver((mutations) => {
+    const bar = document.getElementById(BAR_ID);
+    const onlySelf = bar && mutations.every((m) => bar.contains(m.target));
+    if (onlySelf) return;
+    scheduleEnsure();
+  });
+
+  window.addEventListener("hashchange", () => setTimeout(scheduleEnsure, 120));
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", () => {
-      observer.observe(document.body, { childList: true, subtree: true });
-      setTimeout(ensureBar, 300);
+      const app = document.getElementById("app") || document.body;
+      observer.observe(app, { childList: true, subtree: true });
+      setTimeout(scheduleEnsure, 300);
     });
   } else {
-    observer.observe(document.body, { childList: true, subtree: true });
-    setTimeout(ensureBar, 300);
+    const app = document.getElementById("app") || document.body;
+    observer.observe(app, { childList: true, subtree: true });
+    setTimeout(scheduleEnsure, 300);
   }
 })();
