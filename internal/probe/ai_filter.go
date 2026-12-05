@@ -358,25 +358,25 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 		return
 	}
 
-	var candidates []storage.Node
-	if !includeAll {
-		for _, n := range nodes {
-			if n.LatencyMs > 0 {
-				candidates = append(candidates, n)
-			}
-		}
-	}
-	if len(candidates) == 0 {
-		candidates = nodes
-	}
+	candidates := nodes
 
 	m.aiFilter.mu.Lock()
 	m.aiFilter.total = len(candidates)
 	m.aiFilter.mu.Unlock()
 
+	// Fast batch liveness pre-check across all nodes so dead nodes don't stall HTTPS checks.
+	var aliveMap map[string]int
+	hasAliveMap := false
+	if !includeAll {
+		if d, ok := m.probeGroupDelays(ctrlAddr, secret); ok {
+			aliveMap = d
+			hasAliveMap = true
+		}
+	}
+
 	proxyURL, _ := url.Parse(aiProbeProxyURL)
 	probeClient := &http.Client{
-		Timeout: 8 * time.Second,
+		Timeout: 6 * time.Second,
 		Transport: &http.Transport{
 			Proxy: http.ProxyURL(proxyURL),
 		},
@@ -400,7 +400,9 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 		slug, label := classifyNodeRegion(n.Tag)
 		res := AINodeResult{Tag: n.Tag, Region: label}
 
-		if err := m.switchProbeSelector(ctx, ctrlAddr, secret, n.Tag); err != nil {
+		if hasAliveMap && aliveMap[n.Tag] <= 0 {
+			res.Reason = "offline"
+		} else if err := m.switchProbeSelector(ctx, ctrlAddr, secret, n.Tag); err != nil {
 			res.Reason = "switch selector: " + err.Error()
 		} else {
 			loc, regOK, regReason := checkExitRegion(ctx, probeClient)
