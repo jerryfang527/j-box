@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -18,7 +20,7 @@ import (
 )
 
 const defaultRepo = "jerryfang527/j-box"
-const defaultVersion = "v1.1.2"
+const defaultVersion = "v1.1.3"
 
 var updateMirrors = []string{
 	"",
@@ -217,6 +219,10 @@ func (s *Service) fetchLatestRelease(ctx context.Context) (*ghRelease, error) {
 		}
 	}
 
+	if rel.Body == "" {
+		rel.Body = s.fetchReleaseNotesFromHTML(ctx, tag)
+	}
+
 	s.upd.mu.Lock()
 	s.upd.cachedTag = rel.TagName
 	s.upd.cachedNotes = rel.Body
@@ -224,6 +230,67 @@ func (s *Service) fetchLatestRelease(ctx context.Context) (*ghRelease, error) {
 	s.upd.cachedAt = time.Now()
 	s.upd.mu.Unlock()
 	return rel, nil
+}
+
+var (
+	reReleaseBodyDiv = regexp.MustCompile(`(?s)<div[^>]*class="[^"]*markdown-body[^"]*"[^>]*>(.*?)</div>`)
+	reHTMLTag        = regexp.MustCompile(`<[^>]+>`)
+	reMultiBlankLine = regexp.MustCompile(`\n{3,}`)
+)
+
+func (s *Service) fetchReleaseNotesFromHTML(ctx context.Context, tag string) string {
+	if tag == "" {
+		return ""
+	}
+	rawURL := fmt.Sprintf("https://github.com/%s/releases/tag/%s", s.repoName(), tag)
+	client := &http.Client{Timeout: 8 * time.Second}
+	for _, mirror := range updateMirrors {
+		if ctx.Err() != nil {
+			return ""
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, mirror+rawURL, nil)
+		if err != nil {
+			continue
+		}
+		req.Header.Set("User-Agent", "jbox-panel")
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			continue
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+		resp.Body.Close()
+		m := reReleaseBodyDiv.FindStringSubmatch(string(raw))
+		if len(m) < 2 {
+			continue
+		}
+		txt := m[1]
+		txt = strings.ReplaceAll(txt, "<li>", "\n- ")
+		txt = strings.ReplaceAll(txt, "</li>", "")
+		txt = strings.ReplaceAll(txt, "<br>", "\n")
+		txt = strings.ReplaceAll(txt, "<br/>", "\n")
+		txt = strings.ReplaceAll(txt, "</p>", "\n")
+		txt = strings.ReplaceAll(txt, "</h2>", "\n")
+		txt = strings.ReplaceAll(txt, "</h3>", "\n")
+		txt = reHTMLTag.ReplaceAllString(txt, "")
+		txt = html.UnescapeString(txt)
+		lines := strings.Split(txt, "\n")
+		var clean []string
+		for _, l := range lines {
+			t := strings.TrimSpace(l)
+			if t != "" {
+				clean = append(clean, t)
+			}
+		}
+		out := reMultiBlankLine.ReplaceAllString(strings.Join(clean, "\n"), "\n\n")
+		if out != "" {
+			return out
+		}
+	}
+	return ""
 }
 
 // HandleUpdateCheck serves GET /api/jbox/update/check.
@@ -257,10 +324,16 @@ func (s *Service) HandleUpdateNotes(w http.ResponseWriter, r *http.Request) {
 	fresh := time.Since(s.upd.cachedAt) < 10*time.Minute
 	s.upd.mu.Unlock()
 
-	if !fresh || (latest != "" && tag != latest) {
+	if !fresh || (latest != "" && tag != latest) || notes == "" {
 		if rel, err := s.fetchLatestRelease(r.Context()); err == nil {
 			notes = rel.Body
 			u = rel.HTMLURL
+		}
+		if notes == "" && latest != "" {
+			notes = s.fetchReleaseNotesFromHTML(r.Context(), latest)
+			if u == "" {
+				u = fmt.Sprintf("https://github.com/%s/releases/tag/%s", s.repoName(), latest)
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
