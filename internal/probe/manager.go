@@ -34,6 +34,8 @@ type Manager struct {
 	aiFilter        aiFilterState
 	onGroupsUpdated func()
 	onAutoRestart   func()
+	siteClientOnce  sync.Once
+	siteClient      *http.Client
 }
 
 // SetOnGroupsUpdated registers a callback invoked after AI-filtered groups are persisted.

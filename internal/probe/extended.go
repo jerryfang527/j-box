@@ -369,17 +369,7 @@ func (m *Manager) HandleSiteLatency(w http.ResponseWriter, r *http.Request) {
 			Error     string `json:"error,omitempty"`
 		}
 
-		tr := &http.Transport{}
-		if conn, err := net.DialTimeout("tcp", "127.0.0.1:7890", 200*time.Millisecond); err == nil {
-			_ = conn.Close()
-			if proxyURL, err := url.Parse("http://127.0.0.1:7890"); err == nil {
-				tr.Proxy = http.ProxyURL(proxyURL)
-			}
-		}
-		client := &http.Client{
-			Timeout:   6 * time.Second,
-			Transport: tr,
-		}
+		client := m.getSiteLatencyClient()
 
 		results := make([]siteResult, len(inputs))
 		var wg sync.WaitGroup
@@ -448,6 +438,32 @@ func (m *Manager) HandleSiteLatency(w http.ResponseWriter, r *http.Request) {
 		"sites":   []any{},
 		"history": hist,
 	})
+}
+
+func (m *Manager) getSiteLatencyClient() *http.Client {
+	m.siteClientOnce.Do(func() {
+		proxyURL, _ := url.Parse("http://127.0.0.1:7890")
+		tr := &http.Transport{
+			MaxIdleConns:        32,
+			MaxIdleConnsPerHost: 8,
+			IdleConnTimeout:     90 * time.Second,
+			Proxy: func(req *http.Request) (*url.URL, error) {
+				if conn, err := net.DialTimeout("tcp", "127.0.0.1:7890", 150*time.Millisecond); err == nil {
+					_ = conn.Close()
+					return proxyURL, nil
+				}
+				return nil, nil
+			},
+		}
+		m.siteClient = &http.Client{
+			Timeout:   6 * time.Second,
+			Transport: tr,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	})
+	return m.siteClient
 }
 
 // HandleBusinessPreferenceStatus serves GET /api/jbox/business-preference/status.
