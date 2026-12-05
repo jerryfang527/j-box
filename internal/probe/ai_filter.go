@@ -28,19 +28,58 @@ const (
 
 // AIFilterConfig stores user preferences for manual/scheduled AI node filtering.
 type AIFilterConfig struct {
-	AutoOnSub     bool `json:"autoOnSub"`
-	ScheduleAuto  bool `json:"scheduleAuto"`
-	IntervalHours int  `json:"intervalHours"`
-	AutoRestart   bool `json:"autoRestart"`
+	AutoOnSub          bool `json:"autoOnSub"`
+	ScheduleAuto       bool `json:"scheduleAuto"`
+	IntervalHours      int  `json:"intervalHours"`
+	AutoRestart        bool `json:"autoRestart"`
+	RenameToRealRegion bool `json:"renameToRealRegion"`
 }
 
 func defaultAIFilterConfig() AIFilterConfig {
 	return AIFilterConfig{
-		AutoOnSub:     true,
-		ScheduleAuto:  true,
-		IntervalHours: 6,
-		AutoRestart:   false,
+		AutoOnSub:          true,
+		ScheduleAuto:       true,
+		IntervalHours:      6,
+		AutoRestart:        false,
+		RenameToRealRegion: true,
 	}
+}
+
+var regionFlagBySlug = map[string]string{
+	"us": "🇺🇸",
+	"jp": "🇯🇵",
+	"sg": "🇸🇬",
+	"tw": "🇹🇼",
+	"kr": "🇰🇷",
+	"uk": "🇬🇧",
+	"de": "🇩🇪",
+	"fr": "🇫🇷",
+	"nl": "🇳🇱",
+	"ca": "🇨🇦",
+	"au": "🇦🇺",
+	"hk": "🇭🇰",
+	"eu": "🇪🇺",
+}
+
+func formatRealRegionTag(tag, realSlug, realLabel string) string {
+	if realSlug == "" || realSlug == "other" || realLabel == "" {
+		return tag
+	}
+	prefix := ""
+	rest := tag
+	if idx := strings.Index(tag, " | "); idx >= 0 {
+		prefix = tag[:idx+3]
+		rest = tag[idx+3:]
+	}
+	flag := regionFlagBySlug[realSlug]
+	marker := flag + realLabel + "·"
+	if strings.HasPrefix(rest, marker) || strings.HasPrefix(rest, realLabel+"·") {
+		return tag
+	}
+	if existingSlug, _ := classifyNodeRegion(rest); existingSlug == realSlug {
+		return tag
+	}
+	return prefix + marker + rest
 }
 
 func (m *Manager) getAIFilterConfig() AIFilterConfig {
@@ -486,15 +525,22 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 		return
 	}
 
+	cfg := m.getAIFilterConfig()
+	renames := map[string]string{}
+	usedTags := map[string]bool{}
+	for _, n := range nodes {
+		usedTags[n.Tag] = true
+	}
+
 	regionNodes := map[string][]string{}
 	regionLabels := map[string]string{}
-	for _, res := range results {
-		if res.Tag == "" || !res.Gemini || !res.Antigravity {
+	for i := range results {
+		res := &results[i]
+		if res.Tag == "" {
 			continue
 		}
 		slug, label := classifyNodeRegion(res.Region)
 		if slug == "other" && res.Region != "" && res.Region != "其他" {
-			// res.Region came from mapCountryCodeToRegion or tag; map label back to slug
 			for _, r := range aiRegions {
 				if r.Label == res.Region {
 					slug, label = r.Slug, r.Label
@@ -504,8 +550,25 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 		} else if res.Region != "" {
 			label = res.Region
 		}
+
+		if cfg.RenameToRealRegion && slug != "other" && res.Reason != "offline" {
+			newTag := formatRealRegionTag(res.Tag, slug, label)
+			if newTag != res.Tag && !usedTags[newTag] {
+				usedTags[newTag] = true
+				renames[res.Tag] = newTag
+				res.Tag = newTag
+			}
+		}
+
+		if !res.Gemini || !res.Antigravity {
+			continue
+		}
 		regionNodes[slug] = append(regionNodes[slug], res.Tag)
 		regionLabels[slug] = label
+	}
+
+	if len(renames) > 0 && m.store != nil {
+		_ = m.store.RenameNodesByTag(renames)
 	}
 
 	m.aiFilter.mu.Lock()

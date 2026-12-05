@@ -2,7 +2,7 @@
   const BAR_ID = "jbox-ai-filter-bar";
   let pollTimer = null;
   let rafScheduled = false;
-  let currentCfg = { autoOnSub: true, scheduleAuto: true, intervalHours: 6, autoRestart: false };
+  let currentCfg = { autoOnSub: true, scheduleAuto: true, intervalHours: 6, autoRestart: false, renameToRealRegion: true };
 
   function getActiveSettingsTabName() {
     if (!location.hash.startsWith("#/settings")) return "";
@@ -63,12 +63,14 @@
     const schChk = bar.querySelector("[data-ai-schedule]");
     const intSel = bar.querySelector("[data-ai-interval]");
     const rstChk = bar.querySelector("[data-ai-autorestart]");
-    if (!subChk || !schChk || !intSel || !rstChk) return;
+    const renChk = bar.querySelector("[data-ai-rename]");
+    if (!subChk || !schChk || !intSel || !rstChk || !renChk) return;
     subChk.checked = !!currentCfg.autoOnSub;
     schChk.checked = !!currentCfg.scheduleAuto;
     intSel.value = String(currentCfg.intervalHours || 6);
     intSel.disabled = !currentCfg.scheduleAuto;
     rstChk.checked = !!currentCfg.autoRestart;
+    renChk.checked = currentCfg.renameToRealRegion !== false;
   }
 
   async function loadConfig(bar) {
@@ -204,6 +206,10 @@
           <input type="checkbox" data-ai-autorestart class="toggle toggle-xs toggle-success" />
           <span>筛完自动重启内核生效</span>
         </label>
+        <label class="inline-flex cursor-pointer items-center gap-2">
+          <input type="checkbox" data-ai-rename class="toggle toggle-xs toggle-primary" />
+          <span>按真实出口重命名节点</span>
+        </label>
       </div>
     `;
 
@@ -222,6 +228,10 @@
     });
     bar.querySelector("[data-ai-autorestart]").addEventListener("change", (e) => {
       currentCfg.autoRestart = e.target.checked;
+      saveConfig(bar);
+    });
+    bar.querySelector("[data-ai-rename]").addEventListener("change", (e) => {
+      currentCfg.renameToRealRegion = e.target.checked;
       saveConfig(bar);
     });
 

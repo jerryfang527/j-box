@@ -445,6 +445,28 @@ func (s *Store) UpdateNodeMetrics(tag string, latencyMs int, score float64) erro
 	return err
 }
 
+// RenameNodesByTag atomically renames node tags in nodes and latency_samples.
+func (s *Store) RenameNodesByTag(renames map[string]string) error {
+	if len(renames) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for oldTag, newTag := range renames {
+		if oldTag == "" || newTag == "" || oldTag == newTag {
+			continue
+		}
+		if _, err := tx.Exec(`UPDATE nodes SET tag = ? WHERE tag = ?`, newTag, oldTag); err != nil {
+			return err
+		}
+		_, _ = tx.Exec(`UPDATE latency_samples SET tag = ? WHERE tag = ?`, newTag, oldTag)
+	}
+	return tx.Commit()
+}
+
 // ListGroups returns all configured proxy groups.
 func (s *Store) ListGroups() ([]Group, error) {
 	rows, err := s.db.Query(`SELECT id, name, type, outbounds_json FROM groups`)
