@@ -436,11 +436,13 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 			"outbounds": obs,
 		})
 	}
-	allOutbounds = append(allOutbounds, map[string]any{
-		"type":      "selector",
-		"tag":       "__AI_PROBE__",
-		"outbounds": nodeTags,
-	})
+	for i := 0; i < 8; i++ {
+		allOutbounds = append(allOutbounds, map[string]any{
+			"type":      "selector",
+			"tag":       fmt.Sprintf("__AI_PROBE_%d__", i),
+			"outbounds": nodeTags,
+		})
+	}
 	allOutbounds = append(allOutbounds, outbounds...)
 	allOutbounds = append(allOutbounds,
 		map[string]any{"type": "direct", "tag": "direct"},
@@ -454,12 +456,14 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 			"listen":      "0.0.0.0",
 			"listen_port": p.MixedPort,
 		},
-		{
+	}
+	for i := 0; i < 8; i++ {
+		inbounds = append(inbounds, map[string]any{
 			"type":        "mixed",
-			"tag":         "ai-probe-in",
+			"tag":         fmt.Sprintf("ai-probe-in-%d", i),
 			"listen":      "127.0.0.1",
-			"listen_port": 17890,
-		},
+			"listen_port": 17890 + i,
+		})
 	}
 	if p.TunEnable {
 		stack := p.TunStack
@@ -482,8 +486,13 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 	sbRules = append(sbRules,
 		map[string]any{"action": "sniff"},
 		map[string]any{"protocol": "dns", "action": "hijack-dns"},
-		map[string]any{"inbound": []string{"ai-probe-in"}, "outbound": "__AI_PROBE__"},
 	)
+	for i := 0; i < 8; i++ {
+		sbRules = append(sbRules, map[string]any{
+			"inbound":  []string{fmt.Sprintf("ai-probe-in-%d", i)},
+			"outbound": fmt.Sprintf("__AI_PROBE_%d__", i),
+		})
+	}
 	if p.Rules.BypassLAN || p.Routing.Rules.BypassLAN {
 		sbRules = append(sbRules, map[string]any{"ip_is_private": true, "outbound": "direct"})
 	}
@@ -837,12 +846,25 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 		})
 	}
 
-	proxyGroups = append(proxyGroups, map[string]any{
-		"name":    "__AI_PROBE__",
-		"type":    "select",
-		"hidden":  true,
-		"proxies": names,
-	})
+	for i := 0; i < 8; i++ {
+		proxyGroups = append(proxyGroups, map[string]any{
+			"name":    fmt.Sprintf("__AI_PROBE_%d__", i),
+			"type":    "select",
+			"hidden":  true,
+			"proxies": names,
+		})
+	}
+
+	mhListeners := make([]map[string]any, 0, 8)
+	for i := 0; i < 8; i++ {
+		mhListeners = append(mhListeners, map[string]any{
+			"name":   fmt.Sprintf("ai-probe-%d", i),
+			"type":   "mixed",
+			"port":   17890 + i,
+			"listen": "127.0.0.1",
+			"proxy":  fmt.Sprintf("__AI_PROBE_%d__", i),
+		})
+	}
 
 	mhFallbackDNS := []string{p.ProxyDNS}
 	if len(nodes) == 0 {
@@ -857,15 +879,7 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 		"ipv6":                p.IPv6,
 		"external-controller": p.ControllerAddr,
 		"secret":              p.ControllerSec,
-		"listeners": []map[string]any{
-			{
-				"name":   "ai-probe",
-				"type":   "mixed",
-				"port":   17890,
-				"listen": "127.0.0.1",
-				"proxy":  "__AI_PROBE__",
-			},
-		},
+		"listeners":           mhListeners,
 		"tun": map[string]any{
 			"enable":                p.TunEnable,
 			"stack":                 p.TunStack,

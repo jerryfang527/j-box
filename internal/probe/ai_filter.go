@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	aiProbeSelector = "__AI_PROBE__"
-	aiProbeProxyURL = "http://127.0.0.1:17890"
+	aiProbeWorkers    = 8
+	aiProbeBasePort   = 17890
 	aiMainGroupID     = "ai-gemini-antigravity"
 	aiMainGroupName   = "Gemini & Antigravity"
 	aiRegionPrefix    = "ai-region-"
@@ -374,74 +374,143 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 		}
 	}
 
-	proxyURL, _ := url.Parse(aiProbeProxyURL)
-	probeTransport := &http.Transport{
-		Proxy:             http.ProxyURL(proxyURL),
-		DisableKeepAlives: true,
+	results := make([]AINodeResult, len(candidates))
+	jobs := make(chan int, len(candidates))
+	for i := range candidates {
+		jobs <- i
 	}
-	probeClient := &http.Client{
-		Timeout:   6 * time.Second,
-		Transport: probeTransport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	close(jobs)
+
+	var resMu sync.Mutex
+	var wg sync.WaitGroup
+	workers := aiProbeWorkers
+	if len(candidates) < workers {
+		workers = len(candidates)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			selector := fmt.Sprintf("__AI_PROBE_%d__", workerID)
+			proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", aiProbeBasePort+workerID))
+			probeTransport := &http.Transport{
+				Proxy:             http.ProxyURL(proxyURL),
+				DisableKeepAlives: true,
+			}
+			probeClient := &http.Client{
+				Timeout:   6 * time.Second,
+				Transport: probeTransport,
+				CheckRedirect: func(req *http.Request, via []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
+
+			for idx := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				n := candidates[idx]
+				_, label := classifyNodeRegion(n.Tag)
+				res := AINodeResult{Tag: n.Tag, Region: label}
+
+				if hasAliveMap && aliveMap[n.Tag] <= 0 {
+					res.Reason = "offline"
+				} else if err := m.switchProbeSelector(ctx, ctrlAddr, secret, selector, n.Tag); err != nil {
+					res.Reason = "switch selector: " + err.Error()
+				} else {
+					probeTransport.CloseIdleConnections()
+					var (
+						loc       string
+						regOK     bool
+						regReason string
+						gemOK     bool
+						gemReason string
+						agOK      bool
+						agReason  string
+						cwg       sync.WaitGroup
+					)
+					cwg.Add(3)
+					go func() {
+						defer cwg.Done()
+						loc, regOK, regReason = checkExitRegion(ctx, probeClient)
+					}()
+					go func() {
+						defer cwg.Done()
+						gemOK, gemReason = checkGeminiAccess(ctx, probeClient)
+					}()
+					go func() {
+						defer cwg.Done()
+						agOK, agReason = checkAntigravityAccess(ctx, probeClient)
+					}()
+					cwg.Wait()
+
+					if !regOK {
+						res.Reason = "region: " + regReason
+					} else {
+						if _, rLabel, ok := mapCountryCodeToRegion(loc); ok {
+							res.Region = rLabel
+						}
+						res.Gemini = gemOK
+						res.Antigravity = agOK
+						if !gemOK {
+							res.Reason = "gemini: " + gemReason
+						} else if !agOK {
+							res.Reason = "antigravity: " + agReason
+						}
+					}
+				}
+
+				resMu.Lock()
+				results[idx] = res
+				resMu.Unlock()
+
+				m.aiFilter.mu.Lock()
+				m.aiFilter.checked++
+				if res.Gemini && res.Antigravity {
+					m.aiFilter.matched++
+				}
+				m.aiFilter.mu.Unlock()
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		m.aiFilter.mu.Lock()
+		m.aiFilter.lastError = "已取消"
+		m.aiFilter.mu.Unlock()
+		return
 	}
 
 	regionNodes := map[string][]string{}
 	regionLabels := map[string]string{}
-	var results []AINodeResult
-
-	for _, n := range candidates {
-		if ctx.Err() != nil {
-			m.aiFilter.mu.Lock()
-			m.aiFilter.lastError = "已取消"
-			m.aiFilter.mu.Unlock()
-			return
+	for _, res := range results {
+		if res.Tag == "" || !res.Gemini || !res.Antigravity {
+			continue
 		}
-
-		slug, label := classifyNodeRegion(n.Tag)
-		res := AINodeResult{Tag: n.Tag, Region: label}
-
-		if hasAliveMap && aliveMap[n.Tag] <= 0 {
-			res.Reason = "offline"
-		} else if err := m.switchProbeSelector(ctx, ctrlAddr, secret, n.Tag); err != nil {
-			res.Reason = "switch selector: " + err.Error()
-		} else {
-			probeTransport.CloseIdleConnections()
-			loc, regOK, regReason := checkExitRegion(ctx, probeClient)
-			if !regOK {
-				res.Reason = "region: " + regReason
-			} else {
-				if rSlug, rLabel, ok := mapCountryCodeToRegion(loc); ok {
-					slug, label = rSlug, rLabel
-					res.Region = label
-				}
-				gemOK, gemReason := checkGeminiAccess(ctx, probeClient)
-				agOK, agReason := checkAntigravityAccess(ctx, probeClient)
-				res.Gemini = gemOK
-				res.Antigravity = agOK
-				if !gemOK {
-					res.Reason = "gemini: " + gemReason
-				} else if !agOK {
-					res.Reason = "antigravity: " + agReason
+		slug, label := classifyNodeRegion(res.Region)
+		if slug == "other" && res.Region != "" && res.Region != "其他" {
+			// res.Region came from mapCountryCodeToRegion or tag; map label back to slug
+			for _, r := range aiRegions {
+				if r.Label == res.Region {
+					slug, label = r.Slug, r.Label
+					break
 				}
 			}
+		} else if res.Region != "" {
+			label = res.Region
 		}
-
-		results = append(results, res)
-		if res.Gemini && res.Antigravity {
-			regionNodes[slug] = append(regionNodes[slug], n.Tag)
-			regionLabels[slug] = label
-		}
-
-		m.aiFilter.mu.Lock()
-		m.aiFilter.checked++
-		if res.Gemini && res.Antigravity {
-			m.aiFilter.matched++
-		}
-		m.aiFilter.results = append([]AINodeResult(nil), results...)
-		m.aiFilter.mu.Unlock()
+		regionNodes[slug] = append(regionNodes[slug], res.Tag)
+		regionLabels[slug] = label
 	}
+
+	m.aiFilter.mu.Lock()
+	m.aiFilter.results = results
+	m.aiFilter.mu.Unlock()
 
 	createdGroups, err := m.syncAIGroups(regionNodes, regionLabels)
 	m.aiFilter.mu.Lock()
@@ -464,8 +533,8 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 	}
 }
 
-func (m *Manager) switchProbeSelector(ctx context.Context, addr, secret, tag string) error {
-	u := fmt.Sprintf("http://%s/proxies/%s", addr, url.PathEscape(aiProbeSelector))
+func (m *Manager) switchProbeSelector(ctx context.Context, addr, secret, selector, tag string) error {
+	u := fmt.Sprintf("http://%s/proxies/%s", addr, url.PathEscape(selector))
 	body, _ := json.Marshal(map[string]string{"name": tag})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(body))
 	if err != nil {
