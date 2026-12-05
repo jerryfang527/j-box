@@ -20,7 +20,7 @@ import (
 )
 
 const defaultRepo = "jerryfang527/j-box"
-const defaultVersion = "v1.1.3"
+const defaultVersion = "v1.1.4"
 
 var updateMirrors = []string{
 	"",
@@ -419,7 +419,7 @@ func (s *Service) runUpdateWorker(ctx context.Context, targetVer string) {
 	defer os.Remove(tmpTar)
 
 	s.setUpdateStatus(true, "downloading", "正在下载 "+targetVer+" ...")
-	if err := downloadWithMirrors(ctx, rawURL, tmpTar); err != nil {
+	if err := s.downloadWithMirrors(ctx, targetVer, rawURL, tmpTar); err != nil {
 		if ctx.Err() != nil {
 			s.setUpdateStatus(false, "cancelled", "已取消下载")
 			return
@@ -453,6 +453,8 @@ func (s *Service) runUpdateWorker(ctx context.Context, targetVer string) {
 	}
 
 	s.updateMetaVersion(targetVer)
+	_ = os.Remove(filepath.Join(s.rootDir, "etc", "mihomo.yaml"))
+	_ = os.Remove(filepath.Join(s.rootDir, "etc", "config.json"))
 	s.setUpdateStatus(false, "done", "已更新至 "+targetVer+"，正在重启面板...")
 
 	if runtime.GOOS == "linux" {
@@ -460,6 +462,9 @@ func (s *Service) runUpdateWorker(ctx context.Context, targetVer string) {
 		go func() {
 			time.Sleep(800 * time.Millisecond)
 			_ = exec.Command("systemctl", "restart", "jbox-panel").Run()
+			if exec.Command("systemctl", "is-active", "--quiet", "jbox").Run() == nil {
+				_ = exec.Command("systemctl", "restart", "jbox").Run()
+			}
 		}()
 	}
 }
@@ -476,11 +481,17 @@ func (s *Service) updateMetaVersion(ver string) {
 	}
 }
 
-func downloadWithMirrors(ctx context.Context, rawURL, dstPath string) error {
+func (s *Service) setDownloadProgress(msg string) {
+	s.upd.mu.Lock()
+	s.upd.message = msg
+	s.upd.mu.Unlock()
+}
+
+func (s *Service) downloadWithMirrors(ctx context.Context, targetVer, rawURL, dstPath string) error {
 	var lastErr error
 	transport := &http.Transport{
-		DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
-		ResponseHeaderTimeout: 20 * time.Second,
+		DialContext:           (&net.Dialer{Timeout: 8 * time.Second}).DialContext,
+		ResponseHeaderTimeout: 12 * time.Second,
 	}
 	client := &http.Client{
 		Transport: transport,
@@ -490,33 +501,117 @@ func downloadWithMirrors(ctx context.Context, rawURL, dstPath string) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		label := "GitHub 直连"
+		if mirror != "" {
+			label = strings.TrimSuffix(strings.TrimPrefix(mirror, "https://"), "/")
+		}
+		s.setUpdateStatus(true, "downloading", "尝试下载源: "+label)
 		dlURL := mirror + rawURL
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
+
+		attemptCtx, attemptCancel := context.WithCancel(ctx)
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, dlURL, nil)
 		if err != nil {
+			attemptCancel()
 			lastErr = err
 			continue
 		}
 		req.Header.Set("User-Agent", "jbox-panel")
 		resp, err := client.Do(req)
 		if err != nil {
+			attemptCancel()
 			lastErr = err
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
 			resp.Body.Close()
-			lastErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, dlURL)
+			attemptCancel()
+			lastErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, label)
 			continue
 		}
 		f, err := os.Create(dstPath)
 		if err != nil {
 			resp.Body.Close()
+			attemptCancel()
 			return err
 		}
-		_, copyErr := io.Copy(f, resp.Body)
+
+		totalBytes := resp.ContentLength
+		var downloaded int64
+		var mu sync.Mutex
+		doneCh := make(chan struct{})
+
+		go func() {
+			ticker := time.NewTicker(2 * time.Second)
+			defer ticker.Stop()
+			start := time.Now()
+			lastCheckAt := start
+			var lastBytes int64
+			for {
+				select {
+				case <-doneCh:
+					return
+				case <-attemptCtx.Done():
+					return
+				case now := <-ticker.C:
+					mu.Lock()
+					cur := downloaded
+					mu.Unlock()
+					mb := float64(cur) / (1024 * 1024)
+					elapsed := now.Sub(start).Seconds()
+					speedKB := 0.0
+					if elapsed > 0 {
+						speedKB = float64(cur) / 1024 / elapsed
+					}
+					if totalBytes > 0 {
+						totMB := float64(totalBytes) / (1024 * 1024)
+						s.setDownloadProgress(fmt.Sprintf("正在下载 %s (%s): %.1f / %.1f MB (%.0f KB/s)", targetVer, label, mb, totMB, speedKB))
+					} else {
+						s.setDownloadProgress(fmt.Sprintf("正在下载 %s (%s): %.1f MB (%.0f KB/s)", targetVer, label, mb, speedKB))
+					}
+					// If stalled or slower than 100 KB/s over a 12s window, fail fast to next mirror.
+					if now.Sub(lastCheckAt) >= 12*time.Second {
+						delta := cur - lastBytes
+						if delta < 1200*1024 {
+							lastErr = fmt.Errorf("%s 下载过慢或卡顿 (%.0f KB/s)", label, float64(delta)/1024/now.Sub(lastCheckAt).Seconds())
+							attemptCancel()
+							return
+						}
+						lastCheckAt = now
+						lastBytes = cur
+					}
+				}
+			}
+		}()
+
+		buf := make([]byte, 32*1024)
+		var copyErr error
+		for {
+			n, rerr := resp.Body.Read(buf)
+			if n > 0 {
+				if _, werr := f.Write(buf[:n]); werr != nil {
+					copyErr = werr
+					break
+				}
+				mu.Lock()
+				downloaded += int64(n)
+				mu.Unlock()
+			}
+			if rerr != nil {
+				if rerr != io.EOF {
+					copyErr = rerr
+				}
+				break
+			}
+		}
+		close(doneCh)
 		closeErr := f.Close()
 		resp.Body.Close()
+		attemptCancel()
+
 		if copyErr != nil {
-			lastErr = copyErr
+			if lastErr == nil {
+				lastErr = copyErr
+			}
 			continue
 		}
 		if closeErr != nil {
