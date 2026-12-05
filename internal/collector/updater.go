@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -120,36 +121,109 @@ func isNewerVersion(current, latest string) bool {
 	return false
 }
 
+func (s *Service) fetchLatestTagViaRedirect(ctx context.Context) (string, error) {
+	rawURL := fmt.Sprintf("https://github.com/%s/releases/latest", s.repoName())
+	client := &http.Client{
+		Timeout: 12 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	var lastErr error
+	for _, mirror := range updateMirrors {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, mirror+rawURL, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("User-Agent", "jbox-panel")
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		loc := resp.Header.Get("Location")
+		resp.Body.Close()
+		if idx := strings.LastIndex(loc, "/tag/"); idx >= 0 {
+			tag := strings.TrimSpace(loc[idx+5:])
+			if tag != "" {
+				return tag, nil
+			}
+		}
+		lastErr = fmt.Errorf("HTTP %d from %s%s", resp.StatusCode, mirror, rawURL)
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("failed to resolve latest release tag")
+	}
+	return "", lastErr
+}
+
 func (s *Service) fetchLatestRelease(ctx context.Context) (*ghRelease, error) {
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", s.repoName())
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	tag, err := s.fetchLatestTagViaRedirect(ctx)
 	if err != nil {
-		return nil, err
+		// Fallback to GitHub API if redirect resolution failed
+		apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", s.repoName())
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+		if rerr != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", "jbox-panel")
+		resp, derr := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+		if derr != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("GitHub API status %d (%v)", resp.StatusCode, err)
+		}
+		var rel ghRelease
+		if jerr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&rel); jerr != nil || rel.TagName == "" {
+			return nil, err
+		}
+		tag = rel.TagName
+		s.upd.mu.Lock()
+		s.upd.cachedTag = rel.TagName
+		s.upd.cachedNotes = rel.Body
+		s.upd.cachedURL = rel.HTMLURL
+		s.upd.cachedAt = time.Now()
+		s.upd.mu.Unlock()
+		return &rel, nil
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "jbox-panel")
-	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
-	if err != nil {
-		return nil, err
+
+	rel := &ghRelease{
+		TagName: tag,
+		HTMLURL: fmt.Sprintf("https://github.com/%s/releases/tag/%s", s.repoName(), tag),
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub API status %d", resp.StatusCode)
+	// Best-effort fetch release notes; ignore 403 rate limits gracefully.
+	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/tags/%s", s.repoName(), tag)
+	if req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil); rerr == nil {
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", "jbox-panel")
+		if resp, derr := (&http.Client{Timeout: 6 * time.Second}).Do(req); derr == nil {
+			if resp.StatusCode == http.StatusOK {
+				var full ghRelease
+				if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&full) == nil {
+					rel.Body = full.Body
+					if full.HTMLURL != "" {
+						rel.HTMLURL = full.HTMLURL
+					}
+				}
+			}
+			resp.Body.Close()
+		}
 	}
-	var rel ghRelease
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&rel); err != nil {
-		return nil, err
-	}
-	if rel.TagName == "" {
-		return nil, fmt.Errorf("empty tag_name in release")
-	}
+
 	s.upd.mu.Lock()
 	s.upd.cachedTag = rel.TagName
 	s.upd.cachedNotes = rel.Body
 	s.upd.cachedURL = rel.HTMLURL
 	s.upd.cachedAt = time.Now()
 	s.upd.mu.Unlock()
-	return &rel, nil
+	return rel, nil
 }
 
 // HandleUpdateCheck serves GET /api/jbox/update/check.
@@ -331,7 +405,14 @@ func (s *Service) updateMetaVersion(ver string) {
 
 func downloadWithMirrors(ctx context.Context, rawURL, dstPath string) error {
 	var lastErr error
-	client := &http.Client{Timeout: 120 * time.Second}
+	transport := &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		ResponseHeaderTimeout: 20 * time.Second,
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   10 * time.Minute,
+	}
 	for _, mirror := range updateMirrors {
 		if ctx.Err() != nil {
 			return ctx.Err()
