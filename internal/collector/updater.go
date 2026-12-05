@@ -20,7 +20,7 @@ import (
 )
 
 const defaultRepo = "jerryfang527/j-box"
-const defaultVersion = "v1.1.9"
+const defaultVersion = "v1.2.0"
 
 var updateMirrors = []string{
 	"",

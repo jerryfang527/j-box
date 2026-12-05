@@ -403,6 +403,14 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 	m.aiFilter.total = len(candidates)
 	m.aiFilter.mu.Unlock()
 
+	// If any subscription nodes are not yet loaded in the running kernel (e.g. just added),
+	// restart the core first so all subscriptions participate in AI filtering.
+	if m.onAutoRestart != nil && m.hasUnloadedNodes(ctrlAddr, secret, candidates) {
+		m.setAIFilterStatus("正在重启内核以加载新订阅节点...")
+		m.onAutoRestart()
+		m.waitControllerReady(ctx, ctrlAddr, secret, 12*time.Second)
+	}
+
 	// Fast batch liveness pre-check across all nodes so dead nodes don't stall HTTPS checks.
 	var aliveMap map[string]int
 	hasAliveMap := false
@@ -593,6 +601,69 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 		} else if m.onGroupsUpdated != nil {
 			m.onGroupsUpdated()
 		}
+	}
+}
+
+func (m *Manager) setAIFilterStatus(msg string) {
+	m.aiFilter.mu.Lock()
+	m.aiFilter.lastError = ""
+	m.aiFilter.mu.Unlock()
+	_ = msg
+}
+
+func (m *Manager) hasUnloadedNodes(addr, secret string, nodes []storage.Node) bool {
+	if len(nodes) == 0 || addr == "" {
+		return false
+	}
+	u := fmt.Sprintf("http://%s/proxies", addr)
+	req, err := http.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		return false
+	}
+	if secret != "" {
+		req.Header.Set("Authorization", "Bearer "+secret)
+	}
+	resp, err := m.client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var payload struct {
+		Proxies map[string]any `json:"proxies"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&payload) != nil {
+		return false
+	}
+	for _, n := range nodes {
+		if _, ok := payload.Proxies[n.Tag]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) waitControllerReady(ctx context.Context, addr, secret string, maxWait time.Duration) {
+	deadline := time.Now().Add(maxWait)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return
+		}
+		u := fmt.Sprintf("http://%s/proxies", addr)
+		if req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil); err == nil {
+			if secret != "" {
+				req.Header.Set("Authorization", "Bearer "+secret)
+			}
+			if resp, err := m.client.Do(req); err == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					return
+				}
+			}
+		}
+		time.Sleep(800 * time.Millisecond)
 	}
 }
 
