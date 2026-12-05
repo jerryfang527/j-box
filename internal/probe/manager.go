@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -238,27 +239,41 @@ func (m *Manager) measureNode(node storage.Node, tcpOnly bool) (int, string) {
 	if !tcpOnly && m.ctrlConfig != nil {
 		addr, secret := m.ctrlConfig()
 		if addr != "" {
-			u := fmt.Sprintf(
-				"http://%s/proxies/%s/delay?timeout=5000&url=%s",
-				addr,
-				url.PathEscape(node.Tag),
-				url.QueryEscape("http://www.gstatic.com/generate_204"),
-			)
-			req, err := http.NewRequest(http.MethodGet, u, nil)
-			if err == nil {
-				if secret != "" {
-					req.Header.Set("Authorization", "Bearer "+secret)
+			tagsToTry := []string{node.Tag}
+			testURLs := []string{"http://www.gstatic.com/generate_204"}
+			if strings.EqualFold(node.Tag, "DIRECT") || node.Tag == "直连" {
+				tagsToTry = []string{"DIRECT", "direct"}
+				testURLs = []string{
+					"http://www.gstatic.com/generate_204",
+					"http://connectivitycheck.platform.hicloud.com/generate_204",
 				}
-				resp, err := m.client.Do(req)
-				if err == nil {
-					defer resp.Body.Close()
-					if resp.StatusCode == http.StatusOK {
-						var body struct {
-							Delay int `json:"delay"`
-						}
-						if json.NewDecoder(resp.Body).Decode(&body) == nil && body.Delay > 0 {
-							return body.Delay, "clash-api"
-						}
+			}
+			for _, tryTag := range tagsToTry {
+				for _, testURL := range testURLs {
+					u := fmt.Sprintf(
+						"http://%s/proxies/%s/delay?timeout=5000&url=%s",
+						addr,
+						url.PathEscape(tryTag),
+						url.QueryEscape(testURL),
+					)
+					req, err := http.NewRequest(http.MethodGet, u, nil)
+					if err != nil {
+						continue
+					}
+					if secret != "" {
+						req.Header.Set("Authorization", "Bearer "+secret)
+					}
+					resp, err := m.client.Do(req)
+					if err != nil {
+						continue
+					}
+					var body struct {
+						Delay int `json:"delay"`
+					}
+					ok := resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&body) == nil && body.Delay > 0
+					_ = resp.Body.Close()
+					if ok {
+						return body.Delay, "clash-api"
 					}
 				}
 			}
@@ -326,9 +341,16 @@ func (m *Manager) HandleNodesLatency(w http.ResponseWriter, r *http.Request) {
 	allNodes, _ := m.store.ListNodes(true)
 	var targetNodes []storage.Node
 	if len(filter) > 0 {
+		seen := map[string]bool{}
 		for _, n := range allNodes {
 			if filter[n.Tag] {
 				targetNodes = append(targetNodes, n)
+				seen[n.Tag] = true
+			}
+		}
+		for tag := range filter {
+			if !seen[tag] {
+				targetNodes = append(targetNodes, storage.Node{Tag: tag})
 			}
 		}
 	} else {
