@@ -96,7 +96,7 @@ func (m *Manager) RecordExternalDelays(delays map[string]int) {
 
 // StartFailoverLoop periodically evaluates node health and switches the primary selector if needed.
 func (m *Manager) StartFailoverLoop(ctx context.Context) {
-	ticker := time.NewTicker(60 * time.Second)
+	ticker := time.NewTicker(180 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
@@ -118,7 +118,7 @@ func (m *Manager) runProbeOnce(forceTCPFallback bool) []map[string]any {
 
 func (m *Manager) probeGroupDelays(addr, secret string) (map[string]int, bool) {
 	u := fmt.Sprintf(
-		"http://%s/group/AUTO/delay?timeout=5000&url=%s",
+		"http://%s/group/AUTO/delay?timeout=3500&url=%s",
 		addr,
 		url.QueryEscape("http://www.gstatic.com/generate_204"),
 	)
@@ -129,7 +129,7 @@ func (m *Manager) probeGroupDelays(addr, secret string) (map[string]int, bool) {
 	if secret != "" {
 		req.Header.Set("Authorization", "Bearer "+secret)
 	}
-	resp, err := (&http.Client{Timeout: 25 * time.Second}).Do(req)
+	resp, err := (&http.Client{Timeout: 45 * time.Second}).Do(req)
 	if err != nil {
 		return nil, false
 	}
@@ -151,7 +151,7 @@ func (m *Manager) probeNodes(nodes []storage.Node, forceTCPFallback bool) []map[
 
 	var batchDelays map[string]int
 	batchOK := false
-	if !forceTCPFallback && m.ctrlConfig != nil {
+	if !forceTCPFallback && m.ctrlConfig != nil && len(nodes) > 100 {
 		if addr, secret := m.ctrlConfig(); addr != "" {
 			batchDelays, batchOK = m.probeGroupDelays(addr, secret)
 		}
