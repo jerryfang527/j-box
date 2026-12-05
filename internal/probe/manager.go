@@ -29,6 +29,7 @@ type Manager struct {
 	mu         sync.RWMutex
 	last       string
 	activeTag  string
+	failCounts map[string]int
 	latencyVer atomic.Int64
 }
 
@@ -37,7 +38,8 @@ func NewManager(store *storage.Store, ctrlConfig ControllerConfigFunc) *Manager 
 	m := &Manager{
 		store:      store,
 		ctrlConfig: ctrlConfig,
-		client:     &http.Client{Timeout: 6 * time.Second},
+		client:     &http.Client{Timeout: 8 * time.Second},
+		failCounts: make(map[string]int),
 	}
 	m.latencyVer.Store(1)
 	return m
@@ -98,14 +100,50 @@ func (m *Manager) runProbeOnce(forceTCPFallback bool) []map[string]any {
 	return m.probeNodes(nodes, forceTCPFallback)
 }
 
+func (m *Manager) probeGroupDelays(addr, secret string) (map[string]int, bool) {
+	u := fmt.Sprintf(
+		"http://%s/group/AUTO/delay?timeout=5000&url=%s",
+		addr,
+		url.QueryEscape("http://www.gstatic.com/generate_204"),
+	)
+	req, err := http.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		return nil, false
+	}
+	if secret != "" {
+		req.Header.Set("Authorization", "Bearer "+secret)
+	}
+	resp, err := (&http.Client{Timeout: 25 * time.Second}).Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false
+	}
+	var delays map[string]int
+	if json.NewDecoder(resp.Body).Decode(&delays) != nil || len(delays) == 0 {
+		return nil, false
+	}
+	return delays, true
+}
+
 func (m *Manager) probeNodes(nodes []storage.Node, forceTCPFallback bool) []map[string]any {
 	if len(nodes) == 0 {
 		return []map[string]any{}
 	}
 
+	var batchDelays map[string]int
+	batchOK := false
+	if !forceTCPFallback && m.ctrlConfig != nil {
+		if addr, secret := m.ctrlConfig(); addr != "" {
+			batchDelays, batchOK = m.probeGroupDelays(addr, secret)
+		}
+	}
+
 	results := make([]map[string]any, len(nodes))
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 12)
+	sem := make(chan struct{}, 24)
 
 	for i, n := range nodes {
 		wg.Add(1)
@@ -114,10 +152,34 @@ func (m *Manager) probeNodes(nodes []storage.Node, forceTCPFallback bool) []map[
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			ms, method := m.measureNode(node, forceTCPFallback)
-			if ms < 0 {
-				ms = 0
+			var ms int
+			var method string
+			if batchOK {
+				if d, ok := batchDelays[node.Tag]; ok && d > 0 {
+					ms = d
+					method = "clash-group"
+				} else {
+					ms = -1
+					method = "clash-group"
+				}
+			} else {
+				ms, method = m.measureNode(node, forceTCPFallback)
 			}
+
+			m.mu.Lock()
+			if ms > 0 {
+				m.failCounts[node.Tag] = 0
+			} else {
+				m.failCounts[node.Tag]++
+				fails := m.failCounts[node.Tag]
+				if node.LatencyMs > 0 && fails < 2 {
+					ms = node.LatencyMs
+				} else {
+					ms = 0
+				}
+			}
+			m.mu.Unlock()
+
 			score := computeScore(ms)
 			_ = m.store.UpdateNodeMetrics(node.Tag, ms, score)
 			_ = m.store.RecordLatencySample(node.Tag, ms, score)

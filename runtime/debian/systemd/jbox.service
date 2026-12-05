@@ -2,7 +2,7 @@
 # Restart=on-failure + 启动限流(120 秒内最多拉 5 次);起内核前后的系统层动作在 debian/bin/jbox-ctl 里
 [Unit]
 Description=Jbox router core
-Documentation=https://github.com/liandu2024/Jbox
+Documentation=https://github.com/jerryfang527/j-box
 After=network-online.target jbox-panel.service
 Wants=network-online.target
 StartLimitIntervalSec=120

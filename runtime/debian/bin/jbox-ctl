@@ -255,8 +255,8 @@ pre_start() {
 		jbox_apply_mark_rule
 	else
 		ENTRY_BYPASS="$JBOX_ROOT/etc/mihomo-entry-bypass.nft"
-		if [ -s "$ENTRY_BYPASS" ]; then
-			command -v nft >/dev/null 2>&1 && [ -n "$(jbox_entry_bypass)" ] && jbox_apply_nft || return 1
+		if [ -s "$ENTRY_BYPASS" ] && command -v nft >/dev/null 2>&1 && [ -n "$(jbox_entry_bypass)" ]; then
+			jbox_apply_nft || return 1
 		fi
 	fi
 	jbox_enable_forward

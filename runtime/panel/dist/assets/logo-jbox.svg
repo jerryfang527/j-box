@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 168 40" fill="none">
+  <g transform="translate(2, 4)">
+    <polygon points="16,2 30,9.5 16,17 2,9.5" fill="#34d399"/>
+    <polygon points="2,9.5 16,17 16,31 2,23.5" fill="#059669"/>
+    <polygon points="30,9.5 30,23.5 16,31 16,17" fill="#10b981"/>
+    <polygon points="16,6 24,10.2 16,14.5 8,10.2" fill="#ecfdf5" opacity="0.85"/>
+  </g>
+  <text x="42" y="27" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="22" font-weight="800" letter-spacing="1.5" fill="#94a3b8">J-BOX</text>
+</svg>

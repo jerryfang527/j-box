@@ -40,15 +40,18 @@ type Service struct {
 	store          *storage.Store
 	bwMu           sync.Mutex
 	bwMeasurements map[string]*bandwidthEntry
+	upd            updateState
 }
 
 // NewService creates a collector Service.
 func NewService(rootDir string, store *storage.Store) *Service {
-	return &Service{
+	s := &Service{
 		rootDir:        rootDir,
 		store:          store,
 		bwMeasurements: make(map[string]*bandwidthEntry),
 	}
+	s.startAutoUpdater()
+	return s
 }
 
 // HandleSystemResources serves GET /api/jbox/system/resources.
@@ -312,16 +315,13 @@ func (s *Service) HandleTutorialVideos(w http.ResponseWriter, r *http.Request) {
 
 // HandleUpdateStatus serves GET /api/jbox/update/status.
 func (s *Service) HandleUpdateStatus(w http.ResponseWriter, r *http.Request) {
-	ver := "v0.1.503-jbox"
+	ver := s.currentVersion()
 	geoDate := "2026-11-30T03:39:14Z"
 	sbVer := "1.14.4-jbox-66"
 	mhVer := "v1.19.34-jbox.27"
 	if b, err := os.ReadFile(filepath.Join(s.rootDir, "meta.json")); err == nil {
 		var meta map[string]any
 		if json.Unmarshal(b, &meta) == nil {
-			if v, ok := meta["version"].(string); ok && v != "" {
-				ver = v
-			}
 			if v, ok := meta["geoDate"].(string); ok && v != "" {
 				geoDate = v
 			}
@@ -333,13 +333,14 @@ func (s *Service) HandleUpdateStatus(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	updRunning, updStage, updMsg, updLogs := s.getUpdateStatusSnapshot()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":        ver,
 		"builtAt":        geoDate,
 		"channel":        map[string]any{"mode": "direct", "prefix": ""},
 		"geoDate":        geoDate,
 		"geoVersion":     "12f5451acf88c4b7e49ec0cca0b20f9cde36bfa7",
-		"logTail":        "",
+		"logTail":        updLogs,
 		"singboxVersion": sbVer,
 		"mihomoVersion":  mhVer,
 		"geoCounts": map[string]int{
@@ -347,30 +348,11 @@ func (s *Service) HandleUpdateStatus(w http.ResponseWriter, r *http.Request) {
 			"geoip":   260,
 		},
 		"status": map[string]any{
-			"running": false,
-			"stage":   "idle",
-			"message": "",
+			"running": updRunning,
+			"stage":   updStage,
+			"message": updMsg,
 		},
 	})
-}
-
-// HandleUpdateCheck serves GET /api/jbox/update/check.
-func (s *Service) HandleUpdateCheck(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"currentVersion": "custom",
-		"latestVersion":  "custom",
-		"hasUpdate":      false,
-	})
-}
-
-// HandleUpdateNotes serves GET /api/jbox/update/notes.
-func (s *Service) HandleUpdateNotes(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"notes": ""})
-}
-
-// HandleUpdateAction serves POST /api/jbox/update/run and /cancel.
-func (s *Service) HandleUpdateAction(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // HandleTraffic serves /api/jbox/traffic/{day,month,drill,usage}.
