@@ -31,31 +31,20 @@
     if (tab) {
       return tab === "订阅管理" || tab === "出站节点";
     }
-    // Fallback only if tab bar classes weren't matched: check visible headings inside <main>
-    const main = document.querySelector("main");
-    if (!main) return false;
-    const txt = main.textContent || "";
-    return (txt.includes("订阅分享") || txt.includes("新增节点组")) &&
-           !txt.includes("后端设置") && !txt.includes("DNS 上游");
+    const box = document.querySelector("#app .overflow-x-hidden.overflow-y-auto");
+    if (!box) return false;
+    const txt = box.textContent || "";
+    return txt.includes("订阅分享") || txt.includes("新增节点组");
   }
 
   function findMountTarget() {
-    const main = document.querySelector("main");
-    if (!main) return null;
-    // Find the content wrapper inside <main> that holds the settings cards (below the tab bar)
-    const wrappers = main.querySelectorAll("div");
-    for (const div of wrappers) {
-      if (div.id === BAR_ID || div.closest("#" + BAR_ID)) continue;
-      const firstCard = Array.from(div.children).find((ch) =>
-        ch.id !== BAR_ID &&
-        (ch.classList.contains("card") || ch.querySelector(".card")) &&
-        (ch.textContent || "").match(/订阅分享|新增节点组|订阅|出站节点/)
-      );
-      if (firstCard && div !== document.body && div.id !== "app") {
-        return { container: div, before: firstCard };
-      }
+    const box = document.querySelector("#app .overflow-x-hidden.overflow-y-auto");
+    if (!box) return null;
+    const inner = box.firstElementChild;
+    if (inner && inner.tagName === "DIV" && !inner.classList.contains("card") && inner.children.length > 0) {
+      return { container: inner, before: inner.firstElementChild };
     }
-    return null;
+    return { container: box, before: box.firstElementChild };
   }
 
   async function api(path, opts = {}) {
