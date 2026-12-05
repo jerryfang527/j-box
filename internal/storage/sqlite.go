@@ -445,7 +445,7 @@ func (s *Store) UpdateNodeMetrics(tag string, latencyMs int, score float64) erro
 	return err
 }
 
-// RenameNodesByTag atomically renames node tags in nodes and latency_samples.
+// RenameNodesByTag atomically renames node tags in nodes, latency_samples, and groups.
 func (s *Store) RenameNodesByTag(renames map[string]string) error {
 	if len(renames) == 0 {
 		return nil
@@ -464,6 +464,65 @@ func (s *Store) RenameNodesByTag(renames map[string]string) error {
 		}
 		_, _ = tx.Exec(`UPDATE latency_samples SET tag = ? WHERE tag = ?`, newTag, oldTag)
 	}
+
+	// Keep existing proxy groups (e.g. user-created static groups) in sync with renamed node tags.
+	rows, err := tx.Query(`SELECT id, outbounds_json FROM groups`)
+	if err == nil {
+		type grpUpdate struct {
+			id   string
+			json string
+		}
+		var updates []grpUpdate
+		for rows.Next() {
+			var gid, raw string
+			if rows.Scan(&gid, &raw) != nil || raw == "" {
+				continue
+			}
+			var obj map[string]any
+			if json.Unmarshal([]byte(raw), &obj) != nil {
+				continue
+			}
+			changed := false
+			for _, key := range []string{"members", "outbounds"} {
+				if arr, ok := obj[key].([]any); ok {
+					for i, v := range arr {
+						if sTag, ok := v.(string); ok {
+							if nTag, hit := renames[sTag]; hit && nTag != "" {
+								arr[i] = nTag
+								changed = true
+							}
+						}
+					}
+				}
+			}
+			if lanes, ok := obj["lanes"].([]any); ok {
+				for _, l := range lanes {
+					if lm, ok := l.(map[string]any); ok {
+						if arr, ok := lm["members"].([]any); ok {
+							for i, v := range arr {
+								if sTag, ok := v.(string); ok {
+									if nTag, hit := renames[sTag]; hit && nTag != "" {
+										arr[i] = nTag
+										changed = true
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			if changed {
+				if b, err := json.Marshal(obj); err == nil {
+					updates = append(updates, grpUpdate{id: gid, json: string(b)})
+				}
+			}
+		}
+		_ = rows.Close()
+		for _, u := range updates {
+			_, _ = tx.Exec(`UPDATE groups SET outbounds_json = ? WHERE id = ?`, u.json, u.id)
+		}
+	}
+
 	return tx.Commit()
 }
 
