@@ -235,27 +235,44 @@ func (m *Manager) probeNodes(nodes []storage.Node, forceTCPFallback bool) []map[
 	return results
 }
 
-func (m *Manager) measureNode(node storage.Node, tcpOnly bool) (int, string) {
-	if !tcpOnly && m.ctrlConfig != nil {
+func (m *Manager) measureNodeWithURL(tag, customURL, expected string, timeoutMs int) (int, string) {
+	if m.ctrlConfig != nil {
 		addr, secret := m.ctrlConfig()
 		if addr != "" {
-			tagsToTry := []string{node.Tag}
-			testURLs := []string{"http://www.gstatic.com/generate_204"}
-			if strings.EqualFold(node.Tag, "DIRECT") || node.Tag == "直连" {
+			if timeoutMs <= 0 {
+				timeoutMs = 5000
+			}
+			tagsToTry := []string{tag}
+			defaultURL := customURL
+			if defaultURL == "" {
+				defaultURL = "http://www.gstatic.com/generate_204"
+			}
+			testURLs := []string{defaultURL}
+			if strings.EqualFold(tag, "DIRECT") || tag == "直连" {
 				tagsToTry = []string{"DIRECT", "direct"}
 				testURLs = []string{
+					defaultURL,
 					"http://www.gstatic.com/generate_204",
 					"http://connectivitycheck.platform.hicloud.com/generate_204",
 				}
 			}
+			seenURL := map[string]bool{}
 			for _, tryTag := range tagsToTry {
 				for _, testURL := range testURLs {
+					if testURL == "" || seenURL[tryTag+"|"+testURL] {
+						continue
+					}
+					seenURL[tryTag+"|"+testURL] = true
 					u := fmt.Sprintf(
-						"http://%s/proxies/%s/delay?timeout=5000&url=%s",
+						"http://%s/proxies/%s/delay?timeout=%d&url=%s",
 						addr,
 						url.PathEscape(tryTag),
+						timeoutMs,
 						url.QueryEscape(testURL),
 					)
+					if expected != "" {
+						u += "&expected=" + url.QueryEscape(expected)
+					}
 					req, err := http.NewRequest(http.MethodGet, u, nil)
 					if err != nil {
 						continue
@@ -277,8 +294,16 @@ func (m *Manager) measureNode(node storage.Node, tcpOnly bool) (int, string) {
 					}
 				}
 			}
-			// Do not fall back to local tcpPing when Clash API is active (avoids bogus 1ms TUN RTT).
 			return -1, "clash-api"
+		}
+	}
+	return -1, "clash-api"
+}
+
+func (m *Manager) measureNode(node storage.Node, tcpOnly bool) (int, string) {
+	if !tcpOnly && m.ctrlConfig != nil {
+		if addr, _ := m.ctrlConfig(); addr != "" {
+			return m.measureNodeWithURL(node.Tag, "", "", 5000)
 		}
 	}
 	return tcpPing(node.Server, node.Port, 3*time.Second), "tcp"
@@ -314,14 +339,128 @@ func (m *Manager) trySwitchSelector(tag string) {
 
 // HandleNodesLatency serves POST /api/jbox/nodes/latency.
 func (m *Manager) HandleNodesLatency(w http.ResponseWriter, r *http.Request) {
+	type latencyJob struct {
+		Tag      string `json:"tag"`
+		URL      string `json:"url"`
+		Expected string `json:"expected"`
+		Record   *bool  `json:"record"`
+	}
 	var req struct {
-		Nodes []string `json:"nodes"`
-		Names []string `json:"names"`
-		Node  string   `json:"node"`
-		Group string   `json:"group"`
+		Jobs      []latencyJob `json:"jobs"`
+		TimeoutMs int          `json:"timeoutMs"`
+		Progress  bool         `json:"progress"`
+		Nodes     []string     `json:"nodes"`
+		Names     []string     `json:"names"`
+		Node      string       `json:"node"`
+		Group     string       `json:"group"`
 	}
 	if r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+
+	if len(req.Jobs) > 0 {
+		useNDJSON := req.Progress || strings.Contains(r.Header.Get("Accept"), "application/x-ndjson")
+		var flusher http.Flusher
+		var writeMu sync.Mutex
+		if useNDJSON {
+			w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ = w.(http.Flusher)
+		}
+
+		timeoutMs := req.TimeoutMs
+		if timeoutMs <= 0 {
+			timeoutMs = 5000
+		}
+		out := make([]map[string]any, len(req.Jobs))
+		histMap := map[string][]map[string]any{}
+		var histMu sync.Mutex
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 24)
+		nowISO := time.Now().UTC().Format(time.RFC3339)
+
+		for i, job := range req.Jobs {
+			wg.Add(1)
+			go func(idx int, j latencyJob) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+
+				ms, method := m.measureNodeWithURL(j.Tag, j.URL, j.Expected, timeoutMs)
+				if ms < 0 {
+					ms = 0
+				}
+				ok := ms > 0
+				score := computeScore(ms)
+				shouldRecord := j.Record == nil || *j.Record
+				if shouldRecord && j.Tag != "" {
+					if m.store != nil {
+						_ = m.store.UpdateNodeMetrics(j.Tag, ms, score)
+						_ = m.store.RecordLatencySample(j.Tag, ms, score)
+					}
+					histMu.Lock()
+					uStr := j.URL
+					if uStr == "" {
+						uStr = "http://www.gstatic.com/generate_204"
+					}
+					histMap[j.Tag] = append(histMap[j.Tag], map[string]any{
+						"time":     nowISO,
+						"delay":    ms,
+						"url":      uStr,
+						"expected": j.Expected,
+						"node":     j.Tag,
+					})
+					histMu.Unlock()
+				}
+				reason := ""
+				if !ok {
+					reason = "connect_failed"
+				}
+				out[idx] = map[string]any{
+					"ok":        ok,
+					"name":      j.Tag,
+					"tag":       j.Tag,
+					"node":      j.Tag,
+					"delay":     ms,
+					"latencyMs": ms,
+					"score":     score,
+					"method":    method,
+					"reason":    reason,
+				}
+				if useNDJSON {
+					writeMu.Lock()
+					line, _ := json.Marshal(map[string]any{"done": []int{idx}})
+					_, _ = w.Write(append(line, '\n'))
+					if flusher != nil {
+						flusher.Flush()
+					}
+					writeMu.Unlock()
+				}
+			}(i, job)
+		}
+		wg.Wait()
+		m.BumpLatencyVersion()
+
+		fullHistory, _ := m.buildLatencyHistoryMap("")
+		for k, v := range histMap {
+			if len(fullHistory[k]) == 0 {
+				fullHistory[k] = v
+			}
+		}
+		payload := map[string]any{
+			"results": out,
+			"history": fullHistory,
+		}
+		if useNDJSON {
+			line, _ := json.Marshal(payload)
+			_, _ = w.Write(append(line, '\n'))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
+		}
+		writeJSON(w, http.StatusOK, payload)
+		return
 	}
 	filter := map[string]bool{}
 	for _, n := range req.Nodes {

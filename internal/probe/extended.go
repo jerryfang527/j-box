@@ -476,8 +476,7 @@ func (m *Manager) HandleBusinessPreferenceStatus(w http.ResponseWriter, r *http.
 }
 
 // HandleLatencyHistory serves /api/jbox/latency-history*.
-func (m *Manager) HandleLatencyHistory(w http.ResponseWriter, r *http.Request) {
-	tag := r.URL.Query().Get("tag")
+func (m *Manager) buildLatencyHistoryMap(tag string) (map[string][]map[string]any, any) {
 	limit := 2000
 	if tag != "" {
 		limit = 200
@@ -498,6 +497,12 @@ func (m *Manager) HandleLatencyHistory(w http.ResponseWriter, r *http.Request) {
 			"node":     s.Tag,
 		})
 	}
+	return historyMap, samples
+}
+
+func (m *Manager) HandleLatencyHistory(w http.ResponseWriter, r *http.Request) {
+	tag := r.URL.Query().Get("tag")
+	historyMap, samples := m.buildLatencyHistoryMap(tag)
 	if tag == "" && m.ctrlConfig != nil {
 		if addr, sec := m.ctrlConfig(); addr != "" {
 			req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/proxies", nil)
