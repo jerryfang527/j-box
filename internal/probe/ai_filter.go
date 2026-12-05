@@ -375,11 +375,13 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 	}
 
 	proxyURL, _ := url.Parse(aiProbeProxyURL)
+	probeTransport := &http.Transport{
+		Proxy:             http.ProxyURL(proxyURL),
+		DisableKeepAlives: true,
+	}
 	probeClient := &http.Client{
-		Timeout: 6 * time.Second,
-		Transport: &http.Transport{
-			Proxy: http.ProxyURL(proxyURL),
-		},
+		Timeout:   6 * time.Second,
+		Transport: probeTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -405,6 +407,7 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 		} else if err := m.switchProbeSelector(ctx, ctrlAddr, secret, n.Tag); err != nil {
 			res.Reason = "switch selector: " + err.Error()
 		} else {
+			probeTransport.CloseIdleConnections()
 			loc, regOK, regReason := checkExitRegion(ctx, probeClient)
 			if !regOK {
 				res.Reason = "region: " + regReason

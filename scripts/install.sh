@@ -9,7 +9,7 @@
 set -e
 
 REPO="${JBOX_REPO:-jerryfang527/j-box}"
-VERSION="${JBOX_VERSION:-v1.0.8}"
+VERSION="${JBOX_VERSION:-v1.0.9}"
 JBOX_ROOT="${JBOX_ROOT:-/opt/jbox}"
 DEFAULT_PORT="${PORT:-3036}"
 TARBALL="${JBOX_TARBALL:-}"
