@@ -404,6 +404,9 @@ func (m *Manager) RestartCore() error {
 		return err
 	}
 	_, err := m.runControl("restart")
+	if err == nil {
+		m.clearPendingRestart()
+	}
 	return err
 }
 
