@@ -172,6 +172,7 @@ func (s *Service) profileResponse(p engine.Profile) map[string]any {
 		"directDns":      p.DirectDNS,
 		"proxyDns":       p.ProxyDNS,
 		"ipv6":           p.IPv6,
+		"sniffer":        p.SnifferEnabled(),
 		"dns":            pmap["dns"],
 		"rules":          pmap["rules"],
 		"routing":        pmap["routing"],

@@ -64,11 +64,22 @@ type Profile struct {
 	DirectDNS      string         `json:"directDns"`
 	ProxyDNS       string         `json:"proxyDns"`
 	IPv6           bool           `json:"ipv6"`
+	Sniffer        *bool          `json:"sniffer"`
 	DNS            ProfileDNS     `json:"dns"`
 	Rules          ProfileRules   `json:"rules"`
 	Routing        ProfileRouting `json:"routing"`
 	Updates        ProfileUpdates `json:"updates"`
 }
+
+// SnifferEnabled reports whether domain sniffing is enabled (defaults to true).
+func (p Profile) SnifferEnabled() bool {
+	if p.Sniffer == nil {
+		return true
+	}
+	return *p.Sniffer
+}
+
+func boolPtr(v bool) *bool { return &v }
 
 // DefaultProfile returns a sensible baseline profile matching Jbox defaults.
 func DefaultProfile() Profile {
@@ -98,6 +109,7 @@ func DefaultProfile() Profile {
 		DirectDNS:      "223.5.5.5",
 		ProxyDNS:       "https://dns.google/dns-query",
 		IPv6:           false,
+		Sniffer:        boolPtr(true),
 		DNS:            dns,
 		Rules:          rules,
 		Routing: ProfileRouting{
@@ -483,10 +495,16 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 	}
 
 	var sbRules []map[string]any
-	sbRules = append(sbRules,
-		map[string]any{"action": "sniff"},
-		map[string]any{"protocol": "dns", "action": "hijack-dns"},
-	)
+	if p.SnifferEnabled() {
+		sbRules = append(sbRules,
+			map[string]any{"action": "sniff"},
+			map[string]any{"protocol": "dns", "action": "hijack-dns"},
+		)
+	} else {
+		sbRules = append(sbRules,
+			map[string]any{"port": 53, "action": "hijack-dns"},
+		)
+	}
 	for i := 0; i < 16; i++ {
 		sbRules = append(sbRules, map[string]any{
 			"inbound":  []string{fmt.Sprintf("ai-probe-in-%d", i)},
@@ -871,6 +889,40 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 		mhFallbackDNS = []string{p.DirectDNS}
 	}
 	mhRuleProviders, mhRules := buildMihomoRulesAndProviders(p, seenGroup, enabledGroup)
+	mhSniffer := map[string]any{"enable": false}
+	if p.SnifferEnabled() {
+		mhSniffer = map[string]any{
+			"enable":               true,
+			"force-dns-mapping":    true,
+			"parse-pure-ip":        true,
+			"override-destination": true,
+			"sniff": map[string]any{
+				"HTTP": map[string]any{
+					"ports":                []any{80, "8080-8880"},
+					"override-destination": true,
+				},
+				"TLS": map[string]any{
+					"ports": []any{443, 8443},
+				},
+				"QUIC": map[string]any{
+					"ports": []any{443, 8443},
+				},
+			},
+			"skip-domain": []string{
+				"Mijia Cloud",
+				"dlg.io.mi.com",
+				"+.push.apple.com",
+			},
+			"skip-dst-address": []string{
+				"127.0.0.0/8",
+				"10.0.0.0/8",
+				"172.16.0.0/12",
+				"192.168.0.0/16",
+				"fc00::/7",
+				"fe80::/10",
+			},
+		}
+	}
 	cfg := map[string]any{
 		"mixed-port":          p.MixedPort,
 		"allow-lan":           true,
@@ -886,6 +938,7 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 			"auto-route":            true,
 			"auto-detect-interface": true,
 		},
+		"sniffer": mhSniffer,
 		"dns": map[string]any{
 			"enable":        true,
 			"enhanced-mode": "fake-ip",
