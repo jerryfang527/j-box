@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	aiProbeWorkers    = 8
+	aiProbeWorkers    = 16
 	aiProbeBasePort   = 17890
 	aiMainGroupID     = "ai-gemini-antigravity"
 	aiMainGroupName   = "Gemini & Antigravity"
@@ -402,7 +402,7 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 				DisableKeepAlives: true,
 			}
 			probeClient := &http.Client{
-				Timeout:   6 * time.Second,
+				Timeout:   4 * time.Second,
 				Transport: probeTransport,
 				CheckRedirect: func(req *http.Request, via []*http.Request) error {
 					return http.ErrUseLastResponse
@@ -596,26 +596,42 @@ func checkGeminiAccess(ctx context.Context, client *http.Client) (bool, string) 
 }
 
 func checkAntigravityAccess(ctx context.Context, client *http.Client) (bool, string) {
-	for _, target := range []string{
+	targets := []string{
 		"https://antigravity.google",
 		"https://daily-cloudcode-pa.googleapis.com/",
-	} {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
-		if err != nil {
-			return false, err.Error()
-		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-		resp, err := client.Do(req)
-		if err != nil {
-			return false, err.Error()
-		}
-		loc := strings.ToLower(resp.Header.Get("Location"))
-		resp.Body.Close()
-		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnavailableForLegalReasons || resp.StatusCode >= 500 {
-			return false, fmt.Sprintf("%s HTTP %d", target, resp.StatusCode)
-		}
-		if strings.Contains(loc, "sorry/index") {
-			return false, "captcha redirect"
+	}
+	errs := make([]string, len(targets))
+	var wg sync.WaitGroup
+	for i, target := range targets {
+		wg.Add(1)
+		go func(idx int, u string) {
+			defer wg.Done()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+			if err != nil {
+				errs[idx] = err.Error()
+				return
+			}
+			req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+			resp, err := client.Do(req)
+			if err != nil {
+				errs[idx] = err.Error()
+				return
+			}
+			loc := strings.ToLower(resp.Header.Get("Location"))
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnavailableForLegalReasons || resp.StatusCode >= 500 {
+				errs[idx] = fmt.Sprintf("%s HTTP %d", u, resp.StatusCode)
+				return
+			}
+			if strings.Contains(loc, "sorry/index") {
+				errs[idx] = "captcha redirect"
+			}
+		}(i, target)
+	}
+	wg.Wait()
+	for _, e := range errs {
+		if e != "" {
+			return false, e
 		}
 	}
 	return true, ""

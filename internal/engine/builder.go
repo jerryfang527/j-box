@@ -436,7 +436,7 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 			"outbounds": obs,
 		})
 	}
-	for i := 0; i < 8; i++ {
+	for i := 0; i < 16; i++ {
 		allOutbounds = append(allOutbounds, map[string]any{
 			"type":      "selector",
 			"tag":       fmt.Sprintf("__AI_PROBE_%d__", i),
@@ -457,7 +457,7 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 			"listen_port": p.MixedPort,
 		},
 	}
-	for i := 0; i < 8; i++ {
+	for i := 0; i < 16; i++ {
 		inbounds = append(inbounds, map[string]any{
 			"type":        "mixed",
 			"tag":         fmt.Sprintf("ai-probe-in-%d", i),
@@ -487,7 +487,7 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 		map[string]any{"action": "sniff"},
 		map[string]any{"protocol": "dns", "action": "hijack-dns"},
 	)
-	for i := 0; i < 8; i++ {
+	for i := 0; i < 16; i++ {
 		sbRules = append(sbRules, map[string]any{
 			"inbound":  []string{fmt.Sprintf("ai-probe-in-%d", i)},
 			"outbound": fmt.Sprintf("__AI_PROBE_%d__", i),
@@ -846,7 +846,7 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 		})
 	}
 
-	for i := 0; i < 8; i++ {
+	for i := 0; i < 16; i++ {
 		proxyGroups = append(proxyGroups, map[string]any{
 			"name":    fmt.Sprintf("__AI_PROBE_%d__", i),
 			"type":    "select",
@@ -855,8 +855,8 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 		})
 	}
 
-	mhListeners := make([]map[string]any, 0, 8)
-	for i := 0; i < 8; i++ {
+	mhListeners := make([]map[string]any, 0, 16)
+	for i := 0; i < 16; i++ {
 		mhListeners = append(mhListeners, map[string]any{
 			"name":   fmt.Sprintf("ai-probe-%d", i),
 			"type":   "mixed",
