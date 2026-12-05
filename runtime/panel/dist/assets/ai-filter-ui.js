@@ -31,20 +31,22 @@
     if (tab) {
       return tab === "订阅管理" || tab === "出站节点";
     }
-    const box = document.querySelector("#app .overflow-x-hidden.overflow-y-auto");
+    const box = document.querySelector("#app .min-h-0.flex-1.overflow-hidden");
     if (!box) return false;
     const txt = box.textContent || "";
-    return txt.includes("订阅分享") || txt.includes("新增节点组");
+    return txt.includes("订阅分享") || txt.includes("所有-自动") || txt.includes("新增节点组");
   }
 
   function findMountTarget() {
-    const box = document.querySelector("#app .overflow-x-hidden.overflow-y-auto");
+    const box = document.querySelector("#app .min-h-0.flex-1.overflow-hidden");
     if (!box) return null;
-    const inner = box.firstElementChild;
-    if (inner && inner.tagName === "DIV" && !inner.classList.contains("card") && inner.children.length > 0) {
-      return { container: inner, before: inner.firstElementChild };
+    const scroll = box.querySelector(".overflow-y-auto") || box.firstElementChild || box;
+    if (!scroll) return null;
+    const first = scroll.firstElementChild;
+    if (first && first.tagName === "DIV" && !first.classList.contains("card") && first.className.includes("flex-col")) {
+      return { container: first, before: first.firstElementChild };
     }
-    return { container: box, before: box.firstElementChild };
+    return { container: scroll, before: scroll.firstElementChild };
   }
 
   async function api(path, opts = {}) {
@@ -164,7 +166,7 @@
   function buildBar() {
     const bar = document.createElement("div");
     bar.id = BAR_ID;
-    bar.className = "card bg-base-100 border border-base-300/60 mb-3 px-4 py-3 shadow-sm";
+    bar.className = "card bg-base-100 border border-base-300/60 mb-3 px-4 py-3 shadow-sm shrink-0";
     bar.innerHTML = `
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-col gap-0.5">
