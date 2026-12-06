@@ -50,13 +50,13 @@ curl -fsSL https://raw.githubusercontent.com/jerryfang527/j-box/main/install.sh 
 curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jerryfang527/j-box/main/install.sh | sh
 ```
 
-### 3. 指定面板端口安装（默认 `3036`）
+### 3. 指定面板端口安装（默认 `7777`）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jerryfang527/j-box/main/install.sh | sh -s -- --port 3080
 ```
 
-安装完成后，浏览器访问 `http://<设备IP>:3036` 即可设置初始管理密码并进入面板。
+安装完成后，浏览器访问 `http://<设备IP>:7777` 即可设置初始管理密码并进入面板。
 
 ---
 
@@ -125,16 +125,16 @@ curl -fsSL https://raw.githubusercontent.com/jerryfang527/j-box/main/uninstall.s
 ```bash
 go test ./...
 go build -o bin/jbox-panel ./cmd/jbox-panel
-JBOX_ROOT=$PWD/runtime PORT=3036 ./bin/jbox-panel serve
+JBOX_ROOT=$PWD/runtime PORT=7777 ./bin/jbox-panel serve
 ```
 
 ### 2. 交叉编译并打包 Release
 
 ```bash
-sh scripts/build-release.sh v2.0.3
+sh scripts/build-release.sh v2.0.4
 ```
 
-产物输出在 `dist/jbox-v2.0.3-linux-amd64.tar.gz`，同时 `bin/jbox-panel-linux-amd64` 可通过 `sh scripts/deploy-linux.sh <目标IP>` 快速部署到测试机。
+产物输出在 `dist/jbox-v2.0.4-linux-amd64.tar.gz`，同时 `bin/jbox-panel-linux-amd64` 可通过 `sh scripts/deploy-linux.sh <目标IP>` 快速部署到测试机。
 
 ### 3. 版本号规范（语义化版本 `a.b.c`）
 

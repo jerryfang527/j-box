@@ -1044,7 +1044,7 @@ func (s *Service) HandleClientConfig(w http.ResponseWriter, r *http.Request) {
 	if hostname == "" {
 		hostname = "jbox"
 	}
-	port := 3036
+	port := 7777
 	if pRaw := os.Getenv("PORT"); pRaw != "" {
 		if pv, err := strconv.Atoi(pRaw); err == nil && pv > 0 {
 			port = pv

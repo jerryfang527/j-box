@@ -20,9 +20,9 @@ elif [ -f "$JBOX_ROOT/openwrt/bin/jbox" ] && { [ ! -e /usr/local/bin/jbox ] || [
 	ln -sf "$JBOX_ROOT/openwrt/bin/jbox" /usr/local/bin/jbox 2>/dev/null
 fi
 
-# 面板端口的算法和 OpenWrt 脚本一致(data/panel-port 没有就是 2026)
+# 面板端口的算法和 OpenWrt 脚本一致(data/panel-port 没有就是 7777)
 panel_port=$(cat "$DATA/panel-port" 2>/dev/null | tr -dc '0-9')
-[ -n "$panel_port" ] || panel_port=2026
+[ -n "$panel_port" ] || panel_port=7777
 
 # HOST=:: 双栈(GitHub #276,没开 IPv6 时面板自己退回 0.0.0.0)
 export PORT="$panel_port" HOST=:: JBOX_ROOT="$JBOX_ROOT" \

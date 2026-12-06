@@ -34,7 +34,7 @@ MIRRORS="https://ghfast.top https://gh-proxy.com https://gh.llkk.cc"
 # 没有这个文件就是 2026 —— v0.1.216 及更早装的机器都没有它,默认值一变它们升级后就打不开了。
 JBOX_PORT_FILE=/opt/jbox/data/panel-port
 JBOX_PORT_FALLBACK=2026
-JBOX_PORT_DEFAULT=3036
+JBOX_PORT_DEFAULT=7777
 # Jbox 自己占的端口(内核 clash API / DNS 入站 / DNS 重写 / 回环入站)和动不得的系统端口
 JBOX_RESERVED_PORTS="9095 7853 7854 7891 53 22 80 443"
 

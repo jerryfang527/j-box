@@ -34,7 +34,7 @@ func main() {
 	}
 
 	dbPath := envOr("ZASHBOARD_DB_PATH", filepath.Join(rootDir, "data", "jbox.sqlite"))
-	port := envOr("PORT", "3036")
+	port := envOr("PORT", "7777")
 	host := envOr("HOST", "::")
 	platform := envOr("JBOX_PLATFORM", "systemd")
 

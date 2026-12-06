@@ -9,7 +9,7 @@ get_port() {
   if [ -f "$JBOX_ROOT/data/panel-port" ]; then
     tr -d '[:space:]' < "$JBOX_ROOT/data/panel-port"
   else
-    echo "3036"
+    echo "7777"
   fi
 }
 
