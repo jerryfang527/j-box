@@ -1,11 +1,14 @@
 (() => {
   const CARD_ID = "jbox-mosdns-card";
+  const LEGACY_TOGGLE_ID = "jbox-legacy-dns-toggle";
   let rafScheduled = false;
   let activeSubTab = "overview";
   let autoRefreshTimer = null;
   let autoRefreshOn = false;
   let lastConfig = null;
   let lastStatus = null;
+  let mosdnsEnabled = true;
+  let legacyExpanded = false;
 
   function esc(str) {
     return String(str ?? "")
@@ -151,6 +154,8 @@
     if (toggle && !toggle.disabled) {
       toggle.checked = !!st.enabled;
     }
+    mosdnsEnabled = !!st.enabled;
+    syncLegacyDnsVisibility(card);
 
     const m = st.metrics || {};
     const ls = st.logSummary || {};
@@ -560,6 +565,9 @@
           body: JSON.stringify({ ...base, enabled }),
         });
         lastConfig = { ...base, enabled };
+        mosdnsEnabled = enabled;
+        if (!enabled) legacyExpanded = false;
+        syncLegacyDnsVisibility(card);
         showToast(card, enabled ? "MosDNS 已启动" : "MosDNS 已停止");
         await refreshStatus(card);
       } catch (err) {
@@ -666,19 +674,95 @@
     return card;
   }
 
+  function restoreLegacyDnsNodes() {
+    document.querySelectorAll("[data-jbox-legacy-dns]").forEach((el) => {
+      el.style.display = "";
+      el.removeAttribute("data-jbox-legacy-dns");
+    });
+    const banner = document.getElementById(LEGACY_TOGGLE_ID);
+    if (banner) banner.remove();
+  }
+
+  function buildLegacyToggleBanner(card) {
+    const bar = document.createElement("div");
+    bar.id = LEGACY_TOGGLE_ID;
+    bar.className =
+      "flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-base-300 bg-base-200/40 px-3.5 py-2 mb-3 text-xs shrink-0";
+    bar.innerHTML = `
+      <span data-legacy-tip class="opacity-70">内置 MosDNS 已接管 53 端口与全屋解析，原内核 DNS 设置已自动折叠</span>
+      <button type="button" data-legacy-btn class="btn btn-xs btn-ghost text-primary">展开内核底层 DNS（高级 / 备用）▾</button>
+    `;
+    bar.querySelector("[data-legacy-btn]").addEventListener("click", () => {
+      legacyExpanded = !legacyExpanded;
+      syncLegacyDnsVisibility(card);
+    });
+    return bar;
+  }
+
+  function syncLegacyDnsVisibility(card) {
+    if (!card || !card.parentElement) return;
+    const container = card.parentElement;
+    const legacyNodes = Array.from(container.children).filter(
+      (el) =>
+        el.id !== CARD_ID &&
+        el.id !== "jbox-sniffer-card" &&
+        el.id !== LEGACY_TOGGLE_ID &&
+        el.tagName !== "SCRIPT" &&
+        el.tagName !== "STYLE"
+    );
+
+    let banner = document.getElementById(LEGACY_TOGGLE_ID);
+    if (!mosdnsEnabled || legacyNodes.length === 0) {
+      legacyNodes.forEach((el) => {
+        el.style.display = "";
+        el.removeAttribute("data-jbox-legacy-dns");
+      });
+      if (banner) banner.remove();
+      return;
+    }
+
+    if (!banner || banner.parentElement !== container) {
+      if (banner) banner.remove();
+      banner = buildLegacyToggleBanner(card);
+      container.insertBefore(banner, card.nextElementSibling);
+    }
+
+    const shouldHide = !legacyExpanded;
+    legacyNodes.forEach((el) => {
+      el.setAttribute("data-jbox-legacy-dns", "1");
+      el.style.display = shouldHide ? "none" : "";
+    });
+
+    const tip = banner.querySelector("[data-legacy-tip]");
+    const btn = banner.querySelector("[data-legacy-btn]");
+    if (tip) {
+      tip.textContent = legacyExpanded
+        ? "原内核底层 DNS 设置仅用于内核自身 bootstrap 解析，或停用内置 MosDNS 后的回退模式"
+        : "内置 MosDNS 已接管 53 端口与全屋解析，原内核 DNS 设置已自动折叠";
+    }
+    if (btn) {
+      btn.textContent = legacyExpanded ? "收起原内核 DNS 设置 ▴" : "展开内核底层 DNS（高级 / 备用）▾";
+    }
+  }
+
   function ensureCard() {
     rafScheduled = false;
     const existing = document.getElementById(CARD_ID);
     if (!isDnsSettingsTab()) {
       stopAutoRefresh();
+      restoreLegacyDnsNodes();
       if (existing) existing.remove();
       return;
     }
-    if (existing && document.body.contains(existing)) return;
+    if (existing && document.body.contains(existing)) {
+      syncLegacyDnsVisibility(existing);
+      return;
+    }
     const target = findMountTarget();
     if (!target) return;
     const card = buildCard();
     target.container.insertBefore(card, target.before);
+    syncLegacyDnsVisibility(card);
     loadConfig(card);
     refreshStatus(card);
   }
@@ -691,7 +775,10 @@
 
   const observer = new MutationObserver((mutations) => {
     const card = document.getElementById(CARD_ID);
-    const onlySelf = card && mutations.every((m) => card.contains(m.target));
+    const banner = document.getElementById(LEGACY_TOGGLE_ID);
+    const onlySelf = mutations.every(
+      (m) => (card && card.contains(m.target)) || (banner && banner.contains(m.target))
+    );
     if (onlySelf) return;
     scheduleEnsure();
   });

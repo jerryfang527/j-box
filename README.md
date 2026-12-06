@@ -14,6 +14,7 @@
 - `internal/proxy/`：`/api/controller` 与 `/api/controller-ws/*` 反向代理到内核 Clash API
 - `internal/probe/`：节点 TCP 延迟探测、质量评分与故障转移状态
 - `internal/dnsdiag/`：DNS 过滤记录查询与上游 DNS 测试
+- `internal/mosdns/`：内置 MosDNS（v5.3.3，53 端口）服务纳管、防回环配置生成、原子规则自动更新、Prometheus 指标与实时解析/拦截日志
 - `internal/contentfilter/`：内容过滤规则 CRUD
 
 ## 编译与运行
