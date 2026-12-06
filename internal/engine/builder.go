@@ -3,7 +3,9 @@ package engine
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -1158,6 +1160,15 @@ func buildSingBoxOutbound(n storage.Node) map[string]any {
 	return ob
 }
 
+func splitHostPortMaybe(raw string) (string, int) {
+	if h, pStr, err := net.SplitHostPort(raw); err == nil && h != "" {
+		if p, perr := strconv.Atoi(pStr); perr == nil && p > 0 && p <= 65535 {
+			return h, p
+		}
+	}
+	return raw, 0
+}
+
 func buildSingBoxDNSServer(tag, addr, detour string) map[string]any {
 	srv := map[string]any{"tag": tag}
 	if detour != "" {
@@ -1169,6 +1180,11 @@ func buildSingBoxDNSServer(tag, addr, detour string) map[string]any {
 		if err == nil && u.Hostname() != "" {
 			srv["type"] = "https"
 			srv["server"] = u.Hostname()
+			if ps := u.Port(); ps != "" {
+				if p, perr := strconv.Atoi(ps); perr == nil && p > 0 {
+					srv["server_port"] = p
+				}
+			}
 			if u.Path != "" && u.Path != "/" {
 				srv["path"] = u.Path
 			}
@@ -1176,11 +1192,27 @@ func buildSingBoxDNSServer(tag, addr, detour string) map[string]any {
 		}
 	case strings.HasPrefix(addr, "tls://"):
 		srv["type"] = "tls"
-		srv["server"] = strings.TrimPrefix(addr, "tls://")
+		h, p := splitHostPortMaybe(strings.TrimPrefix(addr, "tls://"))
+		srv["server"] = h
+		if p > 0 {
+			srv["server_port"] = p
+		}
+		return srv
+	case strings.HasPrefix(addr, "tcp://"):
+		srv["type"] = "tcp"
+		h, p := splitHostPortMaybe(strings.TrimPrefix(addr, "tcp://"))
+		srv["server"] = h
+		if p > 0 {
+			srv["server_port"] = p
+		}
 		return srv
 	}
 	srv["type"] = "udp"
-	srv["server"] = strings.TrimPrefix(addr, "udp://")
+	h, p := splitHostPortMaybe(strings.TrimPrefix(addr, "udp://"))
+	srv["server"] = h
+	if p > 0 {
+		srv["server_port"] = p
+	}
 	return srv
 }
 

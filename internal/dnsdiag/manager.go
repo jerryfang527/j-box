@@ -13,7 +13,9 @@ import (
 
 // Manager handles DNS filtering records and upstream DNS diagnostics.
 type Manager struct {
-	store *storage.Store
+	store           *storage.Store
+	OnFlushCache    func() error
+	LiveLogProvider func(search, result string, limit int) ([]storage.DNSFilterRecord, int, int, int)
 }
 
 // NewManager creates a dnsdiag Manager.
@@ -28,6 +30,32 @@ func (m *Manager) HandleRecords(w http.ResponseWriter, r *http.Request) {
 	result := q.Get("result")
 	page, _ := strconv.Atoi(q.Get("page"))
 	pageSize, _ := strconv.Atoi(q.Get("pageSize"))
+	if m.LiveLogProvider != nil {
+		if pageSize <= 0 || pageSize > 200 {
+			pageSize = 50
+		}
+		if page < 1 {
+			page = 1
+		}
+		liveRecs, total, _, _ := m.LiveLogProvider(search, result, page*pageSize)
+		if total > 0 {
+			start := (page - 1) * pageSize
+			if start >= len(liveRecs) {
+				liveRecs = []storage.DNSFilterRecord{}
+			} else {
+				end := start + pageSize
+				if end > len(liveRecs) {
+					end = len(liveRecs)
+				}
+				liveRecs = liveRecs[start:end]
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"records": liveRecs,
+				"total":   total,
+			})
+			return
+		}
+	}
 	records, total, err := m.store.ListDNSFilterRecords(search, result, page, pageSize)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -41,6 +69,17 @@ func (m *Manager) HandleRecords(w http.ResponseWriter, r *http.Request) {
 
 // HandleSummary serves GET /api/jbox/dns-filter/summary.
 func (m *Manager) HandleSummary(w http.ResponseWriter, r *http.Request) {
+	if m.LiveLogProvider != nil {
+		_, total, blocked, allowed := m.LiveLogProvider("", "", 1)
+		if total > 0 {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"total":   total,
+				"blocked": blocked,
+				"allowed": allowed,
+			})
+			return
+		}
+	}
 	records, total, _ := m.store.ListDNSFilterRecords("", "", 1, 200)
 	blocked := 0
 	for _, rec := range records {
@@ -101,6 +140,12 @@ func (m *Manager) HandleUpstreamTest(w http.ResponseWriter, r *http.Request) {
 
 // HandleFlushCache serves POST /api/jbox/dns/flush-cache.
 func (m *Manager) HandleFlushCache(w http.ResponseWriter, r *http.Request) {
+	if m.OnFlushCache != nil {
+		if err := m.OnFlushCache(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

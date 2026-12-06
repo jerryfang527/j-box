@@ -1,0 +1,104 @@
+#!/bin/sh
+# Jbox 内置 MosDNS 服务控制脚本 (Debian / Ubuntu systemd)
+# 负责：放行端口 53 (平滑关闭 systemd-resolved stub 监听)、安装防回环策略路由 (fwmark 0x02000000)、启停服务
+
+UNIT=jbox-mosdns.service
+JBOX_ROOT="${JBOX_ROOT:-/opt/jbox}"
+MOSDNS_BIN="$JBOX_ROOT/bin/mosdns"
+MOSDNS_CONF="$JBOX_ROOT/etc/mosdns/config.yaml"
+MOSDNS_DATA="$JBOX_ROOT/data/mosdns"
+MOSDNS_RULES="$MOSDNS_DATA/rules"
+MOSDNS_SEED="$JBOX_ROOT/etc/mosdns-seed"
+RESOLVED_DROPIN="/etc/systemd/resolved.conf.d/99-jbox-mosdns.conf"
+MARK_VALUE="0x02000000"
+MARK_RULE_PREF=8997
+
+apply_bypass_rule() {
+	command -v ip >/dev/null 2>&1 || return 0
+	clear_bypass_rule
+	ip rule add pref "$MARK_RULE_PREF" fwmark "$MARK_VALUE/$MARK_VALUE" lookup main >/dev/null 2>&1 || true
+	ip -6 rule add pref "$MARK_RULE_PREF" fwmark "$MARK_VALUE/$MARK_VALUE" lookup main >/dev/null 2>&1 || true
+}
+
+clear_bypass_rule() {
+	command -v ip >/dev/null 2>&1 || return 0
+	while ip rule del pref "$MARK_RULE_PREF" fwmark "$MARK_VALUE/$MARK_VALUE" >/dev/null 2>&1; do :; done
+	while ip -6 rule del pref "$MARK_RULE_PREF" fwmark "$MARK_VALUE/$MARK_VALUE" >/dev/null 2>&1; do :; done
+}
+
+ensure_seed_rules() {
+	mkdir -p "$MOSDNS_RULES" "$JBOX_ROOT/etc/mosdns"
+	for f in geosite_cn.txt geoip_cn.txt geosite_noncn.txt adlist.txt; do
+		if [ ! -s "$MOSDNS_RULES/$f" ] && [ -s "$MOSDNS_SEED/$f" ]; then
+			cp -f "$MOSDNS_SEED/$f" "$MOSDNS_RULES/$f"
+		fi
+		[ -f "$MOSDNS_RULES/$f" ] || : > "$MOSDNS_RULES/$f"
+	done
+	for f in whitelist.txt blacklist.txt hosts.txt; do
+		[ -f "$MOSDNS_RULES/$f" ] || : > "$MOSDNS_RULES/$f"
+	done
+}
+
+release_port_53() {
+	# 仅当配置监听 53 端口时处理 systemd-resolved stub 监听（兼容单引号/双引号/无引号 YAML）
+	if ! grep -qE "listen:[[:space:]]*['\"]?(\[::\]|0\.0\.0\.0)?:53['\"]?[[:space:]]*$" "$MOSDNS_CONF" 2>/dev/null; then
+		return 0
+	fi
+	if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+		if ss -ulnp 2>/dev/null | grep -q '127\.0\.0\.5[34]:53'; then
+			mkdir -p /etc/systemd/resolved.conf.d
+			cat > "$RESOLVED_DROPIN" << 'EOF'
+[Resolve]
+DNSStubListener=no
+EOF
+			systemctl restart systemd-resolved >/dev/null 2>&1 || true
+			# 如果 /etc/resolv.conf 仍指向 stub-resolv.conf，切换到真实上游列表以保底宿主机解析
+			if [ -L /etc/resolv.conf ] && readlink /etc/resolv.conf 2>/dev/null | grep -q 'stub-resolv\.conf'; then
+				if [ -f /run/systemd/resolve/resolv.conf ]; then
+					ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+				fi
+			fi
+		fi
+	fi
+}
+
+restore_resolved() {
+	if [ -f "$RESOLVED_DROPIN" ]; then
+		rm -f "$RESOLVED_DROPIN"
+		if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+			systemctl restart systemd-resolved >/dev/null 2>&1 || true
+			if [ -f /run/systemd/resolve/stub-resolv.conf ]; then
+				ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+			fi
+		fi
+	fi
+}
+
+pre_start() {
+	[ -x "$MOSDNS_BIN" ] || { echo "jbox-mosdns: binary not found at $MOSDNS_BIN" >&2; return 1; }
+	[ -s "$MOSDNS_CONF" ] || { echo "jbox-mosdns: config not found at $MOSDNS_CONF" >&2; return 1; }
+	ensure_seed_rules
+	apply_bypass_rule
+	release_port_53
+}
+
+post_stop() {
+	clear_bypass_rule
+}
+
+case "${1:-}" in
+	pre-start) pre_start ;;
+	post-stop) post_stop ;;
+	restore-resolved) restore_resolved ;;
+	start) systemctl start "$UNIT" ;;
+	stop) systemctl stop "$UNIT" ;;
+	restart) systemctl restart "$UNIT" ;;
+	enable) systemctl enable "$UNIT" ;;
+	disable) systemctl disable "$UNIT" ;;
+	enabled) systemctl is-enabled --quiet "$UNIT" ;;
+	status) systemctl is-active "$UNIT" ;;
+	*)
+		echo "Usage: $0 {start|stop|restart|enable|disable|enabled|status|pre-start|post-stop|restore-resolved}" >&2
+		exit 2
+		;;
+esac

@@ -20,7 +20,7 @@ import (
 )
 
 const defaultRepo = "jerryfang527/j-box"
-const defaultVersion = "v1.2.3"
+const defaultVersion = "v1.3.0"
 
 var updateMirrors = []string{
 	"",
@@ -458,10 +458,17 @@ func (s *Service) runUpdateWorker(ctx context.Context, targetVer string) {
 	s.setUpdateStatus(false, "done", "已更新至 "+targetVer+"，正在重启面板...")
 
 	if runtime.GOOS == "linux" {
+		mosdnsUnitSrc := filepath.Join(s.rootDir, "debian", "systemd", "jbox-mosdns.service")
+		if data, err := os.ReadFile(mosdnsUnitSrc); err == nil {
+			_ = os.WriteFile("/etc/systemd/system/jbox-mosdns.service", data, 0o644)
+		}
 		_ = exec.Command("systemctl", "daemon-reload").Run()
 		go func() {
 			time.Sleep(800 * time.Millisecond)
 			_ = exec.Command("systemctl", "restart", "jbox-panel").Run()
+			if exec.Command("systemctl", "is-active", "--quiet", "jbox-mosdns").Run() == nil {
+				_ = exec.Command("systemctl", "restart", "jbox-mosdns").Run()
+			}
 			if exec.Command("systemctl", "is-active", "--quiet", "jbox").Run() == nil {
 				_ = exec.Command("systemctl", "restart", "jbox").Run()
 			}

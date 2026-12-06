@@ -13,6 +13,7 @@ import (
 	"jbox/internal/contentfilter"
 	"jbox/internal/dnsdiag"
 	"jbox/internal/kernel"
+	"jbox/internal/mosdns"
 	"jbox/internal/probe"
 	"jbox/internal/proxy"
 	"jbox/internal/storage"
@@ -41,6 +42,34 @@ func New(deps Dependencies) http.Handler {
 	probeMgr.SetOnAutoRestart(func() { _ = kernelMgr.RestartCore() })
 	ctrlProxy.OnDelayMeasured = probeMgr.RecordExternalDelays
 	dnsMgr := dnsdiag.NewManager(deps.Store)
+	mosdnsMgr := mosdns.NewManager(deps.RootDir, deps.Platform, deps.Store, func() int {
+		return cfgSvc.GetProfile().MixedPort
+	})
+	_ = mosdnsMgr.EnsureSetup()
+	dnsMgr.OnFlushCache = mosdnsMgr.FlushCache
+	dnsMgr.LiveLogProvider = func(search, result string, limit int) ([]storage.DNSFilterRecord, int, int, int) {
+		actionFilter := "all"
+		if result == "block" {
+			actionFilter = "blocked"
+		}
+		entries, sum, _, _ := mosdnsMgr.QueryLogs(search, actionFilter, "", limit)
+		recs := make([]storage.DNSFilterRecord, 0, len(entries))
+		for idx, e := range entries {
+			res := "allow"
+			if e.Blocked {
+				res = "block"
+			}
+			recs = append(recs, storage.DNSFilterRecord{
+				ID:        int64(idx + 1),
+				Domain:    e.Domain,
+				Result:    res,
+				Target:    e.Client + " (" + e.Action + ")",
+				Hits:      1,
+				UpdatedAt: e.Time,
+			})
+		}
+		return recs, sum.Total, sum.Blocked, sum.Total - sum.Blocked
+	}
 	cfSvc := contentfilter.NewService(deps.Store)
 	colSvc := collector.NewService(deps.RootDir, deps.Store)
 	cfgSvc.OnConfigChanged = kernelMgr.ReloadIfRunning
@@ -50,6 +79,7 @@ func New(deps Dependencies) http.Handler {
 	go probeMgr.StartFailoverLoop(bgCtx)
 	go probeMgr.StartAIFilterLoop(bgCtx)
 	go colSvc.StartTrafficLoop(bgCtx, ctrlCfg)
+	go mosdnsMgr.StartMaintenanceLoop(bgCtx)
 
 	root := http.NewServeMux()
 
@@ -142,6 +172,14 @@ func New(deps Dependencies) http.Handler {
 	api.HandleFunc("POST /api/jbox/dns/flush-cache", dnsMgr.HandleFlushCache)
 	api.HandleFunc("GET /api/jbox/dns/wan", dnsMgr.HandleWAN)
 	api.HandleFunc("/api/jbox/dns/region-detect", dnsMgr.HandleRegionDetect)
+
+	// Built-in MosDNS management, metrics, rule updates & live query logs
+	api.HandleFunc("/api/jbox/mosdns/config", mosdnsMgr.HandleConfig)
+	api.HandleFunc("GET /api/jbox/mosdns/status", mosdnsMgr.HandleStatus)
+	api.HandleFunc("POST /api/jbox/mosdns/action", mosdnsMgr.HandleAction)
+	api.HandleFunc("POST /api/jbox/mosdns/flush-cache", mosdnsMgr.HandleFlushCache)
+	api.HandleFunc("POST /api/jbox/mosdns/update-rules", mosdnsMgr.HandleUpdateRules)
+	api.HandleFunc("GET /api/jbox/mosdns/logs", mosdnsMgr.HandleLogs)
 
 	// Content filter
 	api.HandleFunc("/api/jbox/content-filter", cfSvc.HandleListOrCreate)

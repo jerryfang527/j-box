@@ -1,0 +1,22 @@
+# Jbox 内置 MosDNS 服务 (Debian / Ubuntu)
+# 与代理内核 jbox.service 独立解耦：重启/升级内核时内网 DNS 持续可用
+[Unit]
+Description=Jbox MosDNS server
+Documentation=https://github.com/jerryfang527/j-box
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStartPre=/opt/jbox/debian/bin/jbox-mosdns-ctl pre-start
+ExecStart=/opt/jbox/bin/mosdns start -c /opt/jbox/etc/mosdns/config.yaml -d /opt/jbox/data/mosdns
+ExecStopPost=/opt/jbox/debian/bin/jbox-mosdns-ctl post-stop
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65535
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+[Install]
+WantedBy=multi-user.target

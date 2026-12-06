@@ -9,7 +9,7 @@
 set -e
 
 REPO="${JBOX_REPO:-jerryfang527/j-box}"
-VERSION="${JBOX_VERSION:-v1.2.3}"
+VERSION="${JBOX_VERSION:-v1.3.0}"
 JBOX_ROOT="${JBOX_ROOT:-/opt/jbox}"
 DEFAULT_PORT="${PORT:-3036}"
 TARBALL="${JBOX_TARBALL:-}"
@@ -163,6 +163,9 @@ echo "$DEFAULT_PORT" > "$JBOX_ROOT/data/panel-port"
 
 cp "$JBOX_ROOT/debian/systemd/jbox.service" /etc/systemd/system/jbox.service
 cp "$JBOX_ROOT/debian/systemd/jbox-panel.service" /etc/systemd/system/jbox-panel.service
+if [ -f "$JBOX_ROOT/debian/systemd/jbox-mosdns.service" ]; then
+  cp "$JBOX_ROOT/debian/systemd/jbox-mosdns.service" /etc/systemd/system/jbox-mosdns.service
+fi
 
 echo "[jbox] 检查面板程序能否运行..."
 "$JBOX_ROOT/bin/jbox-panel" password >/dev/null 2>&1 || true
@@ -176,6 +179,10 @@ sleep 2
 if ! systemctl is-active --quiet jbox-panel; then
   echo "[jbox] 面板启动失败，请查看: journalctl -u jbox-panel -n 30" >&2
   exit 1
+fi
+if [ -f /etc/systemd/system/jbox-mosdns.service ] && [ -x "$JBOX_ROOT/bin/mosdns" ]; then
+  systemctl enable jbox-mosdns >/dev/null 2>&1 || true
+  systemctl restart jbox-mosdns >/dev/null 2>&1 || true
 fi
 systemctl restart jbox >/dev/null 2>&1 || true
 
