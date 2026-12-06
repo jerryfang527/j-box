@@ -133,7 +133,7 @@ func DefaultProfile() Profile {
 				map[string]any{"id": "cn", "name": "国内", "enabled": true, "outbound": "直连", "rulesets": []string{"geosite-cn", "geoip-cn", "geoip-private"}},
 			},
 			Custom:       []any{},
-			FallbackName: "所有-自动",
+			FallbackName: "兜底-自动",
 		},
 		Updates: ProfileUpdates{
 			Openbox: OpenboxUpdateSchedule{
@@ -450,6 +450,34 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 			"outbounds": obs,
 		})
 	}
+	sbFallbackName := strings.TrimSpace(p.Routing.FallbackName)
+	if sbFallbackName == "" {
+		sbFallbackName = "兜底-自动"
+	}
+	if !seenSB[sbFallbackName] {
+		seenSB[sbFallbackName] = true
+		fbObs := append([]string{}, sbChoices...)
+		defOut := "所有-自动"
+		if strings.EqualFold(p.Routing.Rules.Final, "direct") || p.Routing.Rules.Final == "直连" || strings.EqualFold(p.Rules.Final, "direct") {
+			defOut = "direct"
+		} else if !enabledSB[defOut] {
+			defOut = "auto"
+		}
+		if enabledSB[defOut] {
+			reordered := []string{defOut}
+			for _, c := range fbObs {
+				if c != defOut {
+					reordered = append(reordered, c)
+				}
+			}
+			fbObs = reordered
+		}
+		allOutbounds = append(allOutbounds, map[string]any{
+			"type":      "selector",
+			"tag":       sbFallbackName,
+			"outbounds": fbObs,
+		})
+	}
 	for i := 0; i < 16; i++ {
 		allOutbounds = append(allOutbounds, map[string]any{
 			"type":      "selector",
@@ -631,9 +659,12 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 			"outbound": "direct",
 		})
 	}
-	sbFinal := "proxy"
-	if strings.EqualFold(p.Routing.Rules.Final, "direct") || p.Routing.Rules.Final == "直连" || strings.EqualFold(p.Rules.Final, "direct") {
-		sbFinal = "direct"
+	sbFinal := sbFallbackName
+	if !seenSB[sbFinal] {
+		sbFinal = "proxy"
+		if strings.EqualFold(p.Routing.Rules.Final, "direct") || p.Routing.Rules.Final == "直连" || strings.EqualFold(p.Rules.Final, "direct") {
+			sbFinal = "direct"
+		}
 	}
 
 	dnsFinal := "proxy-dns"
@@ -863,6 +894,34 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 			"name":    name,
 			"type":    "select",
 			"proxies": obs,
+		})
+	}
+	mhFallbackName := strings.TrimSpace(p.Routing.FallbackName)
+	if mhFallbackName == "" {
+		mhFallbackName = "兜底-自动"
+	}
+	if !seenGroup[mhFallbackName] {
+		seenGroup[mhFallbackName] = true
+		fbObs := append([]string{}, policyChoices...)
+		defOut := "所有-自动"
+		if strings.EqualFold(p.Routing.Rules.Final, "direct") || p.Routing.Rules.Final == "直连" || strings.EqualFold(p.Rules.Final, "direct") {
+			defOut = "DIRECT"
+		} else if !enabledGroup[defOut] {
+			defOut = "AUTO"
+		}
+		if enabledGroup[defOut] {
+			reordered := []string{defOut}
+			for _, c := range fbObs {
+				if c != defOut {
+					reordered = append(reordered, c)
+				}
+			}
+			fbObs = reordered
+		}
+		proxyGroups = append(proxyGroups, map[string]any{
+			"name":    mhFallbackName,
+			"type":    "select",
+			"proxies": fbObs,
 		})
 	}
 
@@ -1420,9 +1479,15 @@ func buildMihomoRulesAndProviders(p Profile, seenGroup, enabledGroup map[string]
 			}
 		}
 	}
-	finalTarget := "PROXY"
-	if strings.EqualFold(p.Routing.Rules.Final, "direct") || p.Routing.Rules.Final == "直连" || strings.EqualFold(p.Rules.Final, "direct") {
-		finalTarget = "DIRECT"
+	finalTarget := strings.TrimSpace(p.Routing.FallbackName)
+	if finalTarget == "" {
+		finalTarget = "兜底-自动"
+	}
+	if !seenGroup[finalTarget] {
+		finalTarget = "PROXY"
+		if strings.EqualFold(p.Routing.Rules.Final, "direct") || p.Routing.Rules.Final == "直连" || strings.EqualFold(p.Rules.Final, "direct") {
+			finalTarget = "DIRECT"
+		}
 	}
 	rules = append(rules, "MATCH,"+finalTarget)
 	return providers, rules
