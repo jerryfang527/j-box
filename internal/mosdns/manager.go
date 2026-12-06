@@ -339,7 +339,7 @@ func (m *Manager) BinaryVersion() string {
 		return "not-installed"
 	}
 	if runtime.GOOS != "linux" {
-		return "v5.3.3 (linux-amd64 bundled)"
+		return "v5.3.4 (linux-amd64 bundled)"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

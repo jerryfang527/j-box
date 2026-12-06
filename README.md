@@ -12,7 +12,7 @@
 
 ---
 
-**J-Box** 是一套面向软路由与 Linux 旁路由（Debian / Ubuntu x86_64）的一体化透明代理管理方案。后端采用纯 Go（无 CGO，SQLite 纯 Go 驱动）从零编写，内置 **Sing-Box / Mihomo** 双代理内核与 **MosDNS v5.3.3** DNS 中心，所有订阅、分流、AI 节点筛选、DNS 与系统维护均可在 Web 面板一站式完成，无需手写配置文件。
+**J-Box** 是一套面向软路由与 Linux 旁路由（Debian / Ubuntu x86_64）的一体化透明代理管理方案。后端采用纯 Go（无 CGO，SQLite 纯 Go 驱动）从零编写，内置 **Sing-Box / Mihomo** 双代理内核与 **MosDNS v5.3.4** DNS 中心，所有订阅、分流、AI 节点筛选、DNS 与系统维护均可在 Web 面板一站式完成，无需手写配置文件。
 
 ---
 
@@ -22,7 +22,7 @@
   - 一键生成并部署 `config.json`（Sing-Box）与 `mihomo.yaml`（Mihomo），支持 TUN 透明代理、域名嗅探（默认开启）、屏蔽 QUIC（UDP 443）、进内核前直连放行（`nftables`）。
   - GeoSite / GeoIP 规则集与国内直连 IP 段均内置 **7 天自动更新**，开箱即用。
 - **内置 MosDNS 一体化 DNS 中心（v2.0+）**
-  - 集成 MosDNS v5.3.3（53 端口）并由 `systemd` 统一纳管，自动防回环分流、原子更新规则、提供 Prometheus 指标与实时解析/拦截日志。
+  - 集成 MosDNS v5.3.4（53 端口）并由 `systemd` 统一纳管，自动防回环分流、原子更新规则、提供 Prometheus 指标与实时解析/拦截日志。
 - **Gemini & Antigravity 节点自动筛选器**
   - 在双内核中内置 **16 个隔离本机探测通道**（`127.0.0.1:17890 ~ 17905`），不干扰正常流量。
   - 每个节点通过独立新建代理隧道并发校验：**真实出口国家**（自动剔除 `CN/HK/MO/RU` 等不支持地区）+ `gemini.google.com/app` + `antigravity.google` + `daily-cloudcode-pa.googleapis.com`。
@@ -99,7 +99,7 @@ curl -fsSL https://raw.githubusercontent.com/jerryfang527/j-box/main/uninstall.s
 │   ├── dnsdiag/             # DNS 上游测试与解析日志查询
 │   ├── engine/              # Sing-Box (config.json) & Mihomo (mihomo.yaml) 配置生成引擎
 │   ├── kernel/              # 内核启停、切换预检、服务状态管理
-│   ├── mosdns/              # 内置 MosDNS v5.3.3 纳管、防回环配置、规则更新与指标
+│   ├── mosdns/              # 内置 MosDNS v5.3.4 纳管、防回环配置、规则更新与指标
 │   ├── probe/               # 节点测速、质量评分、站点测速、Gemini & Antigravity 16 通道筛选器
 │   ├── proxy/               # Clash API (/api/controller & WebSocket) 反向代理
 │   ├── server/              # HTTP 路由组装、兼容层与集成测试
@@ -131,10 +131,10 @@ JBOX_ROOT=$PWD/runtime PORT=3036 ./bin/jbox-panel serve
 ### 2. 交叉编译并打包 Release
 
 ```bash
-sh scripts/build-release.sh v2.0.2
+sh scripts/build-release.sh v2.0.3
 ```
 
-产物输出在 `dist/jbox-v2.0.2-linux-amd64.tar.gz`，同时 `bin/jbox-panel-linux-amd64` 可通过 `sh scripts/deploy-linux.sh <目标IP>` 快速部署到测试机。
+产物输出在 `dist/jbox-v2.0.3-linux-amd64.tar.gz`，同时 `bin/jbox-panel-linux-amd64` 可通过 `sh scripts/deploy-linux.sh <目标IP>` 快速部署到测试机。
 
 ### 3. 版本号规范（语义化版本 `a.b.c`）
 
