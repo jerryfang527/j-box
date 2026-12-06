@@ -39,7 +39,7 @@ type ProfileRouting struct {
 	DNS          ProfileDNS   `json:"dns"`
 	Rules        ProfileRules `json:"rules"`
 	Policies     []any        `json:"policies"`
-	Custom       []any        `json:"custom"`
+	Custom       any          `json:"custom"`
 	FallbackName string       `json:"fallbackName"`
 }
 
@@ -545,11 +545,7 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 		sbRules = append(sbRules, map[string]any{"ip_is_private": true, "outbound": "direct"})
 	}
 	sbRules = append(sbRules, map[string]any{"network": "udp", "port": 123, "outbound": "direct"})
-	for _, cr := range p.Routing.Custom {
-		cm, ok := cr.(map[string]any)
-		if !ok {
-			continue
-		}
+	for _, cm := range ExtractCustomRuleMaps(p.Routing.Custom) {
 		if en, has := cm["enabled"].(bool); has && !en {
 			continue
 		}
@@ -1351,6 +1347,58 @@ func RulesetDomainSuffixes(rs string) []string {
 	}
 }
 
+// ExtractCustomRuleMaps normalizes routing.custom from either an object ({enabled, rules}) or []any.
+func ExtractCustomRuleMaps(custom any) []map[string]any {
+	var rawList []any
+	switch v := custom.(type) {
+	case []any:
+		rawList = v
+	case map[string]any:
+		if en, has := v["enabled"].(bool); has && !en {
+			return nil
+		}
+		if r, ok := v["rules"].([]any); ok {
+			rawList = r
+		}
+	default:
+		return nil
+	}
+	var out []map[string]any
+	for _, item := range rawList {
+		cm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		// Frontend RoutingPage stores typed single-value items: {type: "domainSuffix", value: "example.com", outbound: "直连"}
+		if t := strings.TrimSpace(strField(cm, "type")); t != "" {
+			val := strings.TrimSpace(strField(cm, "value"))
+			if val == "" {
+				continue
+			}
+			norm := map[string]any{"outbound": strField(cm, "outbound")}
+			if en, has := cm["enabled"].(bool); has {
+				norm["enabled"] = en
+			}
+			switch strings.ToLower(t) {
+			case "domainsuffix", "domain_suffix":
+				norm["domain_suffix"] = []any{val}
+			case "domain":
+				norm["domain"] = []any{val}
+			case "domainkeyword", "domain_keyword":
+				norm["domain_keyword"] = []any{val}
+			case "ipcidr", "ip_cidr":
+				norm["ip_cidr"] = []any{val}
+			default:
+				continue
+			}
+			out = append(out, norm)
+			continue
+		}
+		out = append(out, cm)
+	}
+	return out
+}
+
 func firstNonEmptySlice(a, b []string) []string {
 	if len(a) > 0 {
 		return a
@@ -1406,11 +1454,7 @@ func buildMihomoRulesAndProviders(p Profile, seenGroup, enabledGroup map[string]
 			"IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
 		)
 	}
-	for _, cr := range p.Routing.Custom {
-		cm, ok := cr.(map[string]any)
-		if !ok {
-			continue
-		}
+	for _, cm := range ExtractCustomRuleMaps(p.Routing.Custom) {
 		if en, has := cm["enabled"].(bool); has && !en {
 			continue
 		}

@@ -791,7 +791,7 @@ func (s *Service) HandleBackupExport(w http.ResponseWriter, r *http.Request) {
 
 	allKV, _ := s.store.GetAllKV()
 	profileObj := map[string]any{}
-	if rawProf, ok := allKV["__internal_profile_json"]; ok && rawProf != "" {
+	if rawProf, ok, err := s.store.GetKV("__internal_profile_json"); err == nil && ok && rawProf != "" {
 		_ = json.Unmarshal([]byte(rawProf), &profileObj)
 	}
 	if !incChain {
@@ -804,12 +804,23 @@ func (s *Service) HandleBackupExport(w http.ResponseWriter, r *http.Request) {
 		delete(profileObj, "servers")
 	}
 
-	safeKV := make(map[string]string, len(allKV))
+	safeKV := make(map[string]string, len(allKV)+6)
 	for k, v := range allKV {
 		if k == "__internal_profile_json" || strings.HasPrefix(k, "auth_") || strings.HasPrefix(k, "__internal_auth") {
 			continue
 		}
 		safeKV[k] = v
+	}
+	for _, ik := range []string{
+		"__internal_mosdns_config",
+		"__internal_dns_filter_config",
+		"__internal_target_routing",
+		"__internal_sub_shares",
+		"__internal_timezone",
+	} {
+		if v, ok, err := s.store.GetKV(ik); err == nil && ok && v != "" {
+			safeKV[ik] = v
+		}
 	}
 
 	groups, _ := s.store.ListGroups()

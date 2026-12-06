@@ -155,11 +155,7 @@ func (s *Service) HandlePoliciesEntries(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	for _, cr := range profile.Routing.Custom {
-		cm, ok := cr.(map[string]any)
-		if !ok {
-			continue
-		}
+	for _, cm := range engine.ExtractCustomRuleMaps(profile.Routing.Custom) {
 		out, _ := cm["outbound"].(string)
 		if name != "" && !strings.EqualFold(out, name) {
 			continue
