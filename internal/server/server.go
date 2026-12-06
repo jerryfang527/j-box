@@ -74,6 +74,7 @@ func New(deps Dependencies) http.Handler {
 	colSvc := collector.NewService(deps.RootDir, deps.Store)
 	cfgSvc.OnConfigChanged = kernelMgr.ReloadIfRunning
 	cfgSvc.OnSubRefreshed = probeMgr.TriggerAIFilterAsync
+	colSvc.OnBackupImported = kernelMgr.ReloadIfRunning
 
 	bgCtx := context.Background()
 	go probeMgr.StartFailoverLoop(bgCtx)

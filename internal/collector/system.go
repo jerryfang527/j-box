@@ -36,11 +36,12 @@ type bandwidthEntry struct {
 
 // Service provides system, traffic, backup, update, and client-app endpoints.
 type Service struct {
-	rootDir        string
-	store          *storage.Store
-	bwMu           sync.Mutex
-	bwMeasurements map[string]*bandwidthEntry
-	upd            updateState
+	rootDir          string
+	store            *storage.Store
+	bwMu             sync.Mutex
+	bwMeasurements   map[string]*bandwidthEntry
+	upd              updateState
+	OnBackupImported func()
 }
 
 // NewService creates a collector Service.
@@ -782,47 +783,184 @@ func measureNodeBandwidth(host string, port int, fallbackLatMs int) (float64, bo
 
 // HandleBackupExport serves GET /api/jbox/backup.
 func (s *Service) HandleBackupExport(w http.ResponseWriter, r *http.Request) {
-	kv, _ := s.store.GetAllKV()
-	subs, _ := s.store.ListSubscriptions()
+	q := r.URL.Query()
+	incSubs := q.Get("subscriptions") != "0"
+	incChain := q.Get("chainProxies") != "0"
+	incClientRoutes := q.Get("clientRoutes") != "0"
+	incServers := q.Get("servers") != "0"
+
+	allKV, _ := s.store.GetAllKV()
+	profileObj := map[string]any{}
+	if rawProf, ok := allKV["__internal_profile_json"]; ok && rawProf != "" {
+		_ = json.Unmarshal([]byte(rawProf), &profileObj)
+	}
+	if !incChain {
+		delete(profileObj, "chainProxies")
+	}
+	if !incClientRoutes {
+		delete(profileObj, "clientRoutes")
+	}
+	if !incServers {
+		delete(profileObj, "servers")
+	}
+
+	safeKV := make(map[string]string, len(allKV))
+	for k, v := range allKV {
+		if k == "__internal_profile_json" || strings.HasPrefix(k, "auth_") || strings.HasPrefix(k, "__internal_auth") {
+			continue
+		}
+		safeKV[k] = v
+	}
+
 	groups, _ := s.store.ListGroups()
+	rawGroups := make([]any, 0, len(groups))
+	for _, g := range groups {
+		if g.Raw != nil {
+			rawGroups = append(rawGroups, g.Raw)
+		} else {
+			rawGroups = append(rawGroups, g)
+		}
+	}
+
+	var subs []storage.Subscription
+	var nodes []storage.Node
+	if incSubs {
+		subs, _ = s.store.ListSubscriptions()
+		nodes, _ = s.store.ListNodes(false)
+	}
+	if subs == nil {
+		subs = []storage.Subscription{}
+	}
+	if nodes == nil {
+		nodes = []storage.Node{}
+	}
+
 	filters, _ := s.store.ListContentFilters()
+	if filters == nil {
+		filters = []storage.ContentFilter{}
+	}
+	rulesets, _ := s.store.ListRulesets()
+	if rulesets == nil {
+		rulesets = []storage.Ruleset{}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
+		"format":        "jbox-backup",
 		"version":       1,
 		"exportedAt":    time.Now().UTC().Format(time.RFC3339),
-		"storage":       kv,
+		"profile":       profileObj,
+		"storage":       safeKV,
 		"subscriptions": subs,
-		"groups":        groups,
+		"nodes":         nodes,
+		"groups":        rawGroups,
 		"contentFilter": filters,
+		"rulesets":      rulesets,
 	})
 }
 
 // HandleBackupImport serves POST /api/jbox/backup/import.
 func (s *Service) HandleBackupImport(w http.ResponseWriter, r *http.Request) {
 	var payload struct {
+		Format        string                  `json:"format"`
+		Profile       map[string]any          `json:"profile"`
 		Storage       map[string]string       `json:"storage"`
 		Subscriptions []storage.Subscription  `json:"subscriptions"`
-		Groups        []storage.Group         `json:"groups"`
+		Nodes         []storage.Node          `json:"nodes"`
+		Groups        []map[string]any        `json:"groups"`
 		ContentFilter []storage.ContentFilter `json:"contentFilter"`
+		Rulesets      []storage.Ruleset       `json:"rulesets"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<20)).Decode(&payload); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	for k, v := range payload.Storage {
-		if !strings.HasPrefix(k, "__internal_") {
-			_ = s.store.SetKV(k, v)
+
+	importedProfile := false
+	if len(payload.Profile) > 0 {
+		if b, err := json.Marshal(payload.Profile); err == nil {
+			_ = s.store.SetKV("__internal_profile_json", string(b))
+			importedProfile = true
 		}
 	}
-	for _, sub := range payload.Subscriptions {
-		_ = s.store.UpsertSubscription(sub)
+
+	for k, v := range payload.Storage {
+		if k == "" || k == "__internal_profile_json" || strings.HasPrefix(k, "auth_") || strings.HasPrefix(k, "__internal_auth") {
+			continue
+		}
+		_ = s.store.SetKV(k, v)
 	}
+
+	subMode := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("subscriptions")))
+	if subMode == "" {
+		subMode = "replace"
+	}
+	importedSubs := 0
+	importedNodes := 0
+	if subMode != "skip" && len(payload.Subscriptions) > 0 {
+		if subMode == "replace" {
+			if existing, err := s.store.ListSubscriptions(); err == nil {
+				for _, old := range existing {
+					_ = s.store.DeleteSubscription(old.ID)
+				}
+			}
+		}
+		for _, sub := range payload.Subscriptions {
+			if sub.ID == "" {
+				continue
+			}
+			if err := s.store.UpsertSubscription(sub); err == nil {
+				importedSubs++
+			}
+		}
+		if len(payload.Nodes) > 0 {
+			bySub := map[string][]storage.Node{}
+			for _, n := range payload.Nodes {
+				bySub[n.SubID] = append(bySub[n.SubID], n)
+			}
+			for sid, list := range bySub {
+				if err := s.store.ReplaceSubNodes(sid, list); err == nil {
+					importedNodes += len(list)
+				}
+			}
+		}
+	}
+
+	importedGroups := 0
 	if len(payload.Groups) > 0 {
-		_ = s.store.ReplaceGroups(payload.Groups)
+		if err := s.store.ReplaceRawGroups(payload.Groups); err == nil {
+			importedGroups = len(payload.Groups)
+		}
 	}
+
+	importedCF := 0
 	for _, cf := range payload.ContentFilter {
-		_ = s.store.UpsertContentFilter(cf)
+		if err := s.store.UpsertContentFilter(cf); err == nil {
+			importedCF++
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+
+	importedRS := 0
+	for _, rs := range payload.Rulesets {
+		if err := s.store.UpsertRuleset(rs); err == nil {
+			importedRS++
+		}
+	}
+
+	if s.OnBackupImported != nil {
+		go s.OnBackupImported()
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true,
+		"imported": map[string]any{
+			"profile":       importedProfile,
+			"subscriptions": importedSubs,
+			"nodes":         importedNodes,
+			"groups":        importedGroups,
+			"contentFilter": importedCF,
+			"rulesets":      importedRS,
+		},
+	})
 }
 
 // HandleFactoryReset serves POST /api/jbox/factory-reset.
