@@ -37,3 +37,32 @@ func TestFormatRealRegionTag(t *testing.T) {
 		}
 	}
 }
+
+func TestEvaluateGeminiSamples(t *testing.T) {
+	ok, loc, reason := evaluateGeminiSamples([]geminiProbeSample{
+		{ok: true, loc: "US"},
+		{ok: true, loc: "US"},
+		{ok: true, loc: "US"},
+	})
+	if !ok || loc != "US" || reason != "" {
+		t.Fatalf("expected 3x US to pass, got ok=%v loc=%q reason=%q", ok, loc, reason)
+	}
+
+	ok, _, reason = evaluateGeminiSamples([]geminiProbeSample{
+		{ok: true, loc: "US"},
+		{ok: false, loc: "IR", reason: "google geo-blocked (IR)"},
+		{ok: true, loc: "US"},
+	})
+	if ok || reason != "google geo-blocked (IR)" {
+		t.Fatalf("expected mixed US/IR to fail, got ok=%v reason=%q", ok, reason)
+	}
+
+	ok, _, reason = evaluateGeminiSamples([]geminiProbeSample{
+		{ok: true, loc: "US"},
+		{ok: true, loc: "SG"},
+		{ok: true, loc: "US"},
+	})
+	if ok || reason == "" {
+		t.Fatalf("expected inconsistent US/SG to fail, got ok=%v reason=%q", ok, reason)
+	}
+}

@@ -737,31 +737,60 @@ func extractGeminiCountryCode(body string) string {
 	return ""
 }
 
-func checkGeminiAccess(ctx context.Context, client *http.Client) (bool, string, string) {
+const geminiProbeAttempts = 3
+
+type geminiProbeSample struct {
+	ok     bool
+	loc    string
+	reason string
+}
+
+func evaluateGeminiSamples(samples []geminiProbeSample) (bool, string, string) {
+	firstLoc := ""
+	for _, s := range samples {
+		if !s.ok {
+			return false, s.loc, s.reason
+		}
+		if s.loc == "" {
+			continue
+		}
+		if s.loc == "ZZ" || blockedAICountries[s.loc] {
+			return false, s.loc, "google geo-blocked (" + s.loc + ")"
+		}
+		if firstLoc == "" {
+			firstLoc = s.loc
+		} else if s.loc != firstLoc {
+			return false, "", fmt.Sprintf("inconsistent google geo (%s/%s)", firstLoc, s.loc)
+		}
+	}
+	return true, firstLoc, ""
+}
+
+func checkGeminiOnce(ctx context.Context, client *http.Client) geminiProbeSample {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://gemini.google.com/app", nil)
 	if err != nil {
-		return false, "", err.Error()
+		return geminiProbeSample{reason: err.Error()}
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return false, "", err.Error()
+		return geminiProbeSample{reason: err.Error()}
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests ||
 		resp.StatusCode == http.StatusUnavailableForLegalReasons || resp.StatusCode >= 500 {
-		return false, "", fmt.Sprintf("HTTP %d", resp.StatusCode)
+		return geminiProbeSample{reason: fmt.Sprintf("HTTP %d", resp.StatusCode)}
 	}
 	if loc := strings.ToLower(resp.Header.Get("Location")); loc != "" {
 		if strings.Contains(loc, "/faq") || strings.Contains(loc, "support.google.com/gemini") || strings.Contains(loc, "sorry/index") {
-			return false, "", "geo-blocked redirect"
+			return geminiProbeSample{reason: "geo-blocked redirect"}
 		}
 	}
 
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 384*1024))
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	body := string(raw)
 	lower := strings.ToLower(body)
 	for _, blocked := range []string{
@@ -771,18 +800,32 @@ func checkGeminiAccess(ctx context.Context, client *http.Client) (bool, string, 
 		"our systems have detected unusual traffic",
 	} {
 		if strings.Contains(lower, blocked) {
-			return false, "", "blocked page content"
+			return geminiProbeSample{reason: "blocked page content"}
 		}
 	}
 
 	// Verify Google's own server-side GeoIP country code embedded in WIZ_global_data.vXmutd.
-	// Nodes whose Cloudflare IP looks US/SG can still be classified by Google as IR/HK/CN/ZZ
-	// (especially on IPv6), which triggers "Gemini isn't currently supported in your country".
 	googleLoc := extractGeminiCountryCode(body)
 	if googleLoc == "ZZ" || (googleLoc != "" && blockedAICountries[googleLoc]) {
-		return false, googleLoc, "google geo-blocked (" + googleLoc + ")"
+		return geminiProbeSample{loc: googleLoc, reason: "google geo-blocked (" + googleLoc + ")"}
 	}
-	return true, googleLoc, ""
+	return geminiProbeSample{ok: true, loc: googleLoc}
+}
+
+func checkGeminiAccess(ctx context.Context, client *http.Client) (bool, string, string) {
+	// Run 3 fresh-connection checks concurrently to catch dual-stack IPv4/IPv6 nodes
+	// whose IPv4 is US while IPv6 is classified by Google as IR/RU/HK/ZZ.
+	samples := make([]geminiProbeSample, geminiProbeAttempts)
+	var wg sync.WaitGroup
+	for i := 0; i < geminiProbeAttempts; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			samples[idx] = checkGeminiOnce(ctx, client)
+		}(i)
+	}
+	wg.Wait()
+	return evaluateGeminiSamples(samples)
 }
 
 func checkAntigravityAccess(ctx context.Context, client *http.Client) (bool, string) {
