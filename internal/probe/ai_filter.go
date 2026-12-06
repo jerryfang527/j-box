@@ -61,6 +61,30 @@ var regionFlagBySlug = map[string]string{
 	"eu": "🇪🇺",
 }
 
+func stripLeadingRegionMarkers(rest string) string {
+	for {
+		trimmed := false
+		for _, r := range aiRegions {
+			flag := regionFlagBySlug[r.Slug]
+			if flag != "" {
+				if m := flag + r.Label + "·"; strings.HasPrefix(rest, m) {
+					rest = strings.TrimPrefix(rest, m)
+					trimmed = true
+					break
+				}
+			}
+			if m := r.Label + "·"; strings.HasPrefix(rest, m) {
+				rest = strings.TrimPrefix(rest, m)
+				trimmed = true
+				break
+			}
+		}
+		if !trimmed {
+			return rest
+		}
+	}
+}
+
 func formatRealRegionTag(tag, realSlug, realLabel string) string {
 	if realSlug == "" || realSlug == "other" || realLabel == "" {
 		return tag
@@ -71,15 +95,12 @@ func formatRealRegionTag(tag, realSlug, realLabel string) string {
 		prefix = tag[:idx+3]
 		rest = tag[idx+3:]
 	}
+	cleanRest := stripLeadingRegionMarkers(rest)
+	if existingSlug, _ := classifyNodeRegion(cleanRest); existingSlug == realSlug {
+		return prefix + cleanRest
+	}
 	flag := regionFlagBySlug[realSlug]
-	marker := flag + realLabel + "·"
-	if strings.HasPrefix(rest, marker) || strings.HasPrefix(rest, realLabel+"·") {
-		return tag
-	}
-	if existingSlug, _ := classifyNodeRegion(rest); existingSlug == realSlug {
-		return tag
-	}
-	return prefix + marker + rest
+	return prefix + flag + realLabel + "·" + cleanRest
 }
 
 func (m *Manager) getAIFilterConfig() AIFilterConfig {
@@ -449,7 +470,7 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 				DisableKeepAlives: true,
 			}
 			probeClient := &http.Client{
-				Timeout:   4 * time.Second,
+				Timeout:   6 * time.Second,
 				Transport: probeTransport,
 				CheckRedirect: func(req *http.Request, via []*http.Request) error {
 					return http.ErrUseLastResponse
@@ -475,6 +496,7 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 						regOK     bool
 						regReason string
 						gemOK     bool
+						gemLoc    string
 						gemReason string
 						agOK      bool
 						agReason  string
@@ -487,7 +509,7 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 					}()
 					go func() {
 						defer cwg.Done()
-						gemOK, gemReason = checkGeminiAccess(ctx, probeClient)
+						gemOK, gemLoc, gemReason = checkGeminiAccess(ctx, probeClient)
 					}()
 					go func() {
 						defer cwg.Done()
@@ -498,7 +520,11 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 					if !regOK {
 						res.Reason = "region: " + regReason
 					} else {
-						if _, rLabel, ok := mapCountryCodeToRegion(loc); ok {
+						effectiveLoc := loc
+						if gemLoc != "" {
+							effectiveLoc = gemLoc
+						}
+						if _, rLabel, ok := mapCountryCodeToRegion(effectiveLoc); ok {
 							res.Region = rLabel
 						}
 						res.Gemini = gemOK
@@ -690,32 +716,54 @@ func (m *Manager) switchProbeSelector(ctx context.Context, addr, secret, selecto
 	return nil
 }
 
-func checkGeminiAccess(ctx context.Context, client *http.Client) (bool, string) {
+func extractGeminiCountryCode(body string) string {
+	const key = `"vXmutd":"`
+	idx := strings.Index(body, key)
+	if idx < 0 {
+		return ""
+	}
+	sub := body[idx+len(key):]
+	if len(sub) > 64 {
+		sub = sub[:64]
+	}
+	for _, pat := range []string{`%.@.\"`, `%.@."`} {
+		if p := strings.Index(sub, pat); p >= 0 {
+			rest := sub[p+len(pat):]
+			if len(rest) >= 2 && rest[0] >= 'A' && rest[0] <= 'Z' && rest[1] >= 'A' && rest[1] <= 'Z' {
+				return rest[:2]
+			}
+		}
+	}
+	return ""
+}
+
+func checkGeminiAccess(ctx context.Context, client *http.Client) (bool, string, string) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://gemini.google.com/app", nil)
 	if err != nil {
-		return false, err.Error()
+		return false, "", err.Error()
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return false, err.Error()
+		return false, "", err.Error()
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests ||
 		resp.StatusCode == http.StatusUnavailableForLegalReasons || resp.StatusCode >= 500 {
-		return false, fmt.Sprintf("HTTP %d", resp.StatusCode)
+		return false, "", fmt.Sprintf("HTTP %d", resp.StatusCode)
 	}
 	if loc := strings.ToLower(resp.Header.Get("Location")); loc != "" {
 		if strings.Contains(loc, "/faq") || strings.Contains(loc, "support.google.com/gemini") || strings.Contains(loc, "sorry/index") {
-			return false, "geo-blocked redirect"
+			return false, "", "geo-blocked redirect"
 		}
 	}
 
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
-	lower := strings.ToLower(string(raw))
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 384*1024))
+	body := string(raw)
+	lower := strings.ToLower(body)
 	for _, blocked := range []string{
 		"not available in your country",
 		"isn't currently supported",
@@ -723,10 +771,18 @@ func checkGeminiAccess(ctx context.Context, client *http.Client) (bool, string) 
 		"our systems have detected unusual traffic",
 	} {
 		if strings.Contains(lower, blocked) {
-			return false, "blocked page content"
+			return false, "", "blocked page content"
 		}
 	}
-	return true, ""
+
+	// Verify Google's own server-side GeoIP country code embedded in WIZ_global_data.vXmutd.
+	// Nodes whose Cloudflare IP looks US/SG can still be classified by Google as IR/HK/CN/ZZ
+	// (especially on IPv6), which triggers "Gemini isn't currently supported in your country".
+	googleLoc := extractGeminiCountryCode(body)
+	if googleLoc == "ZZ" || (googleLoc != "" && blockedAICountries[googleLoc]) {
+		return false, googleLoc, "google geo-blocked (" + googleLoc + ")"
+	}
+	return true, googleLoc, ""
 }
 
 func checkAntigravityAccess(ctx context.Context, client *http.Client) (bool, string) {
