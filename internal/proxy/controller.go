@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -56,10 +57,50 @@ func (c *Controller) HandleHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	rp.ModifyResponse = func(resp *http.Response) error {
-		if c.OnDelayMeasured == nil || resp.StatusCode != http.StatusOK {
+		if resp.StatusCode != http.StatusOK {
 			return nil
 		}
 		trimmed := strings.TrimPrefix(r.URL.Path, "/api/controller")
+		if trimmed == "/proxies" || trimmed == "/proxies/" {
+			body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+			_ = resp.Body.Close()
+			if err != nil {
+				resp.Body = io.NopCloser(bytes.NewReader(body))
+				return nil
+			}
+			var root map[string]any
+			if json.Unmarshal(body, &root) == nil {
+				if pxMap, ok := root["proxies"].(map[string]any); ok {
+					for k := range pxMap {
+						if isInternalHiddenGroup(k) {
+							delete(pxMap, k)
+						}
+					}
+					if globalObj, ok := pxMap["GLOBAL"].(map[string]any); ok {
+						if allArr, ok := globalObj["all"].([]any); ok {
+							filtered := make([]any, 0, len(allArr))
+							for _, item := range allArr {
+								if name, ok := item.(string); ok && isInternalHiddenGroup(name) {
+									continue
+								}
+								filtered = append(filtered, item)
+							}
+							globalObj["all"] = filtered
+						}
+					}
+					if nb, err := json.Marshal(root); err == nil {
+						body = nb
+						resp.ContentLength = int64(len(body))
+						resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+					}
+				}
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(body))
+			return nil
+		}
+		if c.OnDelayMeasured == nil {
+			return nil
+		}
 		if !strings.HasSuffix(trimmed, "/delay") {
 			return nil
 		}
@@ -88,6 +129,10 @@ func (c *Controller) HandleHTTP(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}
 	rp.ServeHTTP(w, r)
+}
+
+func isInternalHiddenGroup(name string) bool {
+	return strings.HasPrefix(name, "__AI_PROBE_") || strings.HasPrefix(name, "__fo:")
 }
 
 // HandleWS proxies /api/controller-ws/{path...} to the kernel Clash WebSocket endpoint.
