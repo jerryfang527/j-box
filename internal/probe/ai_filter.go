@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -180,9 +181,36 @@ var aiRegions = []aiRegionSpec{
 type AINodeResult struct {
 	Tag         string `json:"tag"`
 	Region      string `json:"region"`
+	Protocol    string `json:"protocol,omitempty"`
+	LatencyMs   int    `json:"latencyMs,omitempty"`
+	JitterMs    int    `json:"jitterMs,omitempty"`
 	Gemini      bool   `json:"gemini"`
 	Antigravity bool   `json:"antigravity"`
 	Reason      string `json:"reason,omitempty"`
+}
+
+func isUDPProneProtocol(proto string) bool {
+	switch strings.ToLower(strings.TrimSpace(proto)) {
+	case "hysteria2", "hysteria", "hy2", "tuic", "wireguard":
+		return true
+	default:
+		return false
+	}
+}
+
+// aiNodeStabilityScore ranks AI nodes for fallback ordering (lower = preferred #1).
+// TCP-based protocols (vless/trojan/vmess/ss/anytls) are preferred over UDP protocols
+// (hysteria2/tuic) that suffer peak-hour ISP QoS/packet loss, combined with latency + jitter.
+func aiNodeStabilityScore(r AINodeResult) int {
+	lat := r.LatencyMs
+	if lat <= 0 {
+		lat = 500
+	}
+	score := lat + r.JitterMs
+	if isUDPProneProtocol(r.Protocol) {
+		score += 120
+	}
+	return score
 }
 
 type aiFilterState struct {
@@ -483,7 +511,15 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 				}
 				n := candidates[idx]
 				_, label := classifyNodeRegion(n.Tag)
-				res := AINodeResult{Tag: n.Tag, Region: label}
+				res := AINodeResult{
+					Tag:       n.Tag,
+					Region:    label,
+					Protocol:  n.Protocol,
+					LatencyMs: n.LatencyMs,
+				}
+				if hasAliveMap && aliveMap[n.Tag] > 0 {
+					res.LatencyMs = aliveMap[n.Tag]
+				}
 
 				if hasAliveMap && aliveMap[n.Tag] <= 0 {
 					res.Reason = "offline"
@@ -497,6 +533,8 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 						regReason string
 						gemOK     bool
 						gemLoc    string
+						gemJitter int
+						gemAvgMs  int
 						gemReason string
 						agOK      bool
 						agReason  string
@@ -509,7 +547,7 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 					}()
 					go func() {
 						defer cwg.Done()
-						gemOK, gemLoc, gemReason = checkGeminiAccess(ctx, probeClient)
+						gemOK, gemLoc, gemAvgMs, gemJitter, gemReason = checkGeminiAccess(ctx, probeClient)
 					}()
 					go func() {
 						defer cwg.Done()
@@ -529,6 +567,10 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 						}
 						res.Gemini = gemOK
 						res.Antigravity = agOK
+						res.JitterMs = gemJitter
+						if res.LatencyMs <= 0 && gemAvgMs > 0 {
+							res.LatencyMs = gemAvgMs
+						}
 						if !gemOK {
 							res.Reason = "gemini: " + gemReason
 						} else if !agOK {
@@ -566,7 +608,7 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 		usedTags[n.Tag] = true
 	}
 
-	regionNodes := map[string][]string{}
+	regionResults := map[string][]AINodeResult{}
 	regionLabels := map[string]string{}
 	for i := range results {
 		res := &results[i]
@@ -597,8 +639,25 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 		if !res.Gemini || !res.Antigravity {
 			continue
 		}
-		regionNodes[slug] = append(regionNodes[slug], res.Tag)
+		regionResults[slug] = append(regionResults[slug], *res)
 		regionLabels[slug] = label
+	}
+
+	regionNodes := map[string][]string{}
+	for slug, list := range regionResults {
+		sort.Slice(list, func(i, j int) bool {
+			si := aiNodeStabilityScore(list[i])
+			sj := aiNodeStabilityScore(list[j])
+			if si != sj {
+				return si < sj
+			}
+			return list[i].Tag < list[j].Tag
+		})
+		tags := make([]string, 0, len(list))
+		for _, item := range list {
+			tags = append(tags, item.Tag)
+		}
+		regionNodes[slug] = tags
 	}
 
 	if len(renames) > 0 && m.store != nil {
@@ -740,9 +799,10 @@ func extractGeminiCountryCode(body string) string {
 const geminiProbeAttempts = 3
 
 type geminiProbeSample struct {
-	ok     bool
-	loc    string
-	reason string
+	ok        bool
+	loc       string
+	elapsedMs int
+	reason    string
 }
 
 func evaluateGeminiSamples(samples []geminiProbeSample) (bool, string, string) {
@@ -766,7 +826,32 @@ func evaluateGeminiSamples(samples []geminiProbeSample) (bool, string, string) {
 	return true, firstLoc, ""
 }
 
+func summarizeGeminiTiming(samples []geminiProbeSample) (avgMs, jitterMs int) {
+	if len(samples) == 0 {
+		return 0, 0
+	}
+	minMs, maxMs, sum, count := 0, 0, 0, 0
+	for _, s := range samples {
+		if s.elapsedMs <= 0 {
+			continue
+		}
+		if count == 0 || s.elapsedMs < minMs {
+			minMs = s.elapsedMs
+		}
+		if s.elapsedMs > maxMs {
+			maxMs = s.elapsedMs
+		}
+		sum += s.elapsedMs
+		count++
+	}
+	if count == 0 {
+		return 0, 0
+	}
+	return sum / count, maxMs - minMs
+}
+
 func checkGeminiOnce(ctx context.Context, client *http.Client) geminiProbeSample {
+	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://gemini.google.com/app", nil)
 	if err != nil {
 		return geminiProbeSample{reason: err.Error()}
@@ -791,6 +876,7 @@ func checkGeminiOnce(ctx context.Context, client *http.Client) geminiProbeSample
 	}
 
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	elapsed := int(time.Since(start).Milliseconds())
 	body := string(raw)
 	lower := strings.ToLower(body)
 	for _, blocked := range []string{
@@ -800,19 +886,19 @@ func checkGeminiOnce(ctx context.Context, client *http.Client) geminiProbeSample
 		"our systems have detected unusual traffic",
 	} {
 		if strings.Contains(lower, blocked) {
-			return geminiProbeSample{reason: "blocked page content"}
+			return geminiProbeSample{elapsedMs: elapsed, reason: "blocked page content"}
 		}
 	}
 
 	// Verify Google's own server-side GeoIP country code embedded in WIZ_global_data.vXmutd.
 	googleLoc := extractGeminiCountryCode(body)
 	if googleLoc == "ZZ" || (googleLoc != "" && blockedAICountries[googleLoc]) {
-		return geminiProbeSample{loc: googleLoc, reason: "google geo-blocked (" + googleLoc + ")"}
+		return geminiProbeSample{loc: googleLoc, elapsedMs: elapsed, reason: "google geo-blocked (" + googleLoc + ")"}
 	}
-	return geminiProbeSample{ok: true, loc: googleLoc}
+	return geminiProbeSample{ok: true, loc: googleLoc, elapsedMs: elapsed}
 }
 
-func checkGeminiAccess(ctx context.Context, client *http.Client) (bool, string, string) {
+func checkGeminiAccess(ctx context.Context, client *http.Client) (bool, string, int, int, string) {
 	// Run 3 fresh-connection checks concurrently to catch dual-stack IPv4/IPv6 nodes
 	// whose IPv4 is US while IPv6 is classified by Google as IR/RU/HK/ZZ.
 	samples := make([]geminiProbeSample, geminiProbeAttempts)
@@ -825,7 +911,9 @@ func checkGeminiAccess(ctx context.Context, client *http.Client) (bool, string, 
 		}(i)
 	}
 	wg.Wait()
-	return evaluateGeminiSamples(samples)
+	ok, loc, reason := evaluateGeminiSamples(samples)
+	avgMs, jitterMs := summarizeGeminiTiming(samples)
+	return ok, loc, avgMs, jitterMs, reason
 }
 
 func checkAntigravityAccess(ctx context.Context, client *http.Client) (bool, string) {
@@ -907,14 +995,13 @@ func (m *Manager) syncAIGroups(regionNodes map[string][]string, regionLabels map
 		mainMembers = append(mainMembers, gname)
 
 		merged = append(merged, storage.Group{
-			ID:        gid,
-			Name:      gname,
-			Type:      "urltest",
-			Mode:      "static",
-			Enabled:   true,
-			Interval:  300,
-			Tolerance: 50,
-			Members:   members,
+			ID:       gid,
+			Name:     gname,
+			Type:     "fallback",
+			Mode:     "static",
+			Enabled:  true,
+			Interval: 300,
+			Members:  members,
 		})
 	}
 

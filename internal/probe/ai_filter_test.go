@@ -66,3 +66,20 @@ func TestEvaluateGeminiSamples(t *testing.T) {
 		t.Fatalf("expected inconsistent US/SG to fail, got ok=%v reason=%q", ok, reason)
 	}
 }
+
+func TestAINodeStabilityScore(t *testing.T) {
+	vlessStable := AINodeResult{Tag: "vps | 美国-ALI-02", Protocol: "vless", LatencyMs: 180, JitterMs: 8}
+	hy2Fast := AINodeResult{Tag: "飞鸟云 | 美国-08", Protocol: "hysteria2", LatencyMs: 145, JitterMs: 20}
+	hy2Jittery := AINodeResult{Tag: "飞鸟云 | 美国-01", Protocol: "hysteria2", LatencyMs: 150, JitterMs: 210}
+	vlessSlow := AINodeResult{Tag: "vps | 美国-SLOW", Protocol: "vless", LatencyMs: 380, JitterMs: 10}
+
+	if aiNodeStabilityScore(vlessStable) >= aiNodeStabilityScore(hy2Fast) {
+		t.Fatalf("expected stable vless (%d) to beat hy2 (%d)", aiNodeStabilityScore(vlessStable), aiNodeStabilityScore(hy2Fast))
+	}
+	if aiNodeStabilityScore(hy2Fast) >= aiNodeStabilityScore(hy2Jittery) {
+		t.Fatalf("expected low-jitter hy2 (%d) to beat jittery hy2 (%d)", aiNodeStabilityScore(hy2Fast), aiNodeStabilityScore(hy2Jittery))
+	}
+	if aiNodeStabilityScore(hy2Fast) >= aiNodeStabilityScore(vlessSlow) {
+		t.Fatalf("expected low-jitter hy2 (%d) to beat slow vless (%d)", aiNodeStabilityScore(hy2Fast), aiNodeStabilityScore(vlessSlow))
+	}
+}

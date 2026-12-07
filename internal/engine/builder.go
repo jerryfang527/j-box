@@ -833,7 +833,21 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 		}
 		if gType == "url-test" || gType == "fallback" || gType == "load-balance" {
 			grp["url"] = "http://www.gstatic.com/generate_204"
-			grp["interval"] = 300
+			interval := 300
+			switch v := g.Interval.(type) {
+			case int:
+				if v > 0 {
+					interval = v
+				}
+			case float64:
+				if int(v) > 0 {
+					interval = int(v)
+				}
+			}
+			grp["interval"] = interval
+			if gType == "url-test" && g.Tolerance > 0 {
+				grp["tolerance"] = g.Tolerance
+			}
 		}
 		proxyGroups = append(proxyGroups, grp)
 	}
