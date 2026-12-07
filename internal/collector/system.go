@@ -360,8 +360,9 @@ func (s *Service) HandleUpdateStatus(w http.ResponseWriter, r *http.Request) {
 func (s *Service) HandleTraffic(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	today := now.Format("2006-01-02")
+	q := r.URL.Query()
+	excludeDirect := q.Get("direct") == "0"
 
-	// Snapshot live connections from Clash API for real client/node/host breakdown
 	type aggItem struct {
 		Key   string `json:"key"`
 		Up    int64  `json:"up"`
@@ -369,19 +370,25 @@ func (s *Service) HandleTraffic(w http.ResponseWriter, r *http.Request) {
 		Conns int64  `json:"conns"`
 	}
 	type connEntry struct {
-		client string
-		node   string
-		host   string
-		up     int64
-		down   int64
+		hour     int
+		client   string
+		node     string
+		host     string
+		isDirect bool
+		up       int64
+		down     int64
+		conns    int64
 	}
-	clientMap := map[string]*aggItem{}
-	nodeMap := map[string]*aggItem{}
-	hostMap := map[string]*aggItem{}
-	var entries []connEntry
-	var liveUp, liveDown, liveConns int64
 
-	if resp, err := (&http.Client{Timeout: 1500 * time.Millisecond}).Get("http://127.0.0.1:9090/connections"); err == nil {
+	// Helper to snapshot live Clash /connections as a fallback when no SQLite detail rows exist yet.
+	fetchLive := func() ([]connEntry, int64, int64, int64) {
+		var out []connEntry
+		var lUp, lDown, lConns int64
+		resp, err := (&http.Client{Timeout: 1500 * time.Millisecond}).Get("http://127.0.0.1:9090/connections")
+		if err != nil {
+			return out, 0, 0, 0
+		}
+		defer resp.Body.Close()
 		var connData struct {
 			UploadTotal   int64 `json:"uploadTotal"`
 			DownloadTotal int64 `json:"downloadTotal"`
@@ -396,62 +403,83 @@ func (s *Service) HandleTraffic(w http.ResponseWriter, r *http.Request) {
 				} `json:"metadata"`
 			} `json:"connections"`
 		}
-		if json.NewDecoder(resp.Body).Decode(&connData) == nil {
-			liveUp = connData.UploadTotal
-			liveDown = connData.DownloadTotal
-			liveConns = int64(len(connData.Connections))
-			entries = make([]connEntry, 0, len(connData.Connections))
-			for _, c := range connData.Connections {
-				if c.Metadata.SourceIP != "" {
-					it, ok := clientMap[c.Metadata.SourceIP]
-					if !ok {
-						it = &aggItem{Key: c.Metadata.SourceIP}
-						clientMap[c.Metadata.SourceIP] = it
-					}
-					it.Up += c.Upload
-					it.Down += c.Download
-					it.Conns++
-				}
-				nodeKey := "直连"
-				if len(c.Chains) > 0 {
-					nodeKey = c.Chains[0]
-				}
-				nit, ok := nodeMap[nodeKey]
-				if !ok {
-					nit = &aggItem{Key: nodeKey}
-					nodeMap[nodeKey] = nit
-				}
-				nit.Up += c.Upload
-				nit.Down += c.Download
-				nit.Conns++
-				hostKey := c.Metadata.Host
-				if hostKey == "" {
-					hostKey = c.Metadata.DestIP
-				}
-				if hostKey != "" {
-					hit, ok := hostMap[hostKey]
-					if !ok {
-						hit = &aggItem{Key: hostKey}
-						hostMap[hostKey] = hit
-					}
-					hit.Up += c.Upload
-					hit.Down += c.Download
-					hit.Conns++
-				}
-				entries = append(entries, connEntry{
-					client: c.Metadata.SourceIP,
-					node:   nodeKey,
-					host:   hostKey,
-					up:     c.Upload,
-					down:   c.Download,
+		if json.NewDecoder(resp.Body).Decode(&connData) != nil {
+			return out, 0, 0, 0
+		}
+		lUp = connData.UploadTotal
+		lDown = connData.DownloadTotal
+		lConns = int64(len(connData.Connections))
+		curH := now.Hour()
+		out = make([]connEntry, 0, len(connData.Connections))
+		for _, c := range connData.Connections {
+			nodeKey, isDir := normalizeTrafficNode(c.Chains)
+			if excludeDirect && isDir {
+				continue
+			}
+			hostKey := strings.TrimSpace(c.Metadata.Host)
+			if hostKey == "" {
+				hostKey = strings.TrimSpace(c.Metadata.DestIP)
+			}
+			out = append(out, connEntry{
+				hour:     curH,
+				client:   strings.TrimSpace(c.Metadata.SourceIP),
+				node:     nodeKey,
+				host:     hostKey,
+				isDirect: isDir,
+				up:       c.Upload,
+				down:     c.Download,
+				conns:    1,
+			})
+		}
+		return out, lUp, lDown, lConns
+	}
+
+	loadDayEntries := func(day string) ([]connEntry, bool) {
+		rows, err := s.store.ListTrafficDetailsByDay(day, excludeDirect)
+		if err == nil && len(rows) > 0 {
+			out := make([]connEntry, 0, len(rows))
+			for _, r := range rows {
+				out = append(out, connEntry{
+					hour:     r.Hour,
+					client:   r.Client,
+					node:     r.Node,
+					host:     r.Host,
+					isDirect: r.IsDirect,
+					up:       r.Upload,
+					down:     r.Download,
+					conns:    r.Conns,
 				})
 			}
+			return out, true
 		}
-		_ = resp.Body.Close()
+		if day == today {
+			live, _, _, _ := fetchLive()
+			return live, false
+		}
+		return nil, false
+	}
+
+	sortAgg := func(m map[string]*aggItem, limit int) ([]aggItem, int) {
+		rows := make([]aggItem, 0, len(m))
+		for _, v := range m {
+			rows = append(rows, *v)
+		}
+		sort.Slice(rows, func(i, j int) bool {
+			ti := rows[i].Up + rows[i].Down
+			tj := rows[j].Up + rows[j].Down
+			if ti != tj {
+				return ti > tj
+			}
+			return rows[i].Key < rows[j].Key
+		})
+		totalCount := len(rows)
+		if limit > 0 && len(rows) > limit {
+			rows = rows[:limit]
+		}
+		return rows, totalCount
 	}
 
 	if strings.HasSuffix(r.URL.Path, "/drill") {
-		q := r.URL.Query()
 		day := q.Get("day")
 		if day == "" {
 			day = q.Get("date")
@@ -469,11 +497,14 @@ func (s *Service) HandleTraffic(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		var hourVal any
+		filterHour := -1
 		if hStr := q.Get("hour"); hStr != "" {
-			if hNum, err := strconv.Atoi(hStr); err == nil {
+			if hNum, err := strconv.Atoi(hStr); err == nil && hNum >= 0 && hNum <= 23 {
 				hourVal = hNum
+				filterHour = hNum
 			}
 		}
+		entries, _ := loadDayEntries(day)
 		dimVal := func(e connEntry, dim string) string {
 			switch dim {
 			case "client":
@@ -489,6 +520,9 @@ func (s *Service) HandleTraffic(w http.ResponseWriter, r *http.Request) {
 		drillMap := map[string]*aggItem{}
 		var sumUp, sumDown int64
 		for _, e := range entries {
+			if filterHour >= 0 && e.hour != filterHour {
+				continue
+			}
 			if dimVal(e, kind) != key {
 				continue
 			}
@@ -503,41 +537,27 @@ func (s *Service) HandleTraffic(w http.ResponseWriter, r *http.Request) {
 			}
 			it.Up += e.up
 			it.Down += e.down
-			it.Conns++
+			it.Conns += e.conns
 			sumUp += e.up
 			sumDown += e.down
 		}
-		rows := make([]aggItem, 0, len(drillMap))
-		for _, v := range drillMap {
-			rows = append(rows, *v)
-		}
-		sort.Slice(rows, func(i, j int) bool {
-			ti := rows[i].Up + rows[i].Down
-			tj := rows[j].Up + rows[j].Down
-			if ti != tj {
-				return ti > tj
-			}
-			return rows[i].Key < rows[j].Key
-		})
-		totalCount := len(rows)
-		if len(rows) > limit {
-			rows = rows[:limit]
-		}
+		rows, totalCount := sortAgg(drillMap, limit)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"by":    by,
-			"count": totalCount,
-			"day":   day,
-			"hour":  hourVal,
-			"key":   key,
-			"kind":  kind,
-			"rows":  rows,
-			"sum":   map[string]int64{"up": sumUp, "down": sumDown},
+			"by":     by,
+			"count":  totalCount,
+			"day":    day,
+			"hour":   hourVal,
+			"key":    key,
+			"kind":   kind,
+			"direct": map[string]any{"excluded": excludeDirect, "tag": "直连"},
+			"rows":   rows,
+			"sum":    map[string]int64{"up": sumUp, "down": sumDown},
 		})
 		return
 	}
 
 	if strings.HasSuffix(r.URL.Path, "/month") {
-		month := r.URL.Query().Get("month")
+		month := q.Get("month")
 		if month == "" {
 			month = now.Format("2006-01")
 		}
@@ -546,23 +566,43 @@ func (s *Service) HandleTraffic(w http.ResponseWriter, r *http.Request) {
 		for _, d := range dbDays {
 			dbMap[d.Day] = d
 		}
+		detailMap, _ := s.store.ListTrafficMonthDetails(month, excludeDirect)
+
+		var liveUp, liveDown, liveConns int64
+		if _, hasTodayDetail := detailMap[today]; !hasTodayDetail && strings.HasPrefix(today, month+"-") {
+			liveEntries, lUp, lDown, lConns := fetchLive()
+			if excludeDirect {
+				for _, e := range liveEntries {
+					liveUp += e.up
+					liveDown += e.down
+					liveConns += e.conns
+				}
+			} else {
+				liveUp, liveDown, liveConns = lUp, lDown, lConns
+			}
+		}
+
 		daysOut := make([]map[string]any, 0, 31)
 		var sumUp, sumDown, sumConns int64
 		var activeDays int
 		for d := 1; d <= 31; d++ {
 			dayStr := month + "-" + pad2(d)
 			var u, dn, c int64
-			if rec, ok := dbMap[dayStr]; ok {
-				u, dn = rec.Upload, rec.Download
+			if det, ok := detailMap[dayStr]; ok {
+				u, dn, c = det.Upload, det.Download, det.Conns
+			} else if rec, ok := dbMap[dayStr]; ok {
+				u, dn, c = rec.Upload, rec.Download, rec.Conns
 			}
-			if dayStr == today {
+			if dayStr == today && (liveUp > 0 || liveDown > 0 || liveConns > 0) {
 				if liveUp > u {
 					u = liveUp
 				}
 				if liveDown > dn {
 					dn = liveDown
 				}
-				c = liveConns
+				if liveConns > c {
+					c = liveConns
+				}
 			}
 			if u > 0 || dn > 0 || c > 0 {
 				activeDays++
@@ -586,40 +626,95 @@ func (s *Service) HandleTraffic(w http.ResponseWriter, r *http.Request) {
 			"avgDays": activeDays,
 			"avg":     map[string]int64{"up": sumUp / int64(activeDays), "down": sumDown / int64(activeDays)},
 			"total":   map[string]int64{"up": sumUp, "down": sumDown, "conns": sumConns},
-			"direct":  map[string]any{"excluded": false, "tag": "直连"},
+			"direct":  map[string]any{"excluded": excludeDirect, "tag": "直连"},
 			"days":    daysOut,
 		})
 		return
 	}
 
-	day := r.URL.Query().Get("date")
+	day := q.Get("date")
 	if day == "" {
-		day = r.URL.Query().Get("day")
+		day = q.Get("day")
 	}
 	if day == "" {
 		day = today
 	}
+	limit := 500
+	if lStr := q.Get("limit"); lStr != "" {
+		if n, err := strconv.Atoi(lStr); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	filterHour := -1
+	if hStr := q.Get("hour"); hStr != "" {
+		if hNum, err := strconv.Atoi(hStr); err == nil && hNum >= 0 && hNum <= 23 {
+			filterHour = hNum
+		}
+	}
+
+	entries, _ := loadDayEntries(day)
+	hourUp := make([]int64, 24)
+	hourDown := make([]int64, 24)
+	hourConns := make([]int64, 24)
+	clientMap := map[string]*aggItem{}
+	nodeMap := map[string]*aggItem{}
+	hostMap := map[string]*aggItem{}
+	var totalUp, totalDown, totalConns int64
+
+	for _, e := range entries {
+		if e.hour >= 0 && e.hour < 24 {
+			hourUp[e.hour] += e.up
+			hourDown[e.hour] += e.down
+			hourConns[e.hour] += e.conns
+		}
+		if filterHour >= 0 && e.hour != filterHour {
+			continue
+		}
+		totalUp += e.up
+		totalDown += e.down
+		totalConns += e.conns
+
+		if e.client != "" {
+			it, ok := clientMap[e.client]
+			if !ok {
+				it = &aggItem{Key: e.client}
+				clientMap[e.client] = it
+			}
+			it.Up += e.up
+			it.Down += e.down
+			it.Conns += e.conns
+		}
+		if e.node != "" {
+			nit, ok := nodeMap[e.node]
+			if !ok {
+				nit = &aggItem{Key: e.node}
+				nodeMap[e.node] = nit
+			}
+			nit.Up += e.up
+			nit.Down += e.down
+			nit.Conns += e.conns
+		}
+		if e.host != "" {
+			hit, ok := hostMap[e.host]
+			if !ok {
+				hit = &aggItem{Key: e.host}
+				hostMap[e.host] = hit
+			}
+			hit.Up += e.up
+			hit.Down += e.down
+			hit.Conns += e.conns
+		}
+	}
+
 	hours := make([]map[string]any, 24)
 	curH := now.Hour()
 	for h := 0; h < 24; h++ {
-		var hu, hd, hc int64
-		if day == today && h == curH {
-			hu, hd, hc = liveUp, liveDown, liveConns
-		}
-		hours[h] = map[string]any{"hour": h, "up": hu, "down": hd, "conns": hc}
+		hours[h] = map[string]any{"hour": h, "up": hourUp[h], "down": hourDown[h], "conns": hourConns[h]}
 	}
-	clients := make([]*aggItem, 0, len(clientMap))
-	for _, v := range clientMap {
-		clients = append(clients, v)
-	}
-	nodes := make([]*aggItem, 0, len(nodeMap))
-	for _, v := range nodeMap {
-		nodes = append(nodes, v)
-	}
-	hosts := make([]*aggItem, 0, len(hostMap))
-	for _, v := range hostMap {
-		hosts = append(hosts, v)
-	}
+	clients, clientsCount := sortAgg(clientMap, limit)
+	nodes, _ := sortAgg(nodeMap, limit)
+	hosts, hostsCount := sortAgg(hostMap, limit)
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"day":                day,
 		"today":              today,
@@ -627,13 +722,13 @@ func (s *Service) HandleTraffic(w http.ResponseWriter, r *http.Request) {
 		"hourDetailKeepDays": 7,
 		"hours":              hours,
 		"clients":            clients,
-		"clientsCount":       len(clients),
+		"clientsCount":       clientsCount,
 		"nodes":              nodes,
 		"hosts":              hosts,
-		"hostsCount":         len(hosts),
-		"direct":             map[string]any{"excluded": false, "tag": "直连"},
+		"hostsCount":         hostsCount,
+		"direct":             map[string]any{"excluded": excludeDirect, "tag": "直连"},
 		"other":              map[string]int64{"up": 0, "down": 0},
-		"total":              map[string]int64{"up": liveUp, "down": liveDown, "conns": liveConns},
+		"total":              map[string]int64{"up": totalUp, "down": totalDown, "conns": totalConns},
 	})
 }
 

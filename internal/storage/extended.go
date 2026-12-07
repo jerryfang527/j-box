@@ -11,6 +11,32 @@ type TrafficDay struct {
 	UpdatedAt string `json:"updatedAt"`
 }
 
+// TrafficDetailDelta represents an incremental traffic record for a (day, hour, client, node, host) tuple.
+type TrafficDetailDelta struct {
+	Day      string
+	Hour     int
+	Client   string
+	Node     string
+	Host     string
+	IsDirect bool
+	Upload   int64
+	Download int64
+	Conns    int64
+}
+
+// TrafficDetailRow represents a stored hourly traffic breakdown row.
+type TrafficDetailRow struct {
+	Day      string
+	Hour     int
+	Client   string
+	Node     string
+	Host     string
+	IsDirect bool
+	Upload   int64
+	Download int64
+	Conns    int64
+}
+
 // LatencySample represents a historical node latency/score measurement.
 type LatencySample struct {
 	ID        int64   `json:"id"`
@@ -78,6 +104,110 @@ func (s *Store) ListTrafficMonth(month string) ([]TrafficDay, error) {
 		list = []TrafficDay{}
 	}
 	return list, rows.Err()
+}
+
+// AddTrafficDetails batch-upserts hourly per-client/node/host traffic deltas in one transaction.
+func (s *Store) AddTrafficDetails(deltas []TrafficDetailDelta) error {
+	if len(deltas) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare(`INSERT INTO traffic_hourly_detail(day, hour, client, node, host, is_direct, upload, download, conns)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(day, hour, client, node, host) DO UPDATE SET
+		  is_direct = excluded.is_direct,
+		  upload = traffic_hourly_detail.upload + excluded.upload,
+		  download = traffic_hourly_detail.download + excluded.download,
+		  conns = traffic_hourly_detail.conns + excluded.conns`)
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	defer stmt.Close()
+	for _, d := range deltas {
+		if d.Upload < 0 {
+			d.Upload = 0
+		}
+		if d.Download < 0 {
+			d.Download = 0
+		}
+		if d.Conns < 0 {
+			d.Conns = 0
+		}
+		if d.Upload == 0 && d.Download == 0 && d.Conns == 0 {
+			continue
+		}
+		isDir := 0
+		if d.IsDirect {
+			isDir = 1
+		}
+		if _, err := stmt.Exec(d.Day, d.Hour, d.Client, d.Node, d.Host, isDir, d.Upload, d.Download, d.Conns); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ListTrafficDetailsByDay returns all hourly detail rows for a given YYYY-MM-DD day.
+func (s *Store) ListTrafficDetailsByDay(day string, excludeDirect bool) ([]TrafficDetailRow, error) {
+	q := `SELECT day, hour, client, node, host, is_direct, upload, download, conns
+		  FROM traffic_hourly_detail WHERE day = ?`
+	if excludeDirect {
+		q += ` AND is_direct = 0`
+	}
+	rows, err := s.db.Query(q, day)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TrafficDetailRow
+	for rows.Next() {
+		var r TrafficDetailRow
+		var isDir int
+		if err := rows.Scan(&r.Day, &r.Hour, &r.Client, &r.Node, &r.Host, &isDir, &r.Upload, &r.Download, &r.Conns); err != nil {
+			return nil, err
+		}
+		r.IsDirect = isDir != 0
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ListTrafficMonthDetails aggregates daily totals from traffic_hourly_detail for a YYYY-MM month.
+func (s *Store) ListTrafficMonthDetails(month string, excludeDirect bool) (map[string]TrafficDay, error) {
+	q := `SELECT day, SUM(upload), SUM(download), SUM(conns)
+		  FROM traffic_hourly_detail WHERE day LIKE ?`
+	if excludeDirect {
+		q += ` AND is_direct = 0`
+	}
+	q += ` GROUP BY day`
+	rows, err := s.db.Query(q, month+"-%")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]TrafficDay{}
+	for rows.Next() {
+		var d TrafficDay
+		if err := rows.Scan(&d.Day, &d.Upload, &d.Download, &d.Conns); err != nil {
+			return nil, err
+		}
+		out[d.Day] = d
+	}
+	return out, rows.Err()
+}
+
+// PruneTrafficDetails removes detail rows older than keepDays.
+func (s *Store) PruneTrafficDetails(keepDays int) {
+	if keepDays < 1 {
+		keepDays = 7
+	}
+	cutoff := time.Now().AddDate(0, 0, -keepDays).Format("2006-01-02")
+	_, _ = s.db.Exec(`DELETE FROM traffic_hourly_detail WHERE day < ?`, cutoff)
 }
 
 // RecordLatencySample appends a node latency/score sample and trims old history (>5000 rows).

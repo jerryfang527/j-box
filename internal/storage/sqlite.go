@@ -186,6 +186,19 @@ func (s *Store) migrate() error {
 			conns INTEGER NOT NULL DEFAULT 0,
 			updated_at TEXT NOT NULL
 		);`,
+		`CREATE TABLE IF NOT EXISTS traffic_hourly_detail (
+			day TEXT NOT NULL,
+			hour INTEGER NOT NULL,
+			client TEXT NOT NULL,
+			node TEXT NOT NULL,
+			host TEXT NOT NULL,
+			is_direct INTEGER NOT NULL DEFAULT 0,
+			upload INTEGER NOT NULL DEFAULT 0,
+			download INTEGER NOT NULL DEFAULT 0,
+			conns INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (day, hour, client, node, host)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_traffic_hourly_day ON traffic_hourly_detail(day);`,
 		`CREATE TABLE IF NOT EXISTS latency_samples (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			tag TEXT NOT NULL,
