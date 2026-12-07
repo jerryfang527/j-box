@@ -77,6 +77,7 @@ func New(deps Dependencies) http.Handler {
 	colSvc.OnBackupImported = kernelMgr.ReloadIfRunning
 
 	bgCtx := context.Background()
+	go cfgSvc.StartAutoUpdateLoop(bgCtx)
 	go probeMgr.StartFailoverLoop(bgCtx)
 	go probeMgr.StartAIFilterLoop(bgCtx)
 	go colSvc.StartTrafficLoop(bgCtx, ctrlCfg)
