@@ -2,8 +2,10 @@ package configapi
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -442,22 +444,44 @@ func (s *Service) HandleSubscriptionByID(w http.ResponseWriter, r *http.Request)
 	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 }
 
-func (s *Service) fetchAndSaveSub(sub storage.Subscription) error {
-	req, err := http.NewRequest(http.MethodGet, sub.URL, nil)
+func (s *Service) doFetchSub(rawURL string, client *http.Client) ([]byte, error) {
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
-		sub.LastError = err.Error()
-		_ = s.store.UpsertSubscription(sub)
-		return err
+		return nil, err
 	}
 	req.Header.Set("User-Agent", "clash-verge/v1.7.7")
-	resp, err := s.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		sub.LastError = err.Error()
-		_ = s.store.UpsertSubscription(sub)
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+}
+
+func (s *Service) fetchAndSaveSub(sub storage.Subscription) error {
+	body, err := s.doFetchSub(sub.URL, s.client)
+	if err != nil {
+		// Fallback to local kernel mixed proxy when direct fetch is blocked/reset (e.g. EOF from GFW/CF).
+		mixedPort := s.GetProfile().MixedPort
+		if mixedPort <= 0 {
+			mixedPort = 7890
+		}
+		if proxyURL, perr := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", mixedPort)); perr == nil {
+			proxyClient := &http.Client{
+				Timeout: 45 * time.Second,
+				Transport: &http.Transport{
+					Proxy:             http.ProxyURL(proxyURL),
+					DisableKeepAlives: true,
+				},
+			}
+			if pBody, perr2 := s.doFetchSub(sub.URL, proxyClient); perr2 == nil {
+				body, err = pBody, nil
+			}
+		}
+	}
 	if err != nil {
 		sub.LastError = err.Error()
 		_ = s.store.UpsertSubscription(sub)
