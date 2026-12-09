@@ -556,7 +556,72 @@ func (m *Manager) HandleLatencyHistory(w http.ResponseWriter, r *http.Request) {
 
 // HandleChainProxiesLatency serves POST /api/jbox/chain-proxies/latency.
 func (m *Manager) HandleChainProxiesLatency(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"results": []any{}})
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	var req map[string]any
+	_ = json.Unmarshal(body, &req)
+
+	var targets []struct {
+		ID   string
+		Name string
+	}
+	if items, ok := req["items"].([]any); ok {
+		for _, it := range items {
+			if mp, ok := it.(map[string]any); ok {
+				id, _ := mp["id"].(string)
+				name, _ := mp["name"].(string)
+				if name != "" {
+					targets = append(targets, struct{ ID, Name string }{id, name})
+				}
+			}
+		}
+	} else {
+		id, _ := req["id"].(string)
+		name, _ := req["name"].(string)
+		if name != "" {
+			targets = append(targets, struct{ ID, Name string }{id, name})
+		}
+	}
+
+	addr, secret := m.ctrlConfig()
+	if addr == "" {
+		addr = "127.0.0.1:9090"
+	}
+	results := make([]map[string]any, 0, len(targets))
+	firstDelay := 0
+	for _, t := range targets {
+		delay := 0
+		u := "http://" + addr + "/proxies/" + url.PathEscape(t.Name) + "/delay?timeout=5000&url=http://www.gstatic.com/generate_204"
+		hreq, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, u, nil)
+		if secret != "" {
+			hreq.Header.Set("Authorization", "Bearer "+secret)
+		}
+		if resp, err := m.client.Do(hreq); err == nil {
+			var dr struct {
+				Delay int `json:"delay"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&dr)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && dr.Delay > 0 {
+				delay = dr.Delay
+			}
+		}
+		if firstDelay == 0 && delay > 0 {
+			firstDelay = delay
+		}
+		results = append(results, map[string]any{
+			"id":      t.ID,
+			"name":    t.Name,
+			"delay":   delay,
+			"latency": delay,
+			"ok":      delay > 0,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      firstDelay > 0,
+		"delay":   firstDelay,
+		"latency": firstDelay,
+		"results": results,
+	})
 }
 
 // HandleRouteTest serves POST /api/jbox/route-test, /terminal-test, /penetration.

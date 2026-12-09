@@ -55,6 +55,15 @@ type ProfileUpdates struct {
 	Openbox OpenboxUpdateSchedule `json:"jbox"`
 }
 
+// ChainProxy defines a chained (dialer-proxy / detour) landing proxy configured in Jbox.
+type ChainProxy struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Link     string `json:"link"`
+	Upstream string `json:"upstream"`
+	Enabled  bool   `json:"enabled"`
+}
+
 // Profile defines the user-configurable proxy, DNS, and routing profile.
 type Profile struct {
 	Kernel         string         `json:"kernel"`         // "sing-box" or "mihomo"
@@ -71,6 +80,50 @@ type Profile struct {
 	Rules          ProfileRules   `json:"rules"`
 	Routing        ProfileRouting `json:"routing"`
 	Updates        ProfileUpdates `json:"updates"`
+	ChainProxies   []ChainProxy   `json:"chainProxies,omitempty"`
+}
+
+func parseChainProxyLink(raw string) (proto, server string, port int, user, pass string, useTLS bool, ok bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", 0, "", "", false, false
+	}
+	if !strings.Contains(s, "://") {
+		s = "socks5://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Hostname() == "" {
+		return "", "", 0, "", "", false, false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "socks5", "socks5h", "socks":
+		proto = "socks5"
+	case "http":
+		proto = "http"
+	case "https":
+		proto = "http"
+		useTLS = true
+	default:
+		return "", "", 0, "", "", false, false
+	}
+	port = 1080
+	if proto == "http" {
+		port = 80
+		if useTLS {
+			port = 443
+		}
+	}
+	if pStr := u.Port(); pStr != "" {
+		if pv, err := strconv.Atoi(pStr); err == nil && pv > 0 && pv <= 65535 {
+			port = pv
+		}
+	}
+	if u.User != nil {
+		user = u.User.Username()
+		pass, _ = u.User.Password()
+	}
+	return proto, u.Hostname(), port, user, pass, useTLS, true
 }
 
 // SnifferEnabled reports whether domain sniffing is enabled (defaults to true).
@@ -303,11 +356,46 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 	}
 	nodes = supportedNodes
 
+	var sbChainTags []string
+	for _, cp := range p.ChainProxies {
+		if !cp.Enabled || strings.TrimSpace(cp.Name) == "" {
+			continue
+		}
+		proto, srv, prt, user, pass, useTLS, ok := parseChainProxyLink(cp.Link)
+		if !ok {
+			continue
+		}
+		sbType := "socks"
+		if proto == "http" {
+			sbType = "http"
+		}
+		ob := map[string]any{
+			"type":        sbType,
+			"tag":         cp.Name,
+			"server":      srv,
+			"server_port": prt,
+		}
+		if user != "" {
+			ob["username"] = user
+		}
+		if pass != "" {
+			ob["password"] = pass
+		}
+		if useTLS {
+			ob["tls"] = map[string]any{"enabled": true, "insecure": true}
+		}
+		if up := strings.TrimSpace(cp.Upstream); up != "" && up != "直连" && up != "DIRECT" && up != "direct" {
+			ob["detour"] = up
+		}
+		outbounds = append(outbounds, ob)
+		sbChainTags = append(sbChainTags, cp.Name)
+	}
+
 	if len(nodeTags) == 0 {
 		nodeTags = []string{"direct"}
 	}
 
-	selectorOutbounds := append([]string{"auto"}, nodeTags...)
+	selectorOutbounds := append(append([]string{"auto"}, sbChainTags...), nodeTags...)
 	proxyGroup := map[string]any{
 		"type":      "selector",
 		"tag":       "proxy",
@@ -410,6 +498,11 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 		}
 		enabledSB[g.Name] = true
 		sbChoices = append(sbChoices, g.Name)
+	}
+	for _, cn := range sbChainTags {
+		seenSB[cn] = true
+		enabledSB[cn] = true
+		sbChoices = append(sbChoices, cn)
 	}
 	if len(sbChoices) == 1 {
 		sbChoices = append(sbChoices, "auto", "block")
@@ -732,12 +825,53 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 		}
 		proxies = append(proxies, m)
 	}
+	var mhChainNames []string
+	for _, cp := range p.ChainProxies {
+		if !cp.Enabled || strings.TrimSpace(cp.Name) == "" {
+			continue
+		}
+		proto, srv, prt, user, pass, useTLS, ok := parseChainProxyLink(cp.Link)
+		if !ok {
+			continue
+		}
+		m := map[string]any{
+			"name":   cp.Name,
+			"type":   proto,
+			"server": srv,
+			"port":   prt,
+		}
+		if user != "" {
+			m["username"] = user
+		}
+		if pass != "" {
+			m["password"] = pass
+		}
+		if proto == "socks5" {
+			m["udp"] = true
+		}
+		if useTLS {
+			m["tls"] = true
+			m["skip-cert-verify"] = true
+		}
+		if up := strings.TrimSpace(cp.Upstream); up != "" {
+			switch up {
+			case "直连", "direct", "DIRECT":
+				// Direct dial: omit dialer-proxy
+			case "拒绝", "block", "REJECT":
+				m["dialer-proxy"] = "REJECT"
+			default:
+				m["dialer-proxy"] = up
+			}
+		}
+		proxies = append(proxies, m)
+		mhChainNames = append(mhChainNames, cp.Name)
+	}
 	if len(names) == 0 {
 		names = []string{"DIRECT"}
 	}
 
 	proxyGroups := []map[string]any{
-		{"name": "PROXY", "type": "select", "proxies": append([]string{"AUTO"}, names...)},
+		{"name": "PROXY", "type": "select", "proxies": append(append([]string{"AUTO"}, mhChainNames...), names...)},
 		{"name": "AUTO", "type": "url-test", "proxies": names, "url": "http://www.gstatic.com/generate_204", "interval": 300},
 	}
 	var mhGroupNames []string
@@ -866,6 +1000,11 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 		}
 		enabledGroup[g.Name] = true
 		policyChoices = append(policyChoices, g.Name)
+	}
+	for _, cn := range mhChainNames {
+		seenGroup[cn] = true
+		enabledGroup[cn] = true
+		policyChoices = append(policyChoices, cn)
 	}
 	if len(policyChoices) == 1 {
 		policyChoices = append(policyChoices, "AUTO", "REJECT")
