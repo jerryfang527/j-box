@@ -110,7 +110,11 @@ func (m *Manager) StartFailoverLoop(ctx context.Context) {
 
 func (m *Manager) runProbeOnce(forceTCPFallback bool) []map[string]any {
 	nodes, err := m.store.ListNodes(true)
-	if err != nil || len(nodes) == 0 {
+	if err != nil {
+		nodes = nil
+	}
+	nodes = append(nodes, m.listEnabledChainNodes()...)
+	if len(nodes) == 0 {
 		return []map[string]any{}
 	}
 	return m.probeNodes(nodes, forceTCPFallback)
@@ -174,6 +178,8 @@ func (m *Manager) probeNodes(nodes []storage.Node, forceTCPFallback bool) []map[
 				if d, ok := batchDelays[node.Tag]; ok && d > 0 {
 					ms = d
 					method = "clash-group"
+				} else if node.Protocol == "chain" {
+					ms, method = m.measureNode(node, forceTCPFallback)
 				} else {
 					ms = -1
 					method = "clash-group"
@@ -493,7 +499,7 @@ func (m *Manager) HandleNodesLatency(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else {
-		targetNodes = allNodes
+		targetNodes = append(allNodes, m.listEnabledChainNodes()...)
 	}
 
 	results := m.probeNodes(targetNodes, false)

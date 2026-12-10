@@ -1,15 +1,23 @@
 package probe
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"jbox/internal/storage"
 )
 
 type geoInfo struct {
@@ -554,56 +562,494 @@ func (m *Manager) HandleLatencyHistory(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type profileChainProxy struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Link     string `json:"link"`
+	Upstream string `json:"upstream"`
+	Enabled  bool   `json:"enabled"`
+}
+
+func (m *Manager) loadProfileChainConfig() (mixedPort int, chains []profileChainProxy) {
+	mixedPort = 7890
+	if m.store == nil {
+		return mixedPort, nil
+	}
+	raw, ok, err := m.store.GetKV("__internal_profile_json")
+	if err != nil || !ok || raw == "" {
+		return mixedPort, nil
+	}
+	var prof struct {
+		MixedPort    int                 `json:"mixedPort"`
+		ChainProxies []profileChainProxy `json:"chainProxies"`
+	}
+	if json.Unmarshal([]byte(raw), &prof) == nil {
+		if prof.MixedPort > 0 {
+			mixedPort = prof.MixedPort
+		}
+		chains = prof.ChainProxies
+	}
+	return mixedPort, chains
+}
+
+func (m *Manager) listEnabledChainNodes() []storage.Node {
+	_, chains := m.loadProfileChainConfig()
+	if len(chains) == 0 {
+		return nil
+	}
+	out := make([]storage.Node, 0, len(chains))
+	for _, cp := range chains {
+		if !cp.Enabled || strings.TrimSpace(cp.Name) == "" {
+			continue
+		}
+		srv, prt := "", 0
+		if _, h, p, _, _, _, ok := parseSimpleProxyLink(cp.Link); ok {
+			srv, prt = h, p
+		}
+		out = append(out, storage.Node{
+			Tag:      cp.Name,
+			Protocol: "chain",
+			Server:   srv,
+			Port:     prt,
+		})
+	}
+	return out
+}
+
+func parseSimpleProxyLink(raw string) (proto, host string, port int, user, pass string, useTLS, ok bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", 0, "", "", false, false
+	}
+	if !strings.Contains(s, "://") {
+		s = "socks5://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Hostname() == "" {
+		return "", "", 0, "", "", false, false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "socks5", "socks5h", "socks":
+		proto = "socks5"
+	case "http":
+		proto = "http"
+	case "https":
+		proto = "http"
+		useTLS = true
+	default:
+		return "", "", 0, "", "", false, false
+	}
+	port = 1080
+	if proto == "http" {
+		port = 80
+		if useTLS {
+			port = 443
+		}
+	}
+	if ps := u.Port(); ps != "" {
+		if pv, err := strconv.Atoi(ps); err == nil && pv > 0 && pv <= 65535 {
+			port = pv
+		}
+	}
+	if u.User != nil {
+		user = u.User.Username()
+		pass, _ = u.User.Password()
+	}
+	return proto, u.Hostname(), port, user, pass, useTLS, true
+}
+
+func (m *Manager) resolveUpstreamVia(upstream string) string {
+	if upstream == "" || m.ctrlConfig == nil {
+		return upstream
+	}
+	addr, secret := m.ctrlConfig()
+	if addr == "" {
+		return upstream
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/proxies/"+url.PathEscape(upstream), nil)
+	if err != nil {
+		return upstream
+	}
+	if secret != "" {
+		req.Header.Set("Authorization", "Bearer "+secret)
+	}
+	resp, err := (&http.Client{Timeout: 1500 * time.Millisecond}).Do(req)
+	if err != nil {
+		return upstream
+	}
+	defer resp.Body.Close()
+	var info struct {
+		Now string `json:"now"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&info) == nil && info.Now != "" && info.Now != upstream {
+		return upstream + " · " + info.Now
+	}
+	return upstream
+}
+
+func probeChainLinkViaMixed(ctx context.Context, mixedPort int, rawLink, testURL string, timeoutMs int) (int, error) {
+	proto, pHost, pPort, pUser, pPass, pTLS, ok := parseSimpleProxyLink(rawLink)
+	if !ok {
+		return 0, fmt.Errorf("invalid proxy link")
+	}
+	tu, err := url.Parse(testURL)
+	if err != nil || tu.Hostname() == "" {
+		tu, _ = url.Parse("http://www.gstatic.com/generate_204")
+	}
+	tPort := tu.Port()
+	if tPort == "" {
+		if strings.EqualFold(tu.Scheme, "https") {
+			tPort = "443"
+		} else {
+			tPort = "80"
+		}
+	}
+	tPortNum, _ := strconv.Atoi(tPort)
+	timeout := time.Duration(timeoutMs) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 6 * time.Second
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	start := time.Now()
+	dialer := &net.Dialer{Timeout: timeout}
+	conn, err := dialer.DialContext(cctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(mixedPort)))
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	if dl, has := cctx.Deadline(); has {
+		_ = conn.SetDeadline(dl)
+	}
+
+	// Step 1: HTTP CONNECT through local mixed port to the landing proxy host:port
+	landingAddr := net.JoinHostPort(pHost, strconv.Itoa(pPort))
+	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", landingAddr, landingAddr); err != nil {
+		return 0, err
+	}
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, " 200") {
+		return 0, fmt.Errorf("upstream connect failed: %s", strings.TrimSpace(statusLine))
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil || line == "\r\n" || line == "\n" {
+			break
+		}
+	}
+
+	var hopConn net.Conn = conn
+	if pTLS {
+		tc := tls.Client(conn, &tls.Config{ServerName: pHost, InsecureSkipVerify: true})
+		if err := tc.HandshakeContext(cctx); err != nil {
+			return 0, err
+		}
+		hopConn = tc
+		br = bufio.NewReader(hopConn)
+	}
+
+	// Step 2: Handshake with the landing proxy (SOCKS5 or HTTP CONNECT) to test target
+	targetHost := tu.Hostname()
+	targetAddr := net.JoinHostPort(targetHost, strconv.Itoa(tPortNum))
+	if proto == "socks5" {
+		methods := []byte{0x05, 0x01, 0x00}
+		if pUser != "" || pPass != "" {
+			methods = []byte{0x05, 0x02, 0x00, 0x02}
+		}
+		if _, err := hopConn.Write(methods); err != nil {
+			return 0, err
+		}
+		var sel [2]byte
+		if _, err := io.ReadFull(br, sel[:]); err != nil || sel[0] != 0x05 {
+			return 0, fmt.Errorf("socks5 greeting failed")
+		}
+		if sel[1] == 0x02 {
+			auth := make([]byte, 0, 3+len(pUser)+len(pPass))
+			auth = append(auth, 0x01, byte(len(pUser)))
+			auth = append(auth, pUser...)
+			auth = append(auth, byte(len(pPass)))
+			auth = append(auth, pPass...)
+			if _, err := hopConn.Write(auth); err != nil {
+				return 0, err
+			}
+			var aresp [2]byte
+			if _, err := io.ReadFull(br, aresp[:]); err != nil || aresp[1] != 0x00 {
+				return 0, fmt.Errorf("socks5 auth rejected")
+			}
+		} else if sel[1] != 0x00 {
+			return 0, fmt.Errorf("socks5 auth method unsupported: %d", sel[1])
+		}
+		if len(targetHost) > 255 {
+			return 0, fmt.Errorf("target host too long")
+		}
+		req := make([]byte, 0, 7+len(targetHost))
+		req = append(req, 0x05, 0x01, 0x00, 0x03, byte(len(targetHost)))
+		req = append(req, targetHost...)
+		var pb [2]byte
+		binary.BigEndian.PutUint16(pb[:], uint16(tPortNum))
+		req = append(req, pb[:]...)
+		if _, err := hopConn.Write(req); err != nil {
+			return 0, err
+		}
+		var hdr [4]byte
+		if _, err := io.ReadFull(br, hdr[:]); err != nil || hdr[1] != 0x00 {
+			return 0, fmt.Errorf("socks5 connect failed")
+		}
+		switch hdr[3] {
+		case 0x01:
+			var b [6]byte
+			_, _ = io.ReadFull(br, b[:])
+		case 0x03:
+			var ln [1]byte
+			_, _ = io.ReadFull(br, ln[:])
+			b := make([]byte, int(ln[0])+2)
+			_, _ = io.ReadFull(br, b)
+		case 0x04:
+			var b [18]byte
+			_, _ = io.ReadFull(br, b[:])
+		}
+	} else {
+		var authHdr string
+		if pUser != "" || pPass != "" {
+			cred := base64.StdEncoding.EncodeToString([]byte(pUser + ":" + pPass))
+			authHdr = "Proxy-Authorization: Basic " + cred + "\r\n"
+		}
+		if _, err := fmt.Fprintf(hopConn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s\r\n", targetAddr, targetAddr, authHdr); err != nil {
+			return 0, err
+		}
+		sl, err := br.ReadString('\n')
+		if err != nil || !strings.Contains(sl, " 200") {
+			return 0, fmt.Errorf("http proxy connect failed: %s", strings.TrimSpace(sl))
+		}
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil || line == "\r\n" || line == "\n" {
+				break
+			}
+		}
+	}
+
+	// Step 3: Send HTTP/HTTPS probe request to testURL
+	var targetConn net.Conn = hopConn
+	if strings.EqualFold(tu.Scheme, "https") {
+		tc := tls.Client(hopConn, &tls.Config{ServerName: targetHost})
+		if err := tc.HandshakeContext(cctx); err != nil {
+			return 0, err
+		}
+		targetConn = tc
+		br = bufio.NewReader(targetConn)
+	}
+	reqPath := tu.RequestURI()
+	if reqPath == "" {
+		reqPath = "/"
+	}
+	if _, err := fmt.Fprintf(targetConn, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", reqPath, tu.Host); err != nil {
+		return 0, err
+	}
+	respLine, err := br.ReadString('\n')
+	if err != nil || !strings.HasPrefix(respLine, "HTTP/") {
+		return 0, fmt.Errorf("http probe failed")
+	}
+	ms := int(time.Since(start).Milliseconds())
+	if ms < 1 {
+		ms = 1
+	}
+	return ms, nil
+}
+
+func fetchChainExitIPBody(ctx context.Context, mixedPort int, landingHost string) map[string]any {
+	ip := net.ParseIP(landingHost)
+	if ip == nil {
+		if v4, _, _ := resolveHostIPs(landingHost); len(v4) > 0 {
+			ip = net.ParseIP(v4[0])
+		}
+	}
+	if ip == nil {
+		return map[string]any{"ok": false, "error": "unresolvable landing host"}
+	}
+	pxURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", mixedPort))
+	cli := &http.Client{
+		Timeout:   4 * time.Second,
+		Transport: &http.Transport{Proxy: http.ProxyURL(pxURL)},
+	}
+	// Primary: Net.Coffee JSON
+	lookupURL := "https://ip.net.coffee/api/ipv2/lookup/" + url.PathEscape(ip.String())
+	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, lookupURL, nil); err == nil {
+		if resp, err := cli.Do(req); err == nil {
+			b, rerr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			if rerr == nil && resp.StatusCode == http.StatusOK && len(b) > 0 {
+				var chk map[string]any
+				if json.Unmarshal(b, &chk) == nil && chk["ip"] != nil {
+					return map[string]any{"ok": true, "body": string(b)}
+				}
+			}
+		}
+	}
+	// Fallback: ipinfo.io normalized to Net.Coffee schema expected by ChainProxyPage
+	req2, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://ipinfo.io/"+url.PathEscape(ip.String())+"/json", nil)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
+	resp2, err := cli.Do(req2)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
+	defer resp2.Body.Close()
+	var info struct {
+		IP      string `json:"ip"`
+		Country string `json:"country"`
+		Region  string `json:"region"`
+		City    string `json:"city"`
+		Org     string `json:"org"`
+	}
+	if json.NewDecoder(resp2.Body).Decode(&info) != nil || info.IP == "" {
+		return map[string]any{"ok": false, "error": fmt.Sprintf("ipinfo http %d", resp2.StatusCode)}
+	}
+	asn, orgName := "", info.Org
+	if strings.HasPrefix(strings.ToUpper(info.Org), "AS") {
+		if sp := strings.IndexByte(info.Org, ' '); sp > 2 {
+			asn = strings.TrimPrefix(strings.ToUpper(info.Org[:sp]), "AS")
+			orgName = strings.TrimSpace(info.Org[sp+1:])
+		}
+	}
+	norm, _ := json.Marshal(map[string]any{
+		"ip":             info.IP,
+		"country":        info.Country,
+		"countryCode":    info.Country,
+		"region":         info.Region,
+		"city":           info.City,
+		"asn":            asn,
+		"asOrganization": orgName,
+	})
+	return map[string]any{"ok": true, "body": string(norm)}
+}
+
 // HandleChainProxiesLatency serves POST /api/jbox/chain-proxies/latency.
 func (m *Manager) HandleChainProxiesLatency(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	var req map[string]any
+	var req struct {
+		ID        string   `json:"id"`
+		Name      string   `json:"name"`
+		Link      string   `json:"link"`
+		Upstream  string   `json:"upstream"`
+		TestURL   string   `json:"testUrl"`
+		TimeoutMs int      `json:"timeoutMs"`
+		IPUrls    []string `json:"ipUrls"`
+		Items     []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"items"`
+	}
 	_ = json.Unmarshal(body, &req)
+
+	mixedPort, chains := m.loadProfileChainConfig()
+	timeoutMs := req.TimeoutMs
+	if timeoutMs <= 0 {
+		timeoutMs = 6000
+	}
+	testURL := strings.TrimSpace(req.TestURL)
+	if testURL == "" {
+		testURL = "http://www.gstatic.com/generate_204"
+	}
+
+	// Single-item test from ChainProxyPage card or edit dialog ({link, upstream, ...})
+	if strings.TrimSpace(req.Link) != "" {
+		matchedName := strings.TrimSpace(req.Name)
+		if matchedName == "" {
+			for _, cp := range chains {
+				if cp.Enabled && strings.TrimSpace(cp.Link) == strings.TrimSpace(req.Link) &&
+					(req.Upstream == "" || cp.Upstream == req.Upstream) {
+					matchedName = cp.Name
+					break
+				}
+			}
+		}
+
+		var ms int
+		var errMsg string
+		if matchedName != "" {
+			ms, _ = m.measureNodeWithURL(matchedName, testURL, "", timeoutMs)
+			if ms > 0 && m.store != nil {
+				score := computeScore(ms)
+				_ = m.store.UpdateNodeMetrics(matchedName, ms, score)
+				_ = m.store.RecordLatencySample(matchedName, ms, score)
+				m.BumpLatencyVersion()
+			}
+		}
+		if ms <= 0 {
+			pms, perr := probeChainLinkViaMixed(r.Context(), mixedPort, req.Link, testURL, timeoutMs)
+			if pms > 0 {
+				ms = pms
+				if matchedName != "" && m.store != nil {
+					score := computeScore(ms)
+					_ = m.store.UpdateNodeMetrics(matchedName, ms, score)
+					_ = m.store.RecordLatencySample(matchedName, ms, score)
+					m.BumpLatencyVersion()
+				}
+			} else if perr != nil {
+				errMsg = perr.Error()
+			}
+		}
+
+		via := m.resolveUpstreamVia(req.Upstream)
+		var ipRes map[string]any
+		if ms > 0 {
+			if _, host, _, _, _, _, ok := parseSimpleProxyLink(req.Link); ok {
+				ipRes = fetchChainExitIPBody(r.Context(), mixedPort, host)
+			}
+		}
+		reason := ""
+		if ms <= 0 && errMsg != "" {
+			reason = errMsg
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      ms > 0,
+			"ms":      ms,
+			"via":     via,
+			"error":   errMsg,
+			"reason":  reason,
+			"ip":      ipRes,
+			"delay":   ms,
+			"latency": ms,
+			"results": []map[string]any{{
+				"id":      req.ID,
+				"name":    matchedName,
+				"delay":   ms,
+				"latency": ms,
+				"ok":      ms > 0,
+			}},
+		})
+		return
+	}
 
 	var targets []struct {
 		ID   string
 		Name string
 	}
-	if items, ok := req["items"].([]any); ok {
-		for _, it := range items {
-			if mp, ok := it.(map[string]any); ok {
-				id, _ := mp["id"].(string)
-				name, _ := mp["name"].(string)
-				if name != "" {
-					targets = append(targets, struct{ ID, Name string }{id, name})
-				}
+	if len(req.Items) > 0 {
+		for _, it := range req.Items {
+			if it.Name != "" {
+				targets = append(targets, struct{ ID, Name string }{it.ID, it.Name})
 			}
 		}
-	} else {
-		id, _ := req["id"].(string)
-		name, _ := req["name"].(string)
-		if name != "" {
-			targets = append(targets, struct{ ID, Name string }{id, name})
-		}
+	} else if req.Name != "" {
+		targets = append(targets, struct{ ID, Name string }{req.ID, req.Name})
 	}
 
-	addr, secret := m.ctrlConfig()
-	if addr == "" {
-		addr = "127.0.0.1:9090"
-	}
 	results := make([]map[string]any, 0, len(targets))
 	firstDelay := 0
 	for _, t := range targets {
-		delay := 0
-		u := "http://" + addr + "/proxies/" + url.PathEscape(t.Name) + "/delay?timeout=5000&url=http://www.gstatic.com/generate_204"
-		hreq, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, u, nil)
-		if secret != "" {
-			hreq.Header.Set("Authorization", "Bearer "+secret)
+		delay, _ := m.measureNodeWithURL(t.Name, testURL, "", timeoutMs)
+		if delay < 0 {
+			delay = 0
 		}
-		if resp, err := m.client.Do(hreq); err == nil {
-			var dr struct {
-				Delay int `json:"delay"`
-			}
-			_ = json.NewDecoder(resp.Body).Decode(&dr)
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK && dr.Delay > 0 {
-				delay = dr.Delay
-			}
+		if delay > 0 && m.store != nil {
+			score := computeScore(delay)
+			_ = m.store.UpdateNodeMetrics(t.Name, delay, score)
+			_ = m.store.RecordLatencySample(t.Name, delay, score)
 		}
 		if firstDelay == 0 && delay > 0 {
 			firstDelay = delay
@@ -616,8 +1062,12 @@ func (m *Manager) HandleChainProxiesLatency(w http.ResponseWriter, r *http.Reque
 			"ok":      delay > 0,
 		})
 	}
+	if firstDelay > 0 {
+		m.BumpLatencyVersion()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      firstDelay > 0,
+		"ms":      firstDelay,
 		"delay":   firstDelay,
 		"latency": firstDelay,
 		"results": results,
