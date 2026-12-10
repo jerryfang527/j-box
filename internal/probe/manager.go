@@ -701,6 +701,24 @@ func (m *Manager) HandleNodeQualityScores(w http.ResponseWriter, r *http.Request
 			"downloadFailed": false,
 		}
 	}
+	for _, cn := range m.listEnabledChainNodes() {
+		if _, exists := scoresMap[cn.Tag]; exists {
+			continue
+		}
+		state := "unknown"
+		var sc any
+		if samples, err := m.store.ListLatencySamples(cn.Tag, 1); err == nil && len(samples) > 0 && samples[0].LatencyMs > 0 {
+			state = "up"
+			sc = math.Round(samples[0].Score)
+		}
+		scoresMap[cn.Tag] = map[string]any{
+			"score":          sc,
+			"state":          state,
+			"provisional":    false,
+			"scoreStale":     false,
+			"downloadFailed": false,
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"at":     time.Now().UnixMilli(),
 		"scores": scoresMap,

@@ -182,6 +182,22 @@ func (m *Manager) HandleNodeInfo(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
+	if server == "" {
+		_, chains := m.loadProfileChainConfig()
+		for _, cp := range chains {
+			if cp.Name == tag {
+				if proto, h, p, _, _, _, ok := parseSimpleProxyLink(cp.Link); ok {
+					server = h
+					port = p
+					protoList = []string{proto}
+					if proto == "socks5" {
+						protoList = append(protoList, "udp")
+					}
+				}
+				break
+			}
+		}
+	}
 	if len(protoList) == 0 {
 		protoList = []string{"proxy"}
 	}
