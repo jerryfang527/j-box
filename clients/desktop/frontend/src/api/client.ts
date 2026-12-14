@@ -185,6 +185,14 @@ export function switchMode(mode: string): Promise<Status> {
   return post<unknown>('/switch-mode', { mode }).then(normalizeStatus)
 }
 
+/**
+ * Ask the desktop app to shut down completely: the system proxy settings
+ * are cleared and the tray icon disappears.
+ */
+export function quitApp(): Promise<void> {
+  return post<unknown>('/quit').then(() => undefined)
+}
+
 // --- server profiles ---
 
 function normalizeProfile(raw: unknown): ServerProfile {

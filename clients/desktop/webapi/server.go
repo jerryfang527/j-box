@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
+	"time"
 
 	"jbox/clients/core/store"
 	"jbox/clients/daemon/controller"
@@ -32,6 +34,12 @@ type Server struct {
 	hooks      platform.SystemHooks
 	appVersion string
 	dist       fs.FS
+
+	// onQuit is invoked when the frontend asks the app to terminate. It is
+	// optional (nil by default) and guarded by onQuitMu because the quit
+	// handler fires it from a goroutine.
+	onQuitMu sync.RWMutex
+	onQuit   func()
 }
 
 // New creates a Server. dist may be nil, in which case non-API routes return
@@ -105,6 +113,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/traffic", s.handleTraffic)
 	mux.HandleFunc("GET /api/logs", s.handleLogs)
 
+	mux.HandleFunc("POST /api/quit", s.handleQuit)
+
 	mux.HandleFunc("/", s.handleFallback)
 	return mux
 }
@@ -172,6 +182,34 @@ func (s *Server) handleSwitchMode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": s.ctrl.Status()})
+}
+
+// SetOnQuit registers the callback fired by POST /api/quit. Passing nil
+// clears the callback (the default state).
+func (s *Server) SetOnQuit(fn func()) {
+	s.onQuitMu.Lock()
+	s.onQuit = fn
+	s.onQuitMu.Unlock()
+}
+
+// quitCallback returns the registered quit callback, or nil.
+func (s *Server) quitCallback() func() {
+	s.onQuitMu.RLock()
+	defer s.onQuitMu.RUnlock()
+	return s.onQuit
+}
+
+// handleQuit acknowledges the request immediately and then triggers the
+// quit callback asynchronously: the frontend closes its window right after
+// the response arrives, and the callback tears the process down.
+func (s *Server) handleQuit(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	if fn := s.quitCallback(); fn != nil {
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			fn()
+		}()
+	}
 }
 
 // --- profiles ---

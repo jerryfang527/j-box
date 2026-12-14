@@ -7,7 +7,7 @@ import ConnectionsView from '@/views/ConnectionsView.vue'
 import DNSView from '@/views/DNSView.vue'
 import SettingsView from '@/views/SettingsView.vue'
 import { isConnected, isPaused, prefs, pushToast, refreshPrefs, refreshStatus, status, useToasts } from '@/stores/app'
-import { getPrefs, updatePrefs } from '@/api/client'
+import { getPrefs, quitApp, updatePrefs } from '@/api/client'
 import type { Preferences } from '@/api/types'
 
 type ViewId = 'home' | 'proxies' | 'connections' | 'dns' | 'settings'
@@ -73,6 +73,42 @@ async function cycleTheme(): Promise<void> {
 
 let statusTimer: number | undefined
 
+// --- quit / minimise-to-tray ---
+
+const showQuitModal = ref(false)
+const quitting = ref(false)
+
+function openQuitModal(): void {
+  showQuitModal.value = true
+}
+
+function closeQuitModal(): void {
+  if (quitting.value) return
+  showQuitModal.value = false
+}
+
+/**
+ * Minimise to the notification area: closing the Edge --app window leaves
+ * the daemon running in the tray, so the proxy keeps working.
+ */
+function minimiseToTray(): void {
+  showQuitModal.value = false
+  window.close()
+}
+
+/** Full shutdown: the backend clears the system proxy and exits. */
+async function quitAndClear(): Promise<void> {
+  if (quitting.value) return
+  quitting.value = true
+  try {
+    await quitApp()
+  } catch {
+    // The app may already be gone; closing the window is still correct.
+  }
+  showQuitModal.value = false
+  window.close()
+}
+
 onMounted(async () => {
   await Promise.all([refreshStatus(), refreshPrefs()])
   statusTimer = window.setInterval(refreshStatus, 5000)
@@ -128,6 +164,10 @@ onBeforeUnmount(() => {
             <AppIcon name="globe" :size="13" />
           </button>
         </div>
+        <button class="btn quit-btn" type="button" @click="openQuitModal">
+          <AppIcon name="power" :size="13" />
+          <span>隐藏 / 退出</span>
+        </button>
       </div>
     </aside>
 
@@ -139,6 +179,47 @@ onBeforeUnmount(() => {
       <DNSView v-else-if="current === 'dns'" @navigate="onNavigate" />
       <SettingsView v-else @navigate="onNavigate" />
     </main>
+
+    <!-- ============ quit confirmation modal ============ -->
+    <Teleport to="body">
+      <div v-if="showQuitModal" class="modal-mask" @click.self="closeQuitModal">
+        <div class="modal-card" role="dialog" aria-modal="true">
+          <div class="modal-icon">
+            <AppIcon name="power" :size="20" />
+          </div>
+          <h3 class="modal-title">退出 J-Box</h3>
+          <p class="modal-desc">
+            选择最小化到右下角系统托盘（后台继续代理，任务栏不留窗口），或彻底退出并清除全部系统代理设置。
+          </p>
+          <div class="modal-actions">
+            <button
+              class="btn primary modal-btn"
+              type="button"
+              :disabled="quitting"
+              @click="minimiseToTray"
+            >
+              最小化到系统托盘
+            </button>
+            <button
+              class="btn danger modal-btn"
+              type="button"
+              :disabled="quitting"
+              @click="quitAndClear"
+            >
+              彻底退出并清除代理
+            </button>
+            <button
+              class="btn ghost modal-btn"
+              type="button"
+              :disabled="quitting"
+              @click="closeQuitModal"
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
 
     <!-- ============ toasts ============ -->
     <div class="toast-wrap">

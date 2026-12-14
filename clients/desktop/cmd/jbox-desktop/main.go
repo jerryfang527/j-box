@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	appVersion   = "0.3.0"
+	appVersion   = "0.3.1"
 	defaultBind  = "127.0.0.1:17779"
 	wifiInterval = 10 * time.Second
 )
@@ -129,6 +129,13 @@ func main() {
 			close(done)
 		})
 	}
+
+	// The frontend can ask for a full shutdown via POST /api/quit: the
+	// system proxy is restored and the tray icon is removed.
+	srv.SetOnQuit(func() {
+		shutdown()
+		requestTrayExit()
+	})
 
 	// SIGINT/SIGTERM still work in the tray build (Ctrl+C in a console, or a
 	// service manager); the handler also wakes the tray loop.

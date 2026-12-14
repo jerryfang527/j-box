@@ -57,10 +57,15 @@ func (h *windowsHooks) SetSystemProxy(addr, bypass string) error {
 }
 
 // ClearSystemProxy disables the system proxy and notifies the system.
+// It also blanks ProxyServer so a "quit and clear everything" leaves no
+// stale proxy address behind in the WinINET settings.
 func (h *windowsHooks) ClearSystemProxy() error {
 	if err := regSetDWORD(internetSettingsKey, "ProxyEnable", 0); err != nil {
 		return err
 	}
+	// Non-fatal: the proxy is already disabled, so a failure to blank the
+	// server string must not abort the cleanup.
+	_ = regSetString(internetSettingsKey, "ProxyServer", "")
 	return notifyProxyChanged()
 }
 
