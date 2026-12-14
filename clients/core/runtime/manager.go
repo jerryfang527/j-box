@@ -172,16 +172,9 @@ func (m *Manager) Start(ctx context.Context, kernel, configPath string) error {
 		m.cmd = nil
 	}()
 
-	// Optional lifecycle binding: cancel ctx to stop the kernel.
-	if done := ctx.Done(); done != nil {
-		go func() {
-			select {
-			case <-done:
-				_ = m.Stop()
-			case <-waitDone:
-			}
-		}()
-	}
+	// Start does not bind the long-running kernel lifetime to the caller's
+	// request context (e.g. an HTTP POST /api/connect context that cancels as
+	// soon as the handler responds). Callers stop the kernel explicitly via Stop().
 	return nil
 }
 

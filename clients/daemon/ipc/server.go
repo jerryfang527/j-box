@@ -112,7 +112,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w)
 		return
 	}
-	if err := s.ctrl.Connect(r.Context()); err != nil {
+	if err := s.ctrl.Connect(context.Background()); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
@@ -149,7 +149,7 @@ func (s *Server) handleSwitchKernel(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	if err := s.ctrl.SwitchKernel(r.Context(), body.Kernel); err != nil {
+	if err := s.ctrl.SwitchKernel(context.Background(), body.Kernel); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
@@ -171,7 +171,7 @@ func (s *Server) handleSwitchMode(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	if err := s.ctrl.SwitchProxyMode(r.Context(), body.Mode); err != nil {
+	if err := s.ctrl.SwitchProxyMode(context.Background(), body.Mode); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}

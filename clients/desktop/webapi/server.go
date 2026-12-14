@@ -5,6 +5,7 @@
 package webapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -115,7 +116,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
-	if err := s.ctrl.Connect(r.Context()); err != nil {
+	if err := s.ctrl.Connect(context.Background()); err != nil {
 		snap := s.ctrl.Status()
 		snap.LastError = err.Error()
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "status": snap})
@@ -142,7 +143,7 @@ func (s *Server) handleSwitchKernel(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	if err := s.ctrl.SwitchKernel(r.Context(), req.Kernel); err != nil {
+	if err := s.ctrl.SwitchKernel(context.Background(), req.Kernel); err != nil {
 		code := http.StatusInternalServerError
 		if strings.Contains(err.Error(), "unsupported kernel") {
 			code = http.StatusBadRequest
@@ -158,7 +159,7 @@ func (s *Server) handleSwitchMode(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	if err := s.ctrl.SwitchProxyMode(r.Context(), req.Mode); err != nil {
+	if err := s.ctrl.SwitchProxyMode(context.Background(), req.Mode); err != nil {
 		code := http.StatusInternalServerError
 		if strings.Contains(err.Error(), "unsupported proxy mode") {
 			code = http.StatusBadRequest
