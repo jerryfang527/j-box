@@ -6,7 +6,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-v0.1.0}"
+VERSION="${1:-v0.2.0}"
 
 # Toolchain paths (Homebrew defaults on Apple Silicon macOS)
 if [ -z "${JAVA_HOME:-}" ]; then
@@ -52,14 +52,14 @@ GRADLE_CACHE_DIR="${GRADLE_PROJECT_CACHE_DIR:-$HOME/.cache/jbox-android-gradle}"
 mkdir -p "$GRADLE_CACHE_DIR"
 cd "$ROOT_DIR/clients/android"
 if [ -x "./gradlew" ]; then
-  ./gradlew --project-cache-dir "$GRADLE_CACHE_DIR" assembleDebug
+  ./gradlew --project-cache-dir "$GRADLE_CACHE_DIR" assembleRelease
 else
-  gradle --project-cache-dir "$GRADLE_CACHE_DIR" assembleDebug
+  gradle --project-cache-dir "$GRADLE_CACHE_DIR" assembleRelease
 fi
 
 mkdir -p "$ROOT_DIR/dist"
-APK_SRC="$ROOT_DIR/clients/android/app/build/outputs/apk/debug/app-debug.apk"
-APK_OUT="$ROOT_DIR/dist/jbox-android-${VERSION}-arm64-debug.apk"
+APK_SRC="$ROOT_DIR/clients/android/app/build/outputs/apk/release/app-release.apk"
+APK_OUT="$ROOT_DIR/dist/jbox-android-${VERSION}-arm64.apk"
 cp "$APK_SRC" "$APK_OUT"
 
 echo ">>> Build complete!"

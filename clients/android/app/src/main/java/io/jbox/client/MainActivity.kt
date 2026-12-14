@@ -1,60 +1,197 @@
 package io.jbox.client
 
 import android.Manifest
-import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Hub
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import io.jbox.client.ui.JBoxViewModel
+import io.jbox.client.ui.screens.ConnectionsScreen
 import io.jbox.client.ui.screens.HomeScreen
-import io.jbox.client.ui.screens.LogsScreen
-import io.jbox.client.ui.screens.NodesScreen
+import io.jbox.client.ui.screens.ProxiesScreen
 import io.jbox.client.ui.screens.SettingsScreen
 import io.jbox.client.ui.theme.JBoxTheme
+import io.jbox.client.ui.theme.TopCapsuleToast
+import io.jbox.client.ui.theme.jboxBackgroundBrush
 import io.jbox.client.vpn.JBoxVpnService
 import io.jbox.client.vpn.VpnStatus
 
 class MainActivity : ComponentActivity() {
-
     private val vm: JBoxViewModel by viewModels()
+
+    private val vpnPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            JBoxVpnService.start(this, vm.ui.value.prefs.kernel)
+        } else {
+            vm.showToast("未授予 VPN 权限")
+        }
+    }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* optional */ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         handleDeepLink(intent)
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
         setContent {
-            JBoxTheme {
-                JBoxApp(vm = vm, activity = this)
+            val ui by vm.ui.collectAsState()
+            val vpn by vm.vpnState.collectAsState()
+            val logs by vm.logs.collectAsState()
+            var selectedTab by rememberSaveable { mutableIntStateOf(0) } // 0: 首页, 1: 代理, 2: 连接, 3: 设置
+
+            // If a deep link arrives, jump straight to 设置 -> 配置
+            if (!ui.pendingPairLink.isNullOrBlank() && selectedTab != 3) {
+                selectedTab = 3
+            }
+
+            JBoxTheme(themeMode = ui.settings.themeMode) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(jboxBackgroundBrush(ui.settings.backgroundEnabled))
+                ) {
+                    when (selectedTab) {
+                        0 -> HomeScreen(
+                            ui = ui,
+                            vpn = vpn,
+                            onToggleVpn = { toggleVpn() },
+                            onSwitchKernel = { vm.switchKernel(it) },
+                            onSyncActive = { id -> vm.syncProfile(id) },
+                            onOpenSettings = { selectedTab = 3 }
+                        )
+
+                        1 -> ProxiesScreen(
+                            ui = ui,
+                            vpn = vpn,
+                            onRefresh = { vm.refreshProxies() },
+                            onSelectNode = { g, n -> vm.selectProxyNode(g, n) },
+                            onTestGroup = { g -> vm.testGroupDelay(g) },
+                            onTestNode = { g, n -> vm.testSingleNodeDelay(g, n) },
+                            onAddRule = { t, v, a -> vm.addCustomRule(t, v, a) },
+                            onDeleteRule = { id -> vm.deleteCustomRule(id) },
+                            onSaveDns = { d, p -> vm.saveDnsSettings(d, p) }
+                        )
+
+                        2 -> ConnectionsScreen(
+                            ui = ui,
+                            vpn = vpn,
+                            logs = logs,
+                            onRunRouteQuery = { q -> vm.runRouteQuery(q) },
+                            onToggleProbeMethod = { m -> vm.setProbeMethod(m) },
+                            onClearLogs = { vm.clearLogs() }
+                        )
+
+                        else -> SettingsScreen(
+                            ui = ui,
+                            vpn = vpn,
+                            onPairServer = { link, code, cb -> vm.pairServer(link, code, cb) },
+                            onImportRaw = { raw, cb -> vm.importBackupRaw(raw, "", cb) },
+                            onImportUri = { uri, cb -> vm.importBackupUri(uri, cb) },
+                            onSelectProfile = { id -> vm.selectProfile(id) },
+                            onSyncProfile = { id -> vm.syncProfile(id) },
+                            onDeleteProfile = { id -> vm.deleteProfile(id) },
+                            onUpdateSettings = { tf -> vm.updateSettings(tf) },
+                            onLoadInstalledApps = { vm.loadInstalledApps() },
+                            onCheckUpdates = { vm.checkForUpdates() },
+                            onShowToast = { msg -> vm.showToast(msg) }
+                        )
+                    }
+
+                    // Floating Capsule Bottom Navigation Bar
+                    FloatingCapsuleBottomBar(
+                        selectedTab = selectedTab,
+                        onSelectTab = { selectedTab = it },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                    )
+
+                    // Top Floating Capsule Toast (e.g. "当前是最新版本")
+                    AnimatedVisibility(
+                        visible = ui.toastMessage != null,
+                        enter = fadeIn() + slideInVertically { -it / 2 },
+                        exit = fadeOut() + slideOutVertically { -it / 2 },
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
+                            .padding(top = 12.dp)
+                    ) {
+                        ui.toastMessage?.let { msg ->
+                            TopCapsuleToast(text = msg)
+                        }
+                    }
+                }
             }
         }
     }
@@ -70,124 +207,124 @@ class MainActivity : ComponentActivity() {
             vm.setPendingPairLink(data.toString())
         }
     }
+
+    private fun toggleVpn() {
+        val status = vm.vpnState.value.status
+        if (status == VpnStatus.CONNECTED || status == VpnStatus.CONNECTING) {
+            JBoxVpnService.stop(this)
+            return
+        }
+        if (vm.ui.value.profiles.isEmpty()) {
+            vm.showToast("请先在「设置」里添加配置")
+            return
+        }
+        val prepareIntent = VpnService.prepare(this)
+        if (prepareIntent != null) {
+            vpnPermissionLauncher.launch(prepareIntent)
+        } else {
+            JBoxVpnService.start(this, vm.ui.value.prefs.kernel)
+        }
+    }
 }
 
 @Composable
-private fun JBoxApp(vm: JBoxViewModel, activity: ComponentActivity) {
-    val ui by vm.ui.collectAsState()
-    val vpn by vm.vpnState.collectAsState()
-    val logs by vm.logs.collectAsState()
-    val snackbar = remember { SnackbarHostState() }
-    var tab by remember { mutableIntStateOf(0) }
+private fun FloatingCapsuleBottomBar(
+    selectedTab: Int,
+    onSelectTab: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tabs = listOf("首页", "代理", "连接", "设置")
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(34.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)),
+        shadowElevation = 12.dp
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 5.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            tabs.forEachIndexed { idx, label ->
+                val selected = idx == selectedTab
+                val contentColor = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(CircleShape)
+                        .background(if (selected) MaterialTheme.colorScheme.primary else Color.Transparent)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { onSelectTab(idx) }
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        when (idx) {
+                            0 -> Icon(
+                                imageVector = Icons.Rounded.Home,
+                                contentDescription = label,
+                                tint = contentColor,
+                                modifier = Modifier.size(20.dp)
+                            )
 
-    LaunchedEffect(ui.pendingPairLink) {
-        if (!ui.pendingPairLink.isNullOrBlank()) {
-            tab = 3
-        }
-    }
+                            1 -> Icon(
+                                imageVector = Icons.Rounded.Share,
+                                contentDescription = label,
+                                tint = contentColor,
+                                modifier = Modifier.size(20.dp)
+                            )
 
-    LaunchedEffect(ui.message) {
-        val msg = ui.message ?: return@LaunchedEffect
-        snackbar.showSnackbar(msg)
-        vm.clearMessage()
-    }
+                            2 -> PulseWaveIcon(
+                                tint = contentColor,
+                                modifier = Modifier.size(20.dp)
+                            )
 
-    val notifPermLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { _ -> }
-
-    val vpnPermLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { res ->
-        if (res.resultCode == Activity.RESULT_OK) {
-            JBoxVpnService.start(activity, ui.prefs.kernel)
-        }
-    }
-
-    val backupPickerLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) vm.importBackupUri(uri)
-    }
-
-    fun requestStartVpn() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
-                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
-        val prep = VpnService.prepare(activity)
-        if (prep != null) {
-            vpnPermLauncher.launch(prep)
-        } else {
-            JBoxVpnService.start(activity, ui.prefs.kernel)
-        }
-    }
-
-    val navItems = listOf(
-        "首页" to Icons.Default.Home,
-        "节点" to Icons.Default.Hub,
-        "日志" to Icons.Default.Terminal,
-        "设置" to Icons.Default.Settings
-    )
-
-    Scaffold(
-        snackbarHost = { SnackbarHost(snackbar) },
-        bottomBar = {
-            NavigationBar {
-                navItems.forEachIndexed { idx, (label, icon) ->
-                    NavigationBarItem(
-                        selected = tab == idx,
-                        onClick = { tab = idx },
-                        icon = { Icon(icon, contentDescription = label) },
-                        label = { Text(label) }
-                    )
+                            else -> Icon(
+                                imageVector = Icons.Rounded.Settings,
+                                contentDescription = label,
+                                tint = contentColor,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = label,
+                            fontSize = 11.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = contentColor
+                        )
+                    }
                 }
             }
         }
-    ) { padding ->
-        Box(modifier = Modifier.padding(padding)) {
-            when (tab) {
-                0 -> HomeScreen(
-                    ui = ui,
-                    vpn = vpn,
-                    onToggleVpn = {
-                        if (vpn.status == VpnStatus.CONNECTED || vpn.status == VpnStatus.CONNECTING) {
-                            JBoxVpnService.stop(activity)
-                        } else {
-                            requestStartVpn()
-                        }
-                    },
-                    onSwitchKernel = vm::switchKernel,
-                    onSyncActive = vm::syncProfile,
-                    onOpenSettings = { tab = 3 }
-                )
-                1 -> NodesScreen(
-                    ui = ui,
-                    vpn = vpn,
-                    onRefresh = { vm.refreshProxies() },
-                    onSelectNode = vm::selectProxyNode,
-                    onTestGroup = vm::testGroupDelay,
-                    onTestNode = vm::testSingleNodeDelay
-                )
-                2 -> LogsScreen(
-                    ui = ui,
-                    logs = logs,
-                    onClearLogs = vm::clearLogs
-                )
-                3 -> SettingsScreen(
-                    ui = ui,
-                    onPair = vm::pairServer,
-                    onPickOfflineBackup = { backupPickerLauncher.launch(arrayOf("application/json", "*/*")) },
-                    onSelectProfile = vm::selectProfile,
-                    onSyncProfile = vm::syncProfile,
-                    onDeleteProfile = vm::deleteProfile,
-                    onSaveAdvanced = vm::saveAdvancedPrefs,
-                    onClearPendingLink = { vm.setPendingPairLink(null) }
-                )
-            }
+    }
+}
+
+@Composable
+private fun PulseWaveIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val path = Path().apply {
+            moveTo(w * 0.08f, h * 0.55f)
+            lineTo(w * 0.28f, h * 0.55f)
+            lineTo(w * 0.42f, h * 0.18f)
+            lineTo(w * 0.58f, h * 0.84f)
+            lineTo(w * 0.72f, h * 0.50f)
+            lineTo(w * 0.92f, h * 0.50f)
         }
+        drawPath(
+            path = path,
+            color = tint,
+            style = Stroke(width = 4f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
     }
 }

@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.IpPrefix
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -14,8 +15,11 @@ import androidx.core.app.NotificationCompat
 import hev.htproxy.TProxyService
 import io.jbox.client.MainActivity
 import io.jbox.client.R
+import io.jbox.client.core.AndroidSettings
+import io.jbox.client.core.AndroidSettingsStore
 import io.jbox.client.core.ClientPrefs
 import io.jbox.client.core.JBoxCoreBridge
+import java.net.InetAddress
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -79,7 +83,8 @@ class JBoxVpnService : VpnService() {
                 lastError = ""
             )
 
-            val runtimeCfg = JBoxCoreBridge.buildRuntimeConfig(this, kernel)
+            val androidSettings = AndroidSettingsStore.load(this)
+            val runtimeCfg = JBoxCoreBridge.buildRuntimeConfig(this, kernel, androidSettings)
             val workDir = File(filesDir, "runtime").apply { mkdirs() }
 
             val startRes = KernelProcessManager.start(
@@ -99,7 +104,43 @@ class JBoxVpnService : VpnService() {
                 .addRoute("0.0.0.0", 0)
                 .addDnsServer("223.5.5.5")
                 .addDnsServer("8.8.8.8")
-                .addDisallowedApplication(packageName)
+
+            if (androidSettings.ipv6Enabled) {
+                builder.addAddress("fd00::2", 126)
+                builder.addRoute("::", 0)
+            }
+
+            // Direct bypass core: exclude private LAN subnets on Android 13+ so LAN & direct
+            // traffic never enters TUN or the proxy kernel.
+            if (androidSettings.directBypassCore && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val bypassCidrs = listOf(
+                    "10.0.0.0" to 8,
+                    "100.64.0.0" to 10,
+                    "127.0.0.0" to 8,
+                    "169.254.0.0" to 16,
+                    "172.16.0.0" to 12,
+                    "192.168.0.0" to 16,
+                    "224.0.0.0" to 4
+                )
+                for ((ip, prefix) in bypassCidrs) {
+                    runCatching { builder.excludeRoute(IpPrefix(InetAddress.getByName(ip), prefix)) }
+                }
+            }
+
+            // Per-app VPN routing (always keep own package outside VPN to prevent kernel loop)
+            val selected = androidSettings.selectedApps - packageName
+            if (selected.isNotEmpty() && androidSettings.perAppMode == AndroidSettings.PER_APP_ALLOW) {
+                for (pkg in selected) {
+                    runCatching { builder.addAllowedApplication(pkg) }
+                }
+            } else {
+                builder.addDisallowedApplication(packageName)
+                if (selected.isNotEmpty()) {
+                    for (pkg in selected) {
+                        runCatching { builder.addDisallowedApplication(pkg) }
+                    }
+                }
+            }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 builder.setMetered(false)

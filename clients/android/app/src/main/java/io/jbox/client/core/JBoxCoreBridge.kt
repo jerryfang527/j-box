@@ -102,10 +102,18 @@ object JBoxCoreBridge {
         ensureInitialized(context).deleteProfile(profileId)
     }
 
-    suspend fun buildRuntimeConfig(context: Context, kernel: String): RuntimeConfigResult =
+    suspend fun buildRuntimeConfig(
+        context: Context,
+        kernel: String,
+        androidSettings: AndroidSettings = AndroidSettingsStore.load(context)
+    ): RuntimeConfigResult =
         withContext(Dispatchers.IO) {
             val workDir = File(context.applicationContext.filesDir, "runtime").apply { mkdirs() }
-            val raw = ensureInitialized(context).buildRuntimeConfig(kernel, workDir.absolutePath)
+            val raw = ensureInitialized(context).buildRuntimeConfigWithOptions(
+                kernel,
+                workDir.absolutePath,
+                androidSettings.toKernelOptionsJson()
+            )
             val o = JSONObject(raw)
             RuntimeConfigResult(
                 configPath = o.getString("configPath"),

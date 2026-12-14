@@ -353,12 +353,36 @@ func (c *Core) DeleteProfile(profileID string) error {
 }
 
 // BuildRuntimeConfig generates an Android-ready sing-box.json or mihomo.yaml
-// inside workDir. On Android, VpnService + hev-socks5-tunnel forwards TUN traffic
-// to the kernel's local mixed SOCKS5/HTTP port, so kernel TUN is disabled to
-// avoid requiring root privileges.
+// inside workDir using default Android options.
 func (c *Core) BuildRuntimeConfig(kernel, workDir string) (string, error) {
+	return c.BuildRuntimeConfigWithOptions(kernel, workDir, "")
+}
+
+// AndroidRuntimeOptions holds Android-specific toggles applied on top of
+// the base J-Box bundle config.
+type AndroidRuntimeOptions struct {
+	BlockQuic       bool         `json:"blockQuic"`
+	GoogleCnRewrite bool         `json:"googleCnRewrite"`
+	CustomRules     []CustomRule `json:"customRules"`
+}
+
+// CustomRule is a device-local routing rule that takes precedence over default rules.
+type CustomRule struct {
+	Type   string `json:"type"`   // "domainSuffix" | "domain" | "domainKeyword" | "ipCidr" | "geosite" | "geoip"
+	Value  string `json:"value"`
+	Action string `json:"action"` // "proxy" | "direct" | "reject"
+}
+
+// BuildRuntimeConfigWithOptions generates an Android-ready sing-box.json or mihomo.yaml
+// inside workDir with Android-specific toggles (QUIC block, Google CN, custom rules).
+func (c *Core) BuildRuntimeConfigWithOptions(kernel, workDir, optionsJSON string) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	var androidOpts AndroidRuntimeOptions
+	if strings.TrimSpace(optionsJSON) != "" {
+		_ = json.Unmarshal([]byte(optionsJSON), &androidOpts)
+	}
 
 	prefs := c.st.GetPrefs()
 	prof, ok := c.st.ActiveProfile()
@@ -384,7 +408,6 @@ func (c *Core) BuildRuntimeConfig(kernel, workDir string) (string, error) {
 		return "", fmt.Errorf("jboxmobile: create workDir: %w", err)
 	}
 
-	// Ensure a random controller secret is generated if empty.
 	secret := prefs.ControllerSecret
 	if secret == "" {
 		secret = randomHex(12)
@@ -392,8 +415,6 @@ func (c *Core) BuildRuntimeConfig(kernel, workDir string) (string, error) {
 		_ = c.st.SavePrefs(prefs)
 	}
 
-	// Android has no /etc/resolv.conf, so avoid "system"/"local" direct DNS
-	// inside subprocess kernels and default to reliable China UDP DNS.
 	directDNS := strings.TrimSpace(prefs.DirectDNS)
 	if directDNS == "" || strings.EqualFold(directDNS, "system") || strings.EqualFold(directDNS, "local") {
 		directDNS = "223.5.5.5"
@@ -401,7 +422,7 @@ func (c *Core) BuildRuntimeConfig(kernel, workDir string) (string, error) {
 
 	filename, content, err := configgen.BuildClientConfig(prof.Bundle, configgen.BuildOptions{
 		Kernel:           k,
-		ProxyMode:        configgen.ModeSysProxy, // TUN handled by Android VpnService + hev-socks5-tunnel
+		ProxyMode:        configgen.ModeSysProxy,
 		MixedPort:        prefs.MixedPort,
 		ControllerAddr:   prefs.ControllerAddr,
 		ControllerSecret: secret,
@@ -415,7 +436,7 @@ func (c *Core) BuildRuntimeConfig(kernel, workDir string) (string, error) {
 	}
 
 	if k == configgen.KernelSingBox {
-		content = patchSingBoxForAndroid(content, workDir)
+		content = patchSingBoxForAndroid(content, workDir, androidOpts)
 	}
 
 	configPath := filepath.Join(workDir, filename)
@@ -440,8 +461,9 @@ func (c *Core) BuildRuntimeConfig(kernel, workDir string) (string, error) {
 }
 
 // patchSingBoxForAndroid ensures cache_file points to an absolute writable path
-// in workDir and replaces any "local" DNS server (which relies on /etc/resolv.conf).
-func patchSingBoxForAndroid(raw, workDir string) string {
+// in workDir, replaces any "local" DNS server, and injects Android-specific rules
+// (QUIC block, Google CN proxy, device-local custom rules).
+func patchSingBoxForAndroid(raw, workDir string, opts AndroidRuntimeOptions) string {
 	var cfg map[string]any
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return raw
@@ -469,6 +491,59 @@ func patchSingBoxForAndroid(raw, workDir string) string {
 			}
 		}
 	}
+
+	if route, ok := cfg["route"].(map[string]any); ok {
+		proxyTag, _ := route["final"].(string)
+		if proxyTag == "" {
+			proxyTag = "PROXY"
+		}
+		var prepend []any
+		if opts.BlockQuic {
+			prepend = append(prepend, map[string]any{
+				"protocol": "quic",
+				"action":   "reject",
+			})
+		}
+		if opts.GoogleCnRewrite {
+			prepend = append(prepend, map[string]any{
+				"domain_suffix": []string{"googleapis.cn", "google.cn", "xn--ngstr-lra8j.com"},
+				"outbound":      proxyTag,
+			})
+		}
+		for _, r := range opts.CustomRules {
+			val := strings.TrimSpace(r.Value)
+			if val == "" {
+				continue
+			}
+			ruleObj := map[string]any{}
+			switch r.Type {
+			case "domain":
+				ruleObj["domain"] = []string{val}
+			case "domainSuffix":
+				ruleObj["domain_suffix"] = []string{val}
+			case "domainKeyword":
+				ruleObj["domain_keyword"] = []string{val}
+			case "ipCidr":
+				ruleObj["ip_cidr"] = []string{val}
+			default:
+				continue
+			}
+			switch r.Action {
+			case "direct":
+				ruleObj["outbound"] = "direct"
+			case "reject":
+				ruleObj["action"] = "reject"
+			default:
+				ruleObj["outbound"] = proxyTag
+			}
+			prepend = append(prepend, ruleObj)
+		}
+		if len(prepend) > 0 {
+			existing, _ := route["rules"].([]any)
+			route["rules"] = append(prepend, existing...)
+		}
+	}
+
 	b, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return raw

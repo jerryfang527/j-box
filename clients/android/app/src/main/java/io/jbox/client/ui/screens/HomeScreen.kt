@@ -1,6 +1,11 @@
 package io.jbox.client.ui.screens
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -12,34 +17,27 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.PowerSettingsNew
-import androidx.compose.material.icons.filled.Sync
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.jbox.client.core.ClientPrefs
 import io.jbox.client.ui.MainUiState
+import io.jbox.client.ui.theme.JBoxPalette
+import io.jbox.client.ui.theme.PillSegmentedControl
 import io.jbox.client.vpn.VpnRuntimeState
 import io.jbox.client.vpn.VpnStatus
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
     ui: MainUiState,
@@ -57,173 +55,212 @@ fun HomeScreen(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(20.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(18.dp)
+            .padding(bottom = 110.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Spacer(Modifier.height(8.dp))
+        // Top header bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f))
+                .padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(JBoxPalette.Emerald.copy(alpha = 0.2f))
+                        .border(1.5.dp, JBoxPalette.Emerald, RoundedCornerShape(8.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("J", color = JBoxPalette.Emerald, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                }
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = "J-Box",
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+            }
 
-        Text(
-            text = "J-Box 代理客户端",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold
-        )
-
-        // Big Connect / Disconnect button
-        Button(
-            onClick = onToggleVpn,
-            enabled = !connecting && activeProfile != null,
-            shape = CircleShape,
-            modifier = Modifier.size(156.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = when {
-                    connected -> MaterialTheme.colorScheme.primary
-                    connecting -> MaterialTheme.colorScheme.secondary
-                    else -> MaterialTheme.colorScheme.surfaceVariant
+            // Dual-kernel switcher pill (Sing-Box / Mihomo)
+            PillSegmentedControl(
+                items = listOf("Sing-Box", "Mihomo"),
+                selectedIndex = if (ui.prefs.kernel == ClientPrefs.KERNEL_MIHOMO) 1 else 0,
+                onSelect = { idx ->
+                    val target = if (idx == 1) ClientPrefs.KERNEL_MIHOMO else ClientPrefs.KERNEL_SING_BOX
+                    if (ui.prefs.kernel != target) onSwitchKernel(target)
                 },
-                contentColor = if (connected || connecting) MaterialTheme.colorScheme.onPrimary
-                else MaterialTheme.colorScheme.onSurface
+                compact = true
             )
+        }
+
+        Spacer(Modifier.height(34.dp))
+
+        // Large circular power button (matching screenshot)
+        val ringColor = when {
+            connected -> JBoxPalette.Emerald
+            connecting -> JBoxPalette.AccentBlue
+            else -> MaterialTheme.colorScheme.outline
+        }
+        val innerFill = when {
+            connected -> JBoxPalette.Emerald.copy(alpha = 0.16f)
+            connecting -> JBoxPalette.AccentBlue.copy(alpha = 0.14f)
+            else -> MaterialTheme.colorScheme.surface.copy(alpha = 0.45f)
+        }
+
+        Box(
+            modifier = Modifier
+                .size(164.dp)
+                .clip(CircleShape)
+                .background(innerFill)
+                .border(3.dp, ringColor, CircleShape)
+                .clickable(enabled = !connecting) {
+                    if (activeProfile == null) onOpenSettings() else onToggleVpn()
+                },
+            contentAlignment = Alignment.Center
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 if (connecting) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(36.dp),
-                        color = MaterialTheme.colorScheme.onPrimary,
-                        strokeWidth = 3.dp
+                        modifier = Modifier.size(30.dp),
+                        color = JBoxPalette.AccentBlue,
+                        strokeWidth = 2.5.dp
                     )
                 } else {
-                    Icon(
-                        imageVector = Icons.Default.PowerSettingsNew,
-                        contentDescription = null,
-                        modifier = Modifier.size(44.dp)
+                    Text(
+                        text = "⏻",
+                        fontSize = 30.sp,
+                        color = if (connected) JBoxPalette.Emerald else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
                 Text(
                     text = when {
+                        activeProfile == null -> "未就绪"
                         connected -> "已连接"
                         connecting -> "连接中..."
                         else -> "点击连接"
                     },
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (connected) JBoxPalette.Emerald else MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+        }
+
+        Spacer(Modifier.height(18.dp))
+
+        // Subtitle below button
+        if (activeProfile == null) {
+            Text(
+                text = "先在「设置」里添加配置",
+                fontSize = 15.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.clickable { onOpenSettings() }
+            )
+        } else {
+            Text(
+                text = "${activeProfile.name} · ${activeProfile.nodeCount} 节点 · ${ui.prefs.kernel}",
+                fontSize = 14.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
 
         if (vpn.lastError.isNotBlank()) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
-                modifier = Modifier.fillMaxWidth()
+            Spacer(Modifier.height(12.dp))
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = JBoxPalette.ErrorRed.copy(alpha = 0.16f),
+                border = BorderStroke(1.dp, JBoxPalette.ErrorRed.copy(alpha = 0.5f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
             ) {
                 Text(
                     text = vpn.lastError,
-                    color = MaterialTheme.colorScheme.onErrorContainer,
-                    modifier = Modifier.padding(12.dp),
-                    style = MaterialTheme.typography.bodyMedium
+                    color = JBoxPalette.ErrorRed,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(12.dp)
                 )
             }
         }
 
-        // Dual-kernel switcher (Sing-Box / Mihomo)
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text(
-                    text = "代理内核（双内核支持）",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                val kernels = listOf(
-                    ClientPrefs.KERNEL_SING_BOX to "Sing-Box",
-                    ClientPrefs.KERNEL_MIHOMO to "Mihomo"
-                )
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    kernels.forEachIndexed { idx, (key, label) ->
-                        SegmentedButton(
-                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = kernels.size),
-                            selected = ui.prefs.kernel == key,
-                            onClick = { if (ui.prefs.kernel != key) onSwitchKernel(key) },
-                            label = { Text(label) }
-                        )
-                    }
-                }
-            }
-        }
+        Spacer(Modifier.height(24.dp))
 
-        // Active Profile card
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = "当前配置档案",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if (activeProfile == null) {
-                    Text("尚未配对 J-Box 路由器或导入离线备份。")
-                    OutlinedButton(onClick = onOpenSettings) {
-                        Text("前往设置配对 / 导入")
-                    }
-                } else {
-                    Text(
-                        text = activeProfile.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "${activeProfile.nodeCount} 个节点 · ${activeProfile.groupCount} 个策略组" +
-                            if (activeProfile.isOffline) " · 离线备份" else " · ${activeProfile.serverUrl}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    if (!activeProfile.isOffline) {
-                        OutlinedButton(
-                            onClick = { onSyncActive(activeProfile.id) },
-                            enabled = !ui.busy && !connected
-                        ) {
-                            Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(if (connected) "断开后可同步最新配置" else "同步路由器配置")
-                        }
-                    }
-                }
-            }
-        }
-
-        // Real-time traffic card
-        Card(modifier = Modifier.fillMaxWidth()) {
+        // Rounded 3-column stats pill (活跃连接 | 上行 | 下行)
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp),
+            shape = RoundedCornerShape(26.dp),
+            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(16.dp),
+                    .padding(vertical = 18.dp, horizontal = 12.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly
             ) {
-                StatColumn("上传速率", "${formatBytes(ui.traffic.upBytesPerSec)}/s", "累计 ${formatBytes(ui.traffic.totalUp)}")
-                StatColumn("下载速率", "${formatBytes(ui.traffic.downBytesPerSec)}/s", "累计 ${formatBytes(ui.traffic.totalDown)}")
-                StatColumn("活跃连接", "${ui.connections.size}", "端口 ${ui.prefs.mixedPort}")
+                HomeStatItem(
+                    label = "活跃连接",
+                    value = if (connected) "${ui.connections.size}" else "—"
+                )
+                HomeStatItem(
+                    label = "上行",
+                    value = if (connected) "${formatBytes(ui.traffic.upBytesPerSec)}/s" else "—"
+                )
+                HomeStatItem(
+                    label = "下行",
+                    value = if (connected) "${formatBytes(ui.traffic.downBytesPerSec)}/s" else "—"
+                )
+            }
+        }
+
+        if (activeProfile != null && !activeProfile.isOffline && !connected) {
+            Spacer(Modifier.height(16.dp))
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.clickable(enabled = !ui.busy) { onSyncActive(activeProfile.id) }
+            ) {
+                Text(
+                    text = if (ui.busy) "同步中..." else "同步路由器最新配置",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp)
+                )
             }
         }
     }
 }
 
 @Composable
-private fun StatColumn(title: String, main: String, sub: String) {
+private fun HomeStatItem(label: String, value: String) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(title, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.height(4.dp))
-        Text(main, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-        Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            text = label,
+            fontSize = 14.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = value,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface
+        )
     }
 }
 
 fun formatBytes(bytes: Long): String {
-    if (bytes < 1024) return "${bytes} B"
+    if (bytes < 1024) return "$bytes B"
     val kb = bytes / 1024.0
     if (kb < 1024) return String.format("%.1f KB", kb)
     val mb = kb / 1024.0

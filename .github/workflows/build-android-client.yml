@@ -6,7 +6,7 @@ on:
       version:
         description: "Release version tag (e.g. android-v0.1.0)"
         required: false
-        default: "android-v0.1.0"
+        default: "android-v0.2.0"
   push:
     tags:
       - "android-v*"
@@ -92,11 +92,11 @@ jobs:
         run: |
           cd clients/android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleRelease --no-daemon
           cd ../..
           mkdir -p dist
           APK_OUT="dist/jbox-android-${{ steps.ver.outputs.version }}-arm64.apk"
-          cp clients/android/app/build/outputs/apk/debug/app-debug.apk "$APK_OUT"
+          cp clients/android/app/build/outputs/apk/release/app-release.apk "$APK_OUT"
           (cd dist && sha256sum "$(basename "$APK_OUT")" > "$(basename "$APK_OUT").sha256")
           ls -lh "$APK_OUT" "$APK_OUT.sha256"
 
