@@ -93,6 +93,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/proxies", s.handleGetProxies)
 	mux.HandleFunc("PUT /api/proxies/select", s.handleSelectProxy)
 	mux.HandleFunc("POST /api/proxies/delay", s.handleProxyDelay)
+	mux.HandleFunc("PUT /api/groups/mode", s.handleUpdateGroupMode)
 
 	mux.HandleFunc("GET /api/connections", s.handleGetConnections)
 	mux.HandleFunc("DELETE /api/connections", s.handleCloseAllConnections)
@@ -370,8 +371,9 @@ func (s *Server) kernelRunning() bool {
 }
 
 func (s *Server) handleGetProxies(w http.ResponseWriter, r *http.Request) {
+	groupModes := s.ctrl.GroupModes()
 	if !s.kernelRunning() {
-		writeJSON(w, http.StatusOK, map[string]any{"running": false, "proxies": map[string]any{}})
+		writeJSON(w, http.StatusOK, map[string]any{"running": false, "proxies": map[string]any{}, "groupModes": groupModes})
 		return
 	}
 	proxies, err := s.ctrl.ClashClient().GetProxies(r.Context())
@@ -379,7 +381,39 @@ func (s *Server) handleGetProxies(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"running": true, "proxies": proxies})
+	writeJSON(w, http.StatusOK, map[string]any{"running": true, "proxies": proxies, "groupModes": groupModes})
+}
+
+// updateGroupModeRequest is the payload of PUT /api/groups/mode.
+type updateGroupModeRequest struct {
+	Name string `json:"name"`
+	Mode string `json:"mode"`
+}
+
+// handleUpdateGroupMode persists the policy type of one group in the active
+// profile and hot-restarts the kernel when it is running.
+func (s *Server) handleUpdateGroupMode(w http.ResponseWriter, r *http.Request) {
+	var req updateGroupModeRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if err := s.ctrl.UpdateGroupMode(context.Background(), req.Name, req.Mode); err != nil {
+		status := http.StatusBadRequest
+		switch {
+		case errors.Is(err, controller.ErrNoActiveProfile):
+			status = http.StatusConflict
+		case strings.Contains(err.Error(), "kernel"), strings.Contains(err.Error(), "start kernel"):
+			status = http.StatusBadGateway
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"name":       req.Name,
+		"mode":       req.Mode,
+		"groupModes": s.ctrl.GroupModes(),
+	})
 }
 
 type selectProxyRequest struct {

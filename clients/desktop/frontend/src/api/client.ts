@@ -298,7 +298,26 @@ export async function getProxies(): Promise<ProxiesResponse> {
   for (const [key, value] of Object.entries(source)) {
     proxies[key] = normalizeProxyInfo(value, key)
   }
-  return { proxies }
+  const groupModesRaw = asRecord(rec.groupModes)
+  const groupModes: Record<string, string> = {}
+  for (const [k, v] of Object.entries(groupModesRaw)) {
+    if (typeof v === 'string' && v) groupModes[k] = v
+  }
+  return { proxies, groupModes }
+}
+
+export async function updateGroupMode(
+  name: string,
+  mode: string,
+): Promise<{ ok: boolean; groupModes: Record<string, string> }> {
+  const raw = await put<unknown>('/groups/mode', { name, mode })
+  const rec = asRecord(raw)
+  const gmRaw = asRecord(rec.groupModes)
+  const groupModes: Record<string, string> = {}
+  for (const [k, v] of Object.entries(gmRaw)) {
+    if (typeof v === 'string' && v) groupModes[k] = v
+  }
+  return { ok: asBool(rec.ok, true), groupModes }
 }
 
 export function selectProxy(group: string, name: string): Promise<void> {

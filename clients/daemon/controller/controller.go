@@ -249,6 +249,88 @@ func (c *Controller) SwitchProxyMode(ctx context.Context, mode string) error {
 	return c.connectLocked(ctx)
 }
 
+// normalizeGroupMode maps accepted group-mode spellings (including the
+// aliases used by different kernels and UIs) to the canonical bundle type.
+func normalizeGroupMode(mode string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "selector", "select":
+		return "selector", nil
+	case "urltest", "url-test":
+		return "urltest", nil
+	case "fallback", "failover":
+		return "fallback", nil
+	case "loadbalance", "load-balance":
+		return "loadbalance", nil
+	}
+	return "", fmt.Errorf("controller: unsupported group mode %q (want selector, urltest, fallback or loadbalance)", mode)
+}
+
+// GroupModes returns the active profile's bundle groups as a
+// name -> canonical policy type map. Only groups present in this map are
+// user-editable in the UI; routing-only groups are not.
+func (c *Controller) GroupModes() map[string]string {
+	modes := map[string]string{}
+	profile, ok := c.st.ActiveProfile()
+	if !ok || profile.Bundle == nil {
+		return modes
+	}
+	for _, g := range profile.Bundle.Groups {
+		if g.Name == "" {
+			continue
+		}
+		if normalized, err := normalizeGroupMode(g.Type); err == nil {
+			modes[g.Name] = normalized
+		}
+	}
+	return modes
+}
+
+// UpdateGroupMode validates and persists the policy type of one group in the
+// active profile's bundle. When the kernel is running, the client config is
+// regenerated and the kernel hot-restarts so the change takes effect.
+func (c *Controller) UpdateGroupMode(ctx context.Context, groupName, mode string) error {
+	groupName = strings.TrimSpace(groupName)
+	if groupName == "" {
+		return fmt.Errorf("controller: group name is empty")
+	}
+	normalized, err := normalizeGroupMode(mode)
+	if err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	profile, ok := c.st.ActiveProfile()
+	if !ok {
+		return ErrNoActiveProfile
+	}
+	if profile.Bundle == nil {
+		return fmt.Errorf("controller: profile %q has no bundle, sync first", profile.ID)
+	}
+	found := false
+	for i := range profile.Bundle.Groups {
+		if profile.Bundle.Groups[i].Name == groupName {
+			profile.Bundle.Groups[i].Type = normalized
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("controller: group %q not found in profile %q", groupName, profile.ID)
+	}
+	if err := c.st.UpsertProfile(profile); err != nil {
+		return fmt.Errorf("controller: save profile: %w", err)
+	}
+	if c.rt.Status().State == runtime.StateRunning {
+		// Regenerate the config and hot-restart the kernel; use a fresh
+		// background context so a cancelled request cannot leave the
+		// kernel half-restarted.
+		return c.connectLocked(context.Background())
+	}
+	return nil
+}
+
 // PairAndSync pairs this device with a J-Box server, downloads the config
 // bundle, stores the profile and makes it the active one.
 func (c *Controller) PairAndSync(ctx context.Context, linkOrURL, pairingCode, deviceName, appVersion string) (*store.ServerProfile, error) {

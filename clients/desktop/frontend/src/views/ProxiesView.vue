@@ -7,6 +7,8 @@ import { isConnected, pushToast, refreshStatus } from '@/stores/app'
 import { delayClass, delayText } from '@/utils/format'
 
 const proxies = ref<Record<string, ProxyInfo>>({})
+const groupModes = ref<Record<string, string>>({})
+const switchingMode = ref<string>('')
 const loading = ref(false)
 const expanded = ref<Set<string>>(new Set())
 /** Latest measured delay per proxy name, overriding the history snapshot. */
@@ -211,6 +213,7 @@ async function load(): Promise<void> {
   try {
     const res = await api.getProxies()
     proxies.value = res.proxies
+    if (res.groupModes) groupModes.value = res.groupModes
     // Auto-expand the first group so the page is never a blank wall.
     if (expanded.value.size === 0) {
       const first = Object.values(res.proxies).find(
@@ -222,6 +225,32 @@ async function load(): Promise<void> {
     pushToast(err instanceof Error ? err.message : '获取策略组失败', 'err')
   } finally {
     loading.value = false
+  }
+}
+
+const MODE_OPTIONS = [
+  { value: 'selector', label: '手动选择' },
+  { value: 'urltest', label: '自动优选' },
+  { value: 'fallback', label: '故障转移' },
+  { value: 'loadbalance', label: '负载均衡' },
+]
+
+async function changeGroupMode(groupName: string, evt: Event): Promise<void> {
+  const selectEl = evt.target as HTMLSelectElement
+  const nextMode = selectEl.value
+  const label = MODE_OPTIONS.find((o) => o.value === nextMode)?.label ?? nextMode
+  switchingMode.value = groupName
+  try {
+    const res = await api.updateGroupMode(groupName, nextMode)
+    if (res.groupModes) groupModes.value = res.groupModes
+    pushToast(`「${groupName}」已切换为${label}并重载生效`, 'ok')
+    window.setTimeout(() => {
+      void load()
+    }, 350)
+  } catch (err) {
+    pushToast(err instanceof Error ? err.message : '修改策略模式失败', 'err')
+  } finally {
+    switchingMode.value = ''
   }
 }
 
@@ -300,7 +329,20 @@ onBeforeUnmount(() => {
                   当前：{{ group.now || '未选择' }}
                 </div>
               </div>
-              <span class="badge">{{ modeLabel(group.type) }}</span>
+              <select
+                v-if="group.name in groupModes"
+                class="mode-select"
+                :value="groupModes[group.name]"
+                :disabled="switchingMode === group.name"
+                title="切换节点组策略模式"
+                @click.stop
+                @change="changeGroupMode(group.name, $event)"
+              >
+                <option v-for="opt in MODE_OPTIONS" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </option>
+              </select>
+              <span v-else class="badge">{{ modeLabel(group.type) }}</span>
               <span class="spacer" />
               <span class="hint">{{ group.all?.length ?? 0 }} 个成员</span>
               <button
@@ -377,7 +419,20 @@ onBeforeUnmount(() => {
                   当前：{{ group.now || '未选择' }}
                 </div>
               </div>
-              <span class="badge">{{ modeLabel(group.type) }}</span>
+              <select
+                v-if="group.name in groupModes"
+                class="mode-select"
+                :value="groupModes[group.name]"
+                :disabled="switchingMode === group.name"
+                title="切换节点组策略模式"
+                @click.stop
+                @change="changeGroupMode(group.name, $event)"
+              >
+                <option v-for="opt in MODE_OPTIONS" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </option>
+              </select>
+              <span v-else class="badge">{{ modeLabel(group.type) }}</span>
               <span class="spacer" />
               <span class="hint">{{ group.all?.length ?? 0 }} 个节点</span>
               <button

@@ -1156,3 +1156,39 @@ select {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* ---- proxy section headers & inline strategy mode selector ---- */
+
+.section-title {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+  padding: 6px 2px 2px;
+  margin-top: 4px;
+}
+
+.mode-select {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-hover);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  outline: none;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.mode-select:hover:not(:disabled),
+.mode-select:focus {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.mode-select:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}

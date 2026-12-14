@@ -83,6 +83,8 @@ export interface ProxyGroup extends ProxyInfo {
 export interface ProxiesResponse {
   /** Map keyed by proxy/group name. */
   proxies: Record<string, ProxyInfo>
+  /** Editable outbound group modes keyed by group name. */
+  groupModes?: Record<string, string>
 }
 
 /** Metadata attached to an active connection. */
