@@ -57,10 +57,11 @@ func TestMobileCoreOfflineImportAndDualKernelBuild(t *testing.T) {
 		t.Fatalf("unexpected summary: %+v", summary)
 	}
 
-	// Build Sing-Box config
-	sbResStr, err := core.BuildRuntimeConfig("sing-box", workDir)
+	// Build Sing-Box config with Android options
+	optsJSON := `{"blockQuic":true,"googleCnRewrite":true,"customRules":[{"type":"domainSuffix","value":"custom.test","action":"direct"}]}`
+	sbResStr, err := core.BuildRuntimeConfigWithOptions("sing-box", workDir, optsJSON)
 	if err != nil {
-		t.Fatalf("BuildRuntimeConfig(sing-box): %v", err)
+		t.Fatalf("BuildRuntimeConfigWithOptions(sing-box): %v", err)
 	}
 	var sbRes RuntimeConfigResult
 	if err := json.Unmarshal([]byte(sbResStr), &sbRes); err != nil {
@@ -73,14 +74,16 @@ func TestMobileCoreOfflineImportAndDualKernelBuild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(sbData), "sing-box-cache.db") {
-		t.Errorf("expected sing-box-cache.db path in generated config")
+	for _, want := range []string{"sing-box-cache.db", `"quic"`, "googleapis.cn", "custom.test"} {
+		if !strings.Contains(string(sbData), want) {
+			t.Errorf("expected %q in generated sing-box.json", want)
+		}
 	}
 
-	// Build Mihomo config
-	mhResStr, err := core.BuildRuntimeConfig("mihomo", workDir)
+	// Build Mihomo config with Android options
+	mhResStr, err := core.BuildRuntimeConfigWithOptions("mihomo", workDir, optsJSON)
 	if err != nil {
-		t.Fatalf("BuildRuntimeConfig(mihomo): %v", err)
+		t.Fatalf("BuildRuntimeConfigWithOptions(mihomo): %v", err)
 	}
 	var mhRes RuntimeConfigResult
 	if err := json.Unmarshal([]byte(mhResStr), &mhRes); err != nil {
@@ -93,8 +96,10 @@ func TestMobileCoreOfflineImportAndDualKernelBuild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(mhData), "mixed-port") {
-		t.Errorf("expected mixed-port in generated mihomo.yaml")
+	for _, want := range []string{"mixed-port", "DST-PORT,443", "googleapis.cn", "DOMAIN-SUFFIX,custom.test,DIRECT"} {
+		if !strings.Contains(string(mhData), want) {
+			t.Errorf("expected %q in generated mihomo.yaml", want)
+		}
 	}
 
 	// Update prefs

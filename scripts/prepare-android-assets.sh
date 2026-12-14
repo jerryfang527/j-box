@@ -26,13 +26,22 @@ else
   echo ">>> hev-socks5-tunnel.aar already present"
 fi
 
-if [ ! -f "$JNI_ARM64/libsingbox.so" ]; then
-  echo ">>> Downloading sing-box ${SING_BOX_VERSION} (android-arm64)..."
-  curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-android-arm64.tar.gz" \
-    -o "$TMP_DIR/sing-box.tar.gz"
-  tar -xzf "$TMP_DIR/sing-box.tar.gz" -C "$TMP_DIR"
-  SB_BIN="$(find "$TMP_DIR" -type f -name 'sing-box' | head -n 1)"
-  cp "$SB_BIN" "$JNI_ARM64/libsingbox.so"
+if [ ! -f "$JNI_ARM64/libsingbox.so" ] || [ "${FORCE_REBUILD_SINGBOX:-0}" = "1" ]; then
+  echo ">>> Building slim sing-box ${SING_BOX_VERSION} (android-arm64, mobile-only tags)..."
+  SB_CACHE="${SING_BOX_SRC_CACHE:-$HOME/.cache/jbox-kernel-src/sing-box-${SING_BOX_VERSION}}"
+  mkdir -p "$(dirname "$SB_CACHE")"
+  if [ ! -d "$SB_CACHE/.git" ]; then
+    git clone --depth 1 --branch "v${SING_BOX_VERSION}" https://github.com/SagerNet/sing-box.git "$SB_CACHE"
+  fi
+  (
+    cd "$SB_CACHE"
+    GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build \
+      -trimpath \
+      -tags "with_quic,with_grpc,with_wireguard,with_utls,with_clash_api" \
+      -ldflags "-s -w -buildid= -X github.com/sagernet/sing-box/constant.Version=${SING_BOX_VERSION}" \
+      -o "$JNI_ARM64/libsingbox.so" \
+      ./cmd/sing-box
+  )
   chmod 755 "$JNI_ARM64/libsingbox.so"
 else
   echo ">>> libsingbox.so already present"

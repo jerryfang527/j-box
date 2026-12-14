@@ -7,8 +7,14 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
 import android.net.IpPrefix
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
+import android.net.wifi.WifiInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
@@ -51,6 +57,11 @@ class JBoxVpnService : VpnService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var tunInterface: ParcelFileDescriptor? = null
+    private var wifiCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var pausedByWifi: Boolean = false
+    @Volatile
+    private var lastActiveKernel: String = ClientPrefs.KERNEL_SING_BOX
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -100,7 +111,7 @@ class JBoxVpnService : VpnService() {
             val builder = Builder()
                 .setSession("J-Box (${runtimeCfg.kernel})")
                 .setMtu(8500)
-                .addAddress("10.0.0.2", 30)
+                .addAddress("172.19.0.1", 30)
                 .addRoute("0.0.0.0", 0)
                 .addDnsServer("223.5.5.5")
                 .addDnsServer("8.8.8.8")
@@ -111,14 +122,13 @@ class JBoxVpnService : VpnService() {
             }
 
             // Direct bypass core: exclude private LAN subnets on Android 13+ so LAN & direct
-            // traffic never enters TUN or the proxy kernel.
+            // traffic never enters TUN or the proxy kernel (keeping 172.19.0.0/30 TUN intact).
             if (androidSettings.directBypassCore && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 val bypassCidrs = listOf(
                     "10.0.0.0" to 8,
                     "100.64.0.0" to 10,
                     "127.0.0.0" to 8,
                     "169.254.0.0" to 16,
-                    "172.16.0.0" to 12,
                     "192.168.0.0" to 16,
                     "224.0.0.0" to 4
                 )
@@ -150,9 +160,13 @@ class JBoxVpnService : VpnService() {
                 ?: error("系统拒绝创建 VPN 接口，请重新授予 VPN 权限")
             tunInterface = pfd
 
-            val tunnelCfg = writeTunnelConfig(workDir, runtimeCfg.mixedPort)
+            val tunnelCfg = writeTunnelConfig(workDir, runtimeCfg.mixedPort, androidSettings.ipv6Enabled)
             TProxyService.TProxyStartService(tunnelCfg.absolutePath, pfd.fd)
             KernelProcessManager.appendLog("[J-Box] TUN 隧道已启动 (fd=${pfd.fd} -> 127.0.0.1:${runtimeCfg.mixedPort})")
+
+            lastActiveKernel = runtimeCfg.kernel
+            pausedByWifi = false
+            registerWifiPauseWatcher(androidSettings)
 
             _state.value = VpnRuntimeState(
                 status = VpnStatus.CONNECTED,
@@ -182,7 +196,8 @@ class JBoxVpnService : VpnService() {
         }
         try {
             _state.value = _state.value.copy(status = VpnStatus.CONNECTING, kernel = targetKernel, lastError = "")
-            val runtimeCfg = JBoxCoreBridge.buildRuntimeConfig(this, targetKernel)
+            val androidSettings = AndroidSettingsStore.load(this)
+            val runtimeCfg = JBoxCoreBridge.buildRuntimeConfig(this, targetKernel, androidSettings)
             val workDir = File(filesDir, "runtime").apply { mkdirs() }
             KernelProcessManager.start(
                 context = this,
@@ -210,10 +225,12 @@ class JBoxVpnService : VpnService() {
         }
     }
 
-    private fun writeTunnelConfig(workDir: File, mixedPort: Int): File {
+    private fun writeTunnelConfig(workDir: File, mixedPort: Int, ipv6Enabled: Boolean): File {
+        val ipv6Line = if (ipv6Enabled) "\n              ipv6: 'fd00::2'" else ""
         val yaml = """
             tunnel:
               mtu: 8500
+              ipv4: '172.19.0.1'$ipv6Line
             socks5:
               port: $mixedPort
               address: '127.0.0.1'
@@ -227,7 +244,70 @@ class JBoxVpnService : VpnService() {
         return File(workDir, "hev-tunnel.yaml").apply { writeText(yaml) }
     }
 
+    private fun registerWifiPauseWatcher(settings: AndroidSettings) {
+        unregisterWifiPauseWatcher()
+        if (!settings.wifiPauseEnabled || settings.pauseWifiSsids.isEmpty()) return
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val targets = settings.pauseWifiSsids.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        if (targets.isEmpty()) return
+
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                val ssid = extractSsid(caps) ?: return
+                if (ssid in targets && !pausedByWifi) {
+                    pausedByWifi = true
+                    KernelProcessManager.appendLog("[J-Box] 检测到指定 Wi-Fi「$ssid」，已自动暂停 VPN")
+                    serviceScope.launch {
+                        cleanupTunnelOnly()
+                        _state.value = _state.value.copy(status = VpnStatus.DISCONNECTED)
+                        startForegroundNotification("已在 Wi-Fi「$ssid」下暂停，离开后自动恢复")
+                    }
+                }
+            }
+
+            override fun onLost(network: Network) {
+                if (pausedByWifi) {
+                    pausedByWifi = false
+                    KernelProcessManager.appendLog("[J-Box] 已离开指定 Wi-Fi，自动恢复 VPN 连接")
+                    serviceScope.launch { startVpnInternal(lastActiveKernel) }
+                }
+            }
+        }
+        wifiCallback = cb
+        val req = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .build()
+        runCatching { cm.registerNetworkCallback(req, cb) }
+    }
+
+    private fun unregisterWifiPauseWatcher() {
+        val cb = wifiCallback ?: return
+        wifiCallback = null
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        runCatching { cm.unregisterNetworkCallback(cb) }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractSsid(caps: NetworkCapabilities): String? {
+        val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            (caps.transportInfo as? WifiInfo)?.ssid
+        } else {
+            null
+        } ?: (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.connectionInfo?.ssid
+        val cleaned = raw?.trim()?.removePrefix("\"")?.removeSuffix("\"") ?: return null
+        return if (cleaned.isBlank() || cleaned == "<unknown ssid>") null else cleaned
+    }
+
+    private fun cleanupTunnelOnly() {
+        runCatching { TProxyService.TProxyStopService() }
+        runCatching { tunInterface?.close() }
+        tunInterface = null
+        KernelProcessManager.stop()
+    }
+
     private fun stopVpnInternal() {
+        pausedByWifi = false
+        unregisterWifiPauseWatcher()
         cleanupResources()
         _state.value = _state.value.copy(status = VpnStatus.DISCONNECTED, lastError = "")
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -235,10 +315,8 @@ class JBoxVpnService : VpnService() {
     }
 
     private fun cleanupResources() {
-        runCatching { TProxyService.TProxyStopService() }
-        runCatching { tunInterface?.close() }
-        tunInterface = null
-        KernelProcessManager.stop()
+        unregisterWifiPauseWatcher()
+        cleanupTunnelOnly()
     }
 
     override fun onRevoke() {

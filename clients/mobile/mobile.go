@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"gopkg.in/yaml.v3"
 
 	"jbox/clients/core/configgen"
 	"jbox/clients/core/store"
@@ -437,6 +438,8 @@ func (c *Core) BuildRuntimeConfigWithOptions(kernel, workDir, optionsJSON string
 
 	if k == configgen.KernelSingBox {
 		content = patchSingBoxForAndroid(content, workDir, androidOpts)
+	} else if k == configgen.KernelMihomo {
+		content = patchMihomoForAndroid(content, androidOpts)
 	}
 
 	configPath := filepath.Join(workDir, filename)
@@ -549,6 +552,72 @@ func patchSingBoxForAndroid(raw, workDir string, opts AndroidRuntimeOptions) str
 		return raw
 	}
 	return string(b)
+}
+
+// patchMihomoForAndroid injects Android-specific routing rules (QUIC block,
+// Google CN proxy, and device-local custom rules) at the top of mihomo.yaml.
+func patchMihomoForAndroid(raw string, opts AndroidRuntimeOptions) string {
+	var cfg map[string]any
+	if err := yaml.Unmarshal([]byte(raw), &cfg); err != nil || cfg == nil {
+		return raw
+	}
+
+	proxyTag := "PROXY"
+	if groups, ok := cfg["proxy-groups"].([]any); ok && len(groups) > 0 {
+		if first, ok := groups[0].(map[string]any); ok {
+			if name, ok := first["name"].(string); ok && strings.TrimSpace(name) != "" {
+				proxyTag = strings.TrimSpace(name)
+			}
+		}
+	}
+
+	var prepend []any
+	if opts.BlockQuic {
+		prepend = append(prepend, "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
+	}
+	if opts.GoogleCnRewrite {
+		prepend = append(prepend,
+			"DOMAIN-SUFFIX,googleapis.cn,"+proxyTag,
+			"DOMAIN-SUFFIX,google.cn,"+proxyTag,
+			"DOMAIN-SUFFIX,xn--ngstr-lra8j.com,"+proxyTag,
+		)
+	}
+	for _, r := range opts.CustomRules {
+		val := strings.TrimSpace(r.Value)
+		if val == "" {
+			continue
+		}
+		var target string
+		switch r.Action {
+		case "direct":
+			target = "DIRECT"
+		case "reject":
+			target = "REJECT"
+		default:
+			target = proxyTag
+		}
+		switch r.Type {
+		case "domain":
+			prepend = append(prepend, "DOMAIN,"+val+","+target)
+		case "domainSuffix":
+			prepend = append(prepend, "DOMAIN-SUFFIX,"+val+","+target)
+		case "domainKeyword":
+			prepend = append(prepend, "DOMAIN-KEYWORD,"+val+","+target)
+		case "ipCidr":
+			prepend = append(prepend, "IP-CIDR,"+val+","+target+",no-resolve")
+		}
+	}
+
+	if len(prepend) == 0 {
+		return raw
+	}
+	existing, _ := cfg["rules"].([]any)
+	cfg["rules"] = append(prepend, existing...)
+	out, err := yaml.Marshal(cfg)
+	if err != nil {
+		return raw
+	}
+	return string(out)
 }
 
 func summarizeProfile(p store.ServerProfile, activeID string) ProfileSummary {
