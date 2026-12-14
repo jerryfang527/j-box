@@ -15,3 +15,7 @@ func prepareCommand(_ *exec.Cmd) {}
 func terminateProcess(p *os.Process) error {
 	return p.Signal(syscall.SIGTERM)
 }
+
+// afterStart is a no-op on Unix platforms; process-group cleanup is handled
+// by the kernel when the parent exits on systems that support it.
+func afterStart(_ *exec.Cmd) {}

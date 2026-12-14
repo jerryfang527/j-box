@@ -132,6 +132,9 @@ func (m *Manager) Start(ctx context.Context, kernel, configPath string) error {
 	if err := cmd.Start(); err != nil {
 		return m.startFailed(fmt.Errorf("runtime: start %s: %w", kernel, err), kernel, configPath)
 	}
+	// Platform hook: on Windows this puts the kernel into a kill-on-close
+	// Job Object so it can never outlive the client.
+	afterStart(cmd)
 
 	m.mu.Lock()
 	m.cmd = cmd

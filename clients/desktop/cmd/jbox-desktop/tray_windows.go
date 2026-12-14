@@ -1,0 +1,430 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"log"
+	"runtime"
+	"sync"
+	"syscall"
+	"unsafe"
+
+	"jbox/clients/core/store"
+	"jbox/clients/daemon/controller"
+)
+
+// A dependency-free Windows notification-area (system tray) icon built on
+// user32/shell32 alone: a hidden message window receives the tray callback,
+// a right-click popup menu drives connect/disconnect, kernel switching and
+// exit, and a left click brings the J-Box window back to the foreground.
+
+const (
+	wmNull           = 0x0000
+	wmDestroy        = 0x0002
+	wmClose          = 0x0010
+	wmLButtonUp      = 0x0202
+	wmLButtonDblClk  = 0x0203
+	wmRButtonUp      = 0x0205
+	wmApp            = 0x8000
+	trayCallbackMsg  = wmApp + 1
+	trayClassNameStr = "JBoxDesktopTrayWindow"
+	trayIconID       = 1
+	trayIconResID    = 32512 // IDI_APPLICATION
+)
+
+const (
+	nimAdd    = 0
+	nimDelete = 2
+)
+
+const (
+	nifMessage = 0x00000001
+	nifIcon    = 0x00000002
+	nifTip     = 0x00000004
+)
+
+const (
+	mfString    = 0x00000000
+	mfSeparator = 0x00000800
+	tpmRightBtn = 0x0002
+	tpmReturnID = 0x0100
+)
+
+// Popup menu command identifiers.
+const (
+	trayCmdOpen   = 1
+	trayCmdToggle = 2
+	trayCmdKernel = 3
+	trayCmdQuit   = 4
+)
+
+type point struct {
+	x int32
+	y int32
+}
+
+// msg mirrors the Win32 MSG structure (48 bytes on amd64).
+type msg struct {
+	hwnd    syscall.Handle
+	message uint32
+	wParam  uintptr
+	lParam  uintptr
+	time    uint32
+	pt      point
+}
+
+// wndClassExW mirrors WNDCLASSEXW (80 bytes on amd64).
+type wndClassExW struct {
+	cbSize        uint32
+	style         uint32
+	lpfnWndProc   uintptr
+	cbClsExtra    int32
+	cbWndExtra    int32
+	hInstance     syscall.Handle
+	hIcon         syscall.Handle
+	hCursor       syscall.Handle
+	hbrBackground syscall.Handle
+	lpszMenuName  *uint16
+	lpszClassName *uint16
+	hIconSm       syscall.Handle
+}
+
+type guid struct {
+	Data1 uint32
+	Data2 uint16
+	Data3 uint16
+	Data4 [8]byte
+}
+
+// notifyIconDataW mirrors NOTIFYICONDATAW (976 bytes on amd64). The unused
+// balloon fields are declared so cbSize matches what shell32 expects.
+type notifyIconDataW struct {
+	cbSize           uint32
+	hWnd             syscall.Handle
+	uID              uint32
+	uFlags           uint32
+	uCallbackMessage uint32
+	hIcon            syscall.Handle
+	szTip            [128]uint16
+	dwState          uint32
+	dwStateMask      uint32
+	szInfo           [256]uint16
+	uTimeout         uint32
+	szInfoTitle      [64]uint16
+	dwInfoFlags      uint32
+	guidItem         guid
+	hBalloonIcon     syscall.Handle
+}
+
+// Compile-time layout assertions: a bad size would make Win32 reject the
+// structs at runtime, so fail the build instead.
+var (
+	_ [unsafe.Sizeof(point{}) - 8]byte
+	_ [8 - unsafe.Sizeof(point{})]byte
+	_ [unsafe.Sizeof(msg{}) - 48]byte
+	_ [48 - unsafe.Sizeof(msg{})]byte
+	_ [unsafe.Sizeof(wndClassExW{}) - 80]byte
+	_ [80 - unsafe.Sizeof(wndClassExW{})]byte
+	_ [unsafe.Sizeof(notifyIconDataW{}) - 976]byte
+	_ [976 - unsafe.Sizeof(notifyIconDataW{})]byte
+)
+
+var (
+	modUser32  = syscall.NewLazyDLL("user32.dll")
+	modShell32 = syscall.NewLazyDLL("shell32.dll")
+	modKernel  = syscall.NewLazyDLL("kernel32.dll")
+
+	procRegisterClassExW   = modUser32.NewProc("RegisterClassExW")
+	procUnregisterClassW   = modUser32.NewProc("UnregisterClassW")
+	procCreateWindowExW    = modUser32.NewProc("CreateWindowExW")
+	procDestroyWindow      = modUser32.NewProc("DestroyWindow")
+	procDefWindowProcW     = modUser32.NewProc("DefWindowProcW")
+	procLoadIconW          = modUser32.NewProc("LoadIconW")
+	procCreatePopupMenu    = modUser32.NewProc("CreatePopupMenu")
+	procAppendMenuW        = modUser32.NewProc("AppendMenuW")
+	procDestroyMenu        = modUser32.NewProc("DestroyMenu")
+	procTrackPopupMenu     = modUser32.NewProc("TrackPopupMenu")
+	procSetForegroundWnd   = modUser32.NewProc("SetForegroundWindow")
+	procGetCursorPos       = modUser32.NewProc("GetCursorPos")
+	procPostMessageW       = modUser32.NewProc("PostMessageW")
+	procGetMessageW        = modUser32.NewProc("GetMessageW")
+	procTranslateMessage   = modUser32.NewProc("TranslateMessage")
+	procDispatchMessageW   = modUser32.NewProc("DispatchMessageW")
+	procPostQuitMessage    = modUser32.NewProc("PostQuitMessage")
+	procShellNotifyIconW   = modShell32.NewProc("Shell_NotifyIconW")
+	procGetModuleHandleW   = modKernel.NewProc("GetModuleHandleW")
+	trayWindowProcedureRef uintptr // keeps the callback alive for the process
+)
+
+var (
+	trayStateMu sync.Mutex
+	trayCtrl    *controller.Controller
+	trayAppURL  string
+	trayOnQuit  func()
+	trayHWND    syscall.Handle
+)
+
+// runTray creates the notification-area icon and blocks in the Win32 message
+// loop on the calling goroutine (which is locked to its OS thread, as Win32
+// windows are thread-affine). onQuit runs before the loop terminates.
+func runTray(appURL string, ctrl *controller.Controller, onQuit func()) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	trayStateMu.Lock()
+	trayCtrl = ctrl
+	trayAppURL = appURL
+	trayOnQuit = onQuit
+	trayStateMu.Unlock()
+
+	hInstance, _, _ := procGetModuleHandleW.Call(0)
+	className, err := syscall.UTF16PtrFromString(trayClassNameStr)
+	if err != nil {
+		log.Printf("tray: class name: %v", err)
+		return
+	}
+
+	trayWindowProcedureRef = syscall.NewCallback(trayWndProc)
+	wc := wndClassExW{
+		cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+		lpfnWndProc:   trayWindowProcedureRef,
+		hInstance:     syscall.Handle(hInstance),
+		lpszClassName: className,
+	}
+	if r, _, callErr := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); r == 0 {
+		log.Printf("tray: RegisterClassExW: %v", callErr)
+		return
+	}
+	defer func() {
+		_, _, _ = procUnregisterClassW.Call(uintptr(unsafe.Pointer(className)), hInstance)
+	}()
+
+	// A plain, never-shown window: no WS_VISIBLE means it is invisible, and
+	// unlike a message-only window it reliably receives the tray callback.
+	hwnd, _, callErr := procCreateWindowExW.Call(
+		0,
+		uintptr(unsafe.Pointer(className)),
+		0,
+		0,
+		0, 0, 0, 0,
+		0, 0,
+		hInstance,
+		0,
+	)
+	if hwnd == 0 {
+		log.Printf("tray: CreateWindowExW: %v", callErr)
+		return
+	}
+	trayStateMu.Lock()
+	trayHWND = syscall.Handle(hwnd)
+	trayStateMu.Unlock()
+
+	addTrayIcon(syscall.Handle(hwnd))
+
+	var m msg
+	for {
+		r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		if int32(r) <= 0 { // 0 = WM_QUIT, -1 = error
+			break
+		}
+		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+	}
+
+	// Loop is over: make sure the icon is gone and the window destroyed even
+	// when we left through WM_QUIT rather than the menu.
+	deleteTrayIcon(syscall.Handle(hwnd))
+	_, _, _ = procDestroyWindow.Call(hwnd)
+	trayStateMu.Lock()
+	trayHWND = 0
+	trayStateMu.Unlock()
+}
+
+// requestTrayExit asks the tray message loop to stop; safe from any goroutine.
+func requestTrayExit() {
+	trayStateMu.Lock()
+	hwnd := trayHWND
+	trayStateMu.Unlock()
+	if hwnd != 0 {
+		_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmClose, 0, 0)
+	}
+}
+
+func trayWndProc(hwnd syscall.Handle, message uint32, wParam, lParam uintptr) uintptr {
+	switch message {
+	case trayCallbackMsg:
+		// The low word of lParam carries the mouse message.
+		switch uint32(lParam) & 0xffff {
+		case wmLButtonUp, wmLButtonDblClk:
+			openTrayWindow()
+			return 0
+		case wmRButtonUp:
+			showTrayMenu(hwnd)
+			return 0
+		}
+	case wmClose:
+		_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
+		return 0
+	case wmDestroy:
+		_, _, _ = procPostQuitMessage.Call(0)
+		return 0
+	}
+	r, _, _ := procDefWindowProcW.Call(uintptr(hwnd), uintptr(message), wParam, lParam)
+	return r
+}
+
+func openTrayWindow() {
+	trayStateMu.Lock()
+	url := trayAppURL
+	trayStateMu.Unlock()
+	if url == "" {
+		return
+	}
+	if err := openBrowserWindow(url); err != nil {
+		log.Printf("tray: open window: %v", err)
+	}
+}
+
+func showTrayMenu(hwnd syscall.Handle) {
+	menu, _, _ := procCreatePopupMenu.Call()
+	if menu == 0 {
+		return
+	}
+	defer func() { _, _, _ = procDestroyMenu.Call(menu) }()
+
+	appendMenuItem(menu, mfString, trayCmdOpen, "打开 J-Box 窗口")
+	appendMenuItem(menu, mfString, trayCmdToggle, trayToggleLabel())
+	appendMenuItem(menu, mfString, trayCmdKernel, "切换内核 (Sing-Box / Mihomo)")
+	appendMenuItem(menu, mfSeparator, 0, "")
+	appendMenuItem(menu, mfString, trayCmdQuit, "退出 J-Box")
+
+	var pt point
+	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+
+	// Required so the menu dismisses when the user clicks elsewhere.
+	_, _, _ = procSetForegroundWnd.Call(uintptr(hwnd))
+	cmd, _, _ := procTrackPopupMenu.Call(
+		menu,
+		tpmRightBtn|tpmReturnID,
+		uintptr(pt.x),
+		uintptr(pt.y),
+		0,
+		uintptr(hwnd),
+		0,
+	)
+	// Standard workaround: post a benign message so the menu closes cleanly.
+	_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmNull, 0, 0)
+
+	handleTrayCommand(uint32(cmd))
+}
+
+func appendMenuItem(menu uintptr, flags uintptr, id uint32, text string) {
+	var textPtr uintptr
+	if text != "" {
+		if s, err := syscall.UTF16PtrFromString(text); err == nil {
+			textPtr = uintptr(unsafe.Pointer(s))
+		}
+	}
+	_, _, _ = procAppendMenuW.Call(menu, flags, uintptr(id), textPtr)
+}
+
+func trayToggleLabel() string {
+	trayStateMu.Lock()
+	ctrl := trayCtrl
+	trayStateMu.Unlock()
+	if ctrl != nil && ctrl.Status().State == controller.StateConnected {
+		return "断开代理"
+	}
+	return "连接代理"
+}
+
+func handleTrayCommand(id uint32) {
+	trayStateMu.Lock()
+	ctrl := trayCtrl
+	onQuit := trayOnQuit
+	trayStateMu.Unlock()
+
+	switch id {
+	case trayCmdOpen:
+		openTrayWindow()
+	case trayCmdToggle:
+		if ctrl == nil {
+			return
+		}
+		if ctrl.Status().State == controller.StateConnected {
+			if err := ctrl.Disconnect(); err != nil {
+				log.Printf("tray: disconnect: %v", err)
+			}
+			return
+		}
+		if err := ctrl.Connect(context.Background()); err != nil {
+			log.Printf("tray: connect: %v", err)
+		}
+	case trayCmdKernel:
+		if ctrl == nil {
+			return
+		}
+		next := store.KernelMihomo
+		if ctrl.Status().Kernel == store.KernelMihomo {
+			next = store.KernelSingBox
+		}
+		if err := ctrl.SwitchKernel(context.Background(), next); err != nil {
+			log.Printf("tray: switch kernel to %s: %v", next, err)
+		}
+	case trayCmdQuit:
+		if onQuit != nil {
+			onQuit()
+		}
+		trayStateMu.Lock()
+		hwnd := trayHWND
+		trayStateMu.Unlock()
+		if hwnd != 0 {
+			deleteTrayIcon(hwnd)
+		}
+		_, _, _ = procPostQuitMessage.Call(0)
+	}
+}
+
+func addTrayIcon(hwnd syscall.Handle) {
+	icon, _, _ := procLoadIconW.Call(0, trayIconResID)
+	nid := notifyIconDataW{
+		cbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
+		hWnd:             hwnd,
+		uID:              trayIconID,
+		uFlags:           nifMessage | nifIcon | nifTip,
+		uCallbackMessage: trayCallbackMsg,
+		hIcon:            syscall.Handle(icon),
+	}
+	utf16Into(nid.szTip[:], "J-Box Desktop Client")
+	if r, _, callErr := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid))); r == 0 {
+		log.Printf("tray: Shell_NotifyIcon(NIM_ADD): %v", callErr)
+	}
+}
+
+func deleteTrayIcon(hwnd syscall.Handle) {
+	nid := notifyIconDataW{
+		cbSize: uint32(unsafe.Sizeof(notifyIconDataW{})),
+		hWnd:   hwnd,
+		uID:    trayIconID,
+	}
+	_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+}
+
+// utf16Into copies s into a fixed-size UTF-16 buffer, truncating if needed and
+// always NUL-terminating.
+func utf16Into(dst []uint16, s string) {
+	if len(dst) == 0 {
+		return
+	}
+	src, err := syscall.UTF16FromString(s)
+	if err != nil {
+		dst[0] = 0
+		return
+	}
+	if len(src) > len(dst) {
+		src = src[:len(dst)]
+		src[len(src)-1] = 0
+	}
+	copy(dst, src)
+}

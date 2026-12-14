@@ -14,6 +14,7 @@
 /* ---- dark (default) ---- */
 :root,
 [data-theme='dark'] {
+  color-scheme: dark;
   --bg: #020617; /* slate-950 */
   --bg-elev: #0b1222;
   --surface: rgba(15, 23, 42, 0.72);
@@ -38,6 +39,7 @@
 
 /* ---- light ---- */
 [data-theme='light'] {
+  color-scheme: light;
   --bg: #f8fafc;
   --bg-elev: #ffffff;
   --surface: rgba(255, 255, 255, 0.9);
@@ -544,6 +546,17 @@ select {
   background-size: 5px 5px, 5px 5px;
   background-repeat: no-repeat;
   padding-right: 30px;
+}
+
+/*
+ * Windows Edge / Chromium render the native dropdown list of a <select> with
+ * the OS widget colours. Under a dark page theme that yields white-on-white
+ * option text. Pinning the option background/foreground explicitly fixes it.
+ */
+select option,
+.mode-select option {
+  background-color: var(--surface-solid);
+  color: var(--text);
 }
 
 /* ---- toggle switch ---- */

@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
@@ -25,7 +26,7 @@ import (
 )
 
 const (
-	appVersion   = "0.1.11"
+	appVersion   = "0.2.0"
 	defaultBind  = "127.0.0.1:17779"
 	wifiInterval = 10 * time.Second
 )
@@ -109,29 +110,55 @@ func main() {
 		}
 	}()
 
-	// Open the desktop window unless the caller runs headless.
-	if !*noOpen {
-		url := "http://" + *listen
-		if err := openBrowserWindow(url); err != nil {
-			logger.Printf("open desktop window: %v (the UI is still reachable at %s)", err, url)
-		}
+	// Shutdown runs exactly once, from whichever exit path fires first (tray
+	// menu, SIGINT/SIGTERM, or the tray loop ending). It must always restore
+	// the system proxy and stop the kernel.
+	var shutdownOnce sync.Once
+	done := make(chan struct{})
+	shutdown := func() {
+		shutdownOnce.Do(func() {
+			cancel() // stop the Wi-Fi patrol
+			if err := ctrl.Disconnect(); err != nil {
+				logger.Printf("disconnect on shutdown: %v", err)
+			}
+			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer shutdownCancel()
+			if err := httpServer.shutdown(shutdownCtx); err != nil {
+				logger.Printf("web server shutdown: %v", err)
+			}
+			close(done)
+		})
 	}
 
-	// Wait for SIGINT/SIGTERM, then restore the system proxy and shut down.
+	// SIGINT/SIGTERM still work in the tray build (Ctrl+C in a console, or a
+	// service manager); the handler also wakes the tray loop.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	sig := <-sigCh
-	logger.Printf("received %s, shutting down", sig)
+	go func() {
+		sig := <-sigCh
+		logger.Printf("received %s, shutting down", sig)
+		shutdown()
+		requestTrayExit()
+	}()
 
-	cancel() // stop the Wi-Fi patrol
-	if err := ctrl.Disconnect(); err != nil {
-		logger.Printf("disconnect on shutdown: %v", err)
+	url := "http://" + *listen
+
+	// Headless mode: no window, no tray, just wait for a shutdown trigger.
+	if *noOpen {
+		<-done
+		return
 	}
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer shutdownCancel()
-	if err := httpServer.shutdown(shutdownCtx); err != nil {
-		logger.Printf("web server shutdown: %v", err)
+
+	// Open the desktop window, then block the main thread on the tray icon.
+	// The tray loop owns the message pump, so it must stay on this goroutine.
+	if err := openBrowserWindow(url); err != nil {
+		logger.Printf("open desktop window: %v (the UI is still reachable at %s)", err, url)
 	}
+	runTray(url, ctrl, shutdown)
+
+	// The tray loop exited; guarantee the proxy is restored before we return.
+	shutdown()
+	<-done
 }
 
 // defaultDataDir returns the per-user config directory for the desktop

@@ -41,7 +41,13 @@ const DIRECT_NAMES = new Set(['direct', 'DIRECT'])
 
 /** Internal/hidden groups that are not user-facing policy groups. */
 function isHiddenGroup(name: string): boolean {
-  return name.startsWith('__AI_PROBE_') || name === 'GLOBAL' || name === 'auto'
+  return (
+    name.startsWith('__AI_PROBE_') ||
+    // Failover internal lanes (__fo:g-...:lane-...) — implementation detail.
+    name.startsWith('__fo:') ||
+    name === 'GLOBAL' ||
+    name === 'auto'
+  )
 }
 
 /** Chinese labels for the group mode badges. */
@@ -82,6 +88,9 @@ const groups = computed(() => {
  * outbound nodes.
  */
 function isRoutingGroup(group: ProxyInfo): boolean {
+  // Every group listed in groupModes is an outbound node group (e.g.
+  // 「飞鸟云美国」「Gemini & Antigravity」), never a target-routing policy.
+  if (group.name in groupModes.value) return false
   const members = group.all ?? []
   if (members.length === 0) return false
   let routingMembers = 0
@@ -101,6 +110,29 @@ const routingGroups = computed(() => groups.value.filter(isRoutingGroup))
 
 /** Policy groups that hold actual outbound nodes. */
 const outboundGroups = computed(() => groups.value.filter((g) => !isRoutingGroup(g)))
+
+/**
+ * Friendly label for a group member. Failover lanes are internal channels
+ * named `__fo:<group>:lane-<n>`; they are rendered as 主用/备用通道 instead of
+ * leaking the raw internal name.
+ */
+function displayMemberName(memberName: string, index: number): string {
+  if (!memberName.startsWith('__fo:')) return memberName
+  const label = index === 0 ? '主用通道' : '备用通道' + (index > 1 ? ' ' + index : '')
+  const channel = proxies.value[memberName]
+  if (channel && channel.now && channel.all && channel.all.length > 0) {
+    return `${label} · ${channel.all.length}节点（${channel.now}）`
+  }
+  return label
+}
+
+/** Friendly label for a group's active member (may also be a failover lane). */
+function displayNow(group: ProxyInfo): string {
+  const now = group.now || ''
+  if (!now.startsWith('__fo:')) return now || '未选择'
+  const idx = (group.all ?? []).indexOf(now)
+  return displayMemberName(now, idx < 0 ? 0 : idx)
+}
 
 /** Plain proxy nodes that belong to no group. */
 const looseNodes = computed(() =>
@@ -338,7 +370,7 @@ onBeforeUnmount(() => {
               <div style="min-width: 0">
                 <div class="group-name truncate">{{ group.name }}</div>
                 <div class="group-now truncate">
-                  当前：{{ group.now || '未选择' }}
+                  当前：{{ displayNow(group) }}
                 </div>
               </div>
               <select
@@ -376,19 +408,19 @@ onBeforeUnmount(() => {
 
             <div v-if="expanded.has(group.name)" class="node-grid">
               <div
-                v-for="nodeName in group.all ?? []"
+                v-for="(nodeName, idx) in group.all ?? []"
                 :key="nodeName"
                 class="node"
                 :class="{ on: group.now === nodeName, 'no-select': !isSelector(group) }"
                 role="button"
                 :title="
                   isSelector(group)
-                    ? `将「${group.name}」切换到 ${nodeName}`
+                    ? `将「${group.name}」切换到 ${displayMemberName(nodeName, idx)}`
                     : `${modeLabel(group.type)}策略不支持手动切换节点`
                 "
                 @click="isSelector(group) && select(group.name, nodeName)"
               >
-                <span class="node-name">{{ nodeName }}</span>
+                <span class="node-name">{{ displayMemberName(nodeName, idx) }}</span>
                 <span
                   v-if="testing.has(nodeName)"
                   class="delay none"
@@ -432,7 +464,7 @@ onBeforeUnmount(() => {
               <div style="min-width: 0">
                 <div class="group-name truncate">{{ group.name }}</div>
                 <div class="group-now truncate">
-                  当前：{{ group.now || '未选择' }}
+                  当前：{{ displayNow(group) }}
                 </div>
               </div>
               <select
@@ -470,19 +502,19 @@ onBeforeUnmount(() => {
 
             <div v-if="expanded.has(group.name)" class="node-grid">
               <div
-                v-for="nodeName in group.all ?? []"
+                v-for="(nodeName, idx) in group.all ?? []"
                 :key="nodeName"
                 class="node"
                 :class="{ on: group.now === nodeName, 'no-select': !isSelector(group) }"
                 role="button"
                 :title="
                   isSelector(group)
-                    ? `将「${group.name}」切换到 ${nodeName}`
+                    ? `将「${group.name}」切换到 ${displayMemberName(nodeName, idx)}`
                     : `${modeLabel(group.type)}策略不支持手动切换节点`
                 "
                 @click="isSelector(group) && select(group.name, nodeName)"
               >
-                <span class="node-name">{{ nodeName }}</span>
+                <span class="node-name">{{ displayMemberName(nodeName, idx) }}</span>
                 <span
                   v-if="testing.has(nodeName)"
                   class="delay none"
