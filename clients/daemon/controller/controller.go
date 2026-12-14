@@ -34,6 +34,11 @@ var (
 	// ErrConnectedCannotSync is returned when a profile sync is requested
 	// while the client is connected (a sync would swap the live config).
 	ErrConnectedCannotSync = errors.New("controller: cannot sync while connected")
+
+	// ErrOfflineProfileCannotSync is returned when a user tries to sync a
+	// profile that was imported from an offline backup file rather than paired
+	// with a reachable J-Box server.
+	ErrOfflineProfileCannotSync = errors.New("controller: offline imported profile cannot sync from server")
 )
 
 // Client connection states reported in Snapshot.State.
@@ -453,6 +458,45 @@ func (c *Controller) PairAndSync(ctx context.Context, linkOrURL, pairingCode, de
 	return &profile, nil
 }
 
+// ImportBackup parses an offline J-Box backup JSON (from GET /api/jbox/backup
+// on the router panel) or a raw ClientSyncBundle JSON, stores it as a local
+// offline profile, and makes it the active profile.
+func (c *Controller) ImportBackup(data []byte, name string) (*store.ServerProfile, error) {
+	bundle, err := syncclient.ParseOfflineBundle(data)
+	if err != nil {
+		return nil, err
+	}
+
+	profileName := strings.TrimSpace(name)
+	profileName = strings.TrimSuffix(profileName, ".json")
+	profileName = strings.TrimSuffix(profileName, ".JSON")
+	profileName = strings.TrimSpace(profileName)
+	if profileName == "" {
+		profileName = firstNonEmpty(bundle.RouterName, "离线配置")
+	}
+
+	profileID := "offline-" + randomHex(8)
+	profile := store.ServerProfile{
+		ID:         profileID,
+		Name:       profileName,
+		ServerURL:  "",
+		RouterID:   firstNonEmpty(bundle.RouterID, "offline"),
+		RouterName: profileName,
+		LastSyncAt: firstNonEmpty(bundle.ExportedAt, time.Now().Format(time.RFC3339)),
+		Bundle:     bundle,
+	}
+	if err := c.st.UpsertProfile(profile); err != nil {
+		return nil, fmt.Errorf("controller: save profile: %w", err)
+	}
+
+	prefs := c.st.GetPrefs()
+	prefs.ActiveProfileID = profile.ID
+	if err := c.st.SavePrefs(prefs); err != nil {
+		return nil, fmt.Errorf("controller: save prefs: %w", err)
+	}
+	return &profile, nil
+}
+
 // SyncProfile downloads the latest bundle for a profile and stores it.
 // It fails with ErrConnectedCannotSync while the client is connected.
 // A 401/403 server rejection is recorded in the profile's SyncError.
@@ -468,6 +512,9 @@ func (c *Controller) SyncProfile(ctx context.Context, profileID string) (*store.
 	profile, ok := c.st.GetProfile(profileID)
 	if !ok {
 		return nil, fmt.Errorf("controller: unknown profile %q", profileID)
+	}
+	if strings.TrimSpace(profile.ServerURL) == "" {
+		return nil, ErrOfflineProfileCannotSync
 	}
 
 	bundle, err := sc.FetchBundle(ctx, profile.ServerURL, profile.Token, profile.DeviceID)

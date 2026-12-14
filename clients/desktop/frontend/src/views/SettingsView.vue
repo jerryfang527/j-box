@@ -17,6 +17,13 @@ const pairing = ref(false)
 
 const deviceNameFallback = '我的电脑'
 
+// --- offline backup import ---
+
+const importName = ref('')
+const importing = ref(false)
+const dragOver = ref(false)
+const fileInputRef = ref<HTMLInputElement | null>(null)
+
 // --- local preference draft ---
 
 /** Working copy of the preferences; saved explicitly via the save button. */
@@ -92,6 +99,43 @@ async function doPair(): Promise<void> {
   } finally {
     pairing.value = false
   }
+}
+
+/** Open the hidden file chooser for offline backup import. */
+function pickBackupFile(): void {
+  fileInputRef.value?.click()
+}
+
+/** Handle a selected or dropped J-Box backup .json file. */
+async function handleBackupFile(file: File | undefined): Promise<void> {
+  if (!file) return
+  importing.value = true
+  try {
+    const text = await file.text()
+    const customName = importName.value.trim() || file.name
+    const res = await api.importProfile(text, customName)
+    pushToast(
+      `导入成功：${res.profile.name}（${res.nodeCount} 个节点，${res.groupCount} 个策略组）`,
+      'ok',
+    )
+    importName.value = ''
+    await Promise.all([refreshProfiles(), refreshStatus()])
+  } catch (err) {
+    pushToast(err instanceof Error ? err.message : '导入失败', 'err')
+  } finally {
+    importing.value = false
+    if (fileInputRef.value) fileInputRef.value.value = ''
+  }
+}
+
+function onFileInputChange(event: Event): void {
+  const input = event.target as HTMLInputElement
+  void handleBackupFile(input.files?.[0])
+}
+
+function onDropBackup(event: DragEvent): void {
+  dragOver.value = false
+  void handleBackupFile(event.dataTransfer?.files?.[0])
 }
 
 /** Set a profile as the active one. */
@@ -225,6 +269,46 @@ onMounted(async () => {
       </div>
     </div>
 
+    <!-- ============ offline backup import ============ -->
+    <div
+      class="card"
+      style="margin-bottom: 14px"
+      :style="dragOver ? { borderColor: 'var(--accent)', background: 'var(--accent-soft)' } : undefined"
+      @dragover.prevent="dragOver = true"
+      @dragleave.prevent="dragOver = false"
+      @drop.prevent="onDropBackup"
+    >
+      <h3 class="card-title">
+        <AppIcon name="upload" :size="13" />离线导入配置
+      </h3>
+      <p class="hint" style="margin: 0 0 12px">
+        无法连接局域网时，可直接导入 J-Box 面板「后端设置 → 导出与导入」生成的
+        <code>.json</code> 备份文件（导出时请勾选「包含订阅和节点」），或将文件拖到此卡片上。
+      </p>
+      <div class="row" style="gap: 10px; flex-wrap: wrap; align-items: flex-end">
+        <div class="field" style="flex: 1; min-width: 180px">
+          <label class="label" for="import-name">配置名称（可选）</label>
+          <input
+            id="import-name"
+            v-model="importName"
+            type="text"
+            placeholder="留空则使用文件名"
+          />
+        </div>
+        <input
+          ref="fileInputRef"
+          type="file"
+          accept=".json,application/json"
+          style="display: none"
+          @change="onFileInputChange"
+        />
+        <button class="btn primary" type="button" :disabled="importing" @click="pickBackupFile">
+          <AppIcon name="upload" :size="14" />
+          {{ importing ? '导入中…' : '选择 .json 文件导入' }}
+        </button>
+      </div>
+    </div>
+
     <!-- ============ saved profiles ============ -->
     <div class="card" style="margin-bottom: 14px">
       <h3 class="card-title">
@@ -235,8 +319,8 @@ onMounted(async () => {
 
       <div v-if="profiles.length === 0" class="empty" style="padding: 28px 12px">
         <div class="empty-icon"><AppIcon name="alert" :size="22" /></div>
-        <div class="empty-title">尚未配对任何路由器</div>
-        <div class="empty-desc">使用上方的配对表单添加一台 J-Box 服务器。</div>
+        <div class="empty-title">尚未添加任何配置</div>
+        <div class="empty-desc">使用上方表单配对 J-Box 服务器，或直接离线导入备份 .json 文件。</div>
       </div>
 
       <div
@@ -249,6 +333,7 @@ onMounted(async () => {
           <div class="profile-name">
             {{ profile.name || profile.serverUrl }}
             <span v-if="profile.id === status.activeProfileId" class="badge ok">当前</span>
+            <span v-if="profile.offline || !profile.serverUrl" class="badge">离线</span>
             <span
               v-if="profile.syncError"
               class="badge err"
@@ -257,9 +342,11 @@ onMounted(async () => {
               !
             </span>
           </div>
-          <div class="profile-url truncate">{{ profile.serverUrl }}</div>
+          <div class="profile-url truncate">
+            {{ profile.serverUrl || '本地离线导入（无须连接局域网）' }}
+          </div>
           <div class="hint" style="margin-top: 2px">
-            上次同步：{{ formatTime(profile.lastSyncAt) }} · {{ formatRelative(profile.lastSyncAt) }}
+            {{ profile.serverUrl ? '上次同步' : '配置导出时间' }}：{{ formatTime(profile.lastSyncAt) }} · {{ formatRelative(profile.lastSyncAt) }}
           </div>
           <div v-if="profile.syncError" class="hint" style="color: var(--danger)">
             {{ profile.syncError }}
@@ -273,7 +360,12 @@ onMounted(async () => {
         >
           设为当前
         </button>
-        <button class="btn sm" type="button" @click="sync(profile)">
+        <button
+          v-if="profile.serverUrl && !profile.offline"
+          class="btn sm"
+          type="button"
+          @click="sync(profile)"
+        >
           <AppIcon name="sync" :size="12" />同步
         </button>
         <button class="btn sm danger" type="button" @click="remove(profile)">

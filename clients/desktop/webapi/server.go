@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
@@ -77,6 +78,7 @@ type profileView struct {
 	TokenLen   int    `json:"tokenLength"`
 	LastSyncAt string `json:"lastSyncAt"`
 	SyncError  string `json:"syncError"`
+	Offline    bool   `json:"offline"`
 }
 
 // Handler returns the fully wired HTTP handler.
@@ -91,6 +93,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/profiles", s.handleListProfiles)
 	mux.HandleFunc("POST /api/profiles/pair", s.handlePairProfile)
+	mux.HandleFunc("POST /api/profiles/import", s.handleImportProfile)
 	mux.HandleFunc("POST /api/profiles/{id}/sync", s.handleSyncProfile)
 	mux.HandleFunc("POST /api/profiles/{id}/activate", s.handleActivateProfile)
 	mux.HandleFunc("DELETE /api/profiles/{id}", s.handleDeleteProfile)
@@ -228,6 +231,7 @@ func viewOf(p store.ServerProfile) profileView {
 		TokenLen:   len(p.Token),
 		LastSyncAt: p.LastSyncAt,
 		SyncError:  p.SyncError,
+		Offline:    strings.TrimSpace(p.ServerURL) == "",
 	}
 }
 
@@ -263,12 +267,44 @@ func (s *Server) handlePairProfile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"profile": viewOf(*profile)})
 }
 
+const maxImportBytes = 32 << 20 // 32 MiB, matching server backup import limit
+
+func (s *Server) handleImportProfile(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxImportBytes)
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "读取配置文件失败: " + err.Error()})
+		return
+	}
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	profile, err := s.ctrl.ImportBackup(data, name)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	nodeCount := 0
+	groupCount := 0
+	if profile.Bundle != nil {
+		nodeCount = len(profile.Bundle.Nodes)
+		groupCount = len(profile.Bundle.Groups)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"profile":    viewOf(*profile),
+		"nodeCount":  nodeCount,
+		"groupCount": groupCount,
+	})
+}
+
 func (s *Server) handleSyncProfile(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	profile, err := s.ctrl.SyncProfile(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, controller.ErrConnectedCannotSync) {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, controller.ErrOfflineProfileCannotSync) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "离线导入的配置未绑定路由器，请重新导入备份文件以更新"})
 			return
 		}
 		code := http.StatusInternalServerError

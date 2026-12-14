@@ -196,11 +196,15 @@ export function quitApp(): Promise<void> {
 // --- server profiles ---
 
 function normalizeProfile(raw: unknown): ServerProfile {
-  const p = asRecord(raw)
+  const outer = asRecord(raw)
+  const p = 'profile' in outer && typeof outer.profile === 'object' && outer.profile !== null
+    ? asRecord(outer.profile)
+    : outer
+  const serverUrl = asString(pick(p, ['serverUrl', 'serverURL', 'url']))
   return {
     id: asString(pick(p, ['id', 'deviceId', 'deviceID'])),
     name: asString(pick(p, ['name', 'routerName'])),
-    serverUrl: asString(pick(p, ['serverUrl', 'serverURL', 'url'])),
+    serverUrl,
     deviceId: asString(pick(p, ['deviceId', 'deviceID'])),
     deviceName: asString(pick(p, ['deviceName'])),
     routerId: asString(pick(p, ['routerId', 'routerID'])),
@@ -208,6 +212,7 @@ function normalizeProfile(raw: unknown): ServerProfile {
     token: asString(pick(p, ['token'])),
     lastSyncAt: asString(pick(p, ['lastSyncAt', 'lastSyncTime'])),
     syncError: asString(pick(p, ['syncError'])),
+    offline: asBool(pick(p, ['offline']), serverUrl === ''),
   }
 }
 
@@ -227,6 +232,23 @@ export function pairProfile(payload: {
   deviceName: string
 }): Promise<ServerProfile> {
   return post<unknown>('/profiles/pair', payload).then(normalizeProfile)
+}
+
+export async function importProfile(
+  rawJson: string,
+  name?: string,
+): Promise<{ profile: ServerProfile; nodeCount: number; groupCount: number }> {
+  const query = name && name.trim() ? `?name=${encodeURIComponent(name.trim())}` : ''
+  const raw = await request<unknown>(`/profiles/import${query}`, {
+    method: 'POST',
+    body: rawJson,
+  })
+  const rec = asRecord(raw)
+  return {
+    profile: normalizeProfile(rec.profile ?? rec),
+    nodeCount: asNumber(rec.nodeCount, 0),
+    groupCount: asNumber(rec.groupCount, 0),
+  }
 }
 
 export async function syncProfile(id: string): Promise<ServerProfile> {

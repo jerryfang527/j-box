@@ -281,3 +281,49 @@ func TestFallbackNoDist(t *testing.T) {
 		t.Errorf("fallback body = %v", body)
 	}
 }
+
+func TestImportProfile(t *testing.T) {
+	srv, st, _ := newTestServer(t)
+
+	// Valid jbox-backup payload from router panel export.
+	backup := `{
+		"format": "jbox-backup",
+		"version": 1,
+		"exportedAt": "2026-12-14T11:40:00Z",
+		"profile": {"kernel": "sing-box", "controllerSecret": "router-secret"},
+		"subscriptions": [{"id": "s1", "name": "Sub"}],
+		"nodes": [{"id": "n1", "subId": "s1", "name": "HK-01", "protocol": "ss", "server": "hk.example.com", "port": 443}],
+		"groups": [{"id": "g1", "name": "Proxy", "type": "selector", "members": ["HK-01"]}]
+	}`
+	rec, body := do(t, srv, "POST", "/api/profiles/import?name=home-247.json", backup)
+	if rec.Code != 200 {
+		t.Fatalf("import: got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if body["nodeCount"].(float64) != 1 || body["groupCount"].(float64) != 1 {
+		t.Errorf("counts = %v / %v, want 1 / 1", body["nodeCount"], body["groupCount"])
+	}
+	profView := body["profile"].(map[string]any)
+	if profView["name"] != "home-247" {
+		t.Errorf("name = %v, want home-247", profView["name"])
+	}
+	if profView["offline"] != true {
+		t.Errorf("offline = %v, want true", profView["offline"])
+	}
+	id := profView["id"].(string)
+	if st.GetPrefs().ActiveProfileID != id {
+		t.Errorf("ActiveProfileID = %q, want %q", st.GetPrefs().ActiveProfileID, id)
+	}
+
+	// Syncing an offline profile should fail cleanly with 400.
+	rec, _ = do(t, srv, "POST", "/api/profiles/"+id+"/sync", "")
+	if rec.Code != 400 {
+		t.Errorf("sync offline profile: got %d, want 400", rec.Code)
+	}
+
+	// Backup without nodes should return 400.
+	emptyNodes := `{"format":"jbox-backup","version":1,"profile":{},"nodes":[],"groups":[]}`
+	rec, _ = do(t, srv, "POST", "/api/profiles/import", emptyNodes)
+	if rec.Code != 400 {
+		t.Errorf("import without nodes: got %d, want 400", rec.Code)
+	}
+}

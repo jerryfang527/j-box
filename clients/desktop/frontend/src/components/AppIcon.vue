@@ -23,6 +23,7 @@ const paths: Record<string, string> = {
   terminal: 'm5 7 5 5-5 5M13 17h6',
   globe: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM3 12h18M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18Z',
   refresh: 'M21 12a9 9 0 1 1-3-6.7M21 4v5h-5',
+  upload: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12',
 }
 </script>
 

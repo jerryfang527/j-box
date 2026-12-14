@@ -40,6 +40,7 @@ export interface ServerProfile {
   token: string
   lastSyncAt: string
   syncError: string
+  offline?: boolean
 }
 
 /** Client-wide preferences. */
