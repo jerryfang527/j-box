@@ -74,6 +74,7 @@ type Controller struct {
 	pausedByWiFi bool
 	currentSSID  string
 	lastError    string
+	rulesetDir   string
 }
 
 // New creates a Controller. workDir is where generated kernel configs are
@@ -100,6 +101,14 @@ func (c *Controller) SetSyncClient(sc *syncclient.Client) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.sc = sc
+}
+
+// SetRulesetDir configures a local directory containing offline .srs / .mrs
+// rule-set files bundled alongside the client binary.
+func (c *Controller) SetRulesetDir(dir string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.rulesetDir = dir
 }
 
 // Store exposes the underlying store.
@@ -135,6 +144,7 @@ func (c *Controller) connectLocked(ctx context.Context) error {
 		ControllerAddr:   prefs.ControllerAddr,
 		ControllerSecret: prefs.ControllerSecret,
 		DirectDNSMode:    prefs.DirectDNSMode,
+		RulesetDir:       c.rulesetDir,
 	})
 	if err != nil {
 		return c.fail(err)

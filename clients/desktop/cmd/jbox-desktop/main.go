@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	appVersion   = "0.1.0"
+	appVersion   = "0.1.4"
 	defaultBind  = "127.0.0.1:17779"
 	wifiInterval = 10 * time.Second
 )
@@ -75,6 +75,12 @@ func main() {
 
 	rt := coreruntime.New(*dataDir, binaries)
 	ctrl := controller.New(*dataDir, st, rt, platform.DefaultHooks())
+	if exeDir != "" {
+		rsDir := filepath.Join(exeDir, "bin", "rulesets")
+		if fi, err := os.Stat(rsDir); err == nil && fi.IsDir() {
+			ctrl.SetRulesetDir(rsDir)
+		}
+	}
 
 	srv := webapi.New(ctrl, st, platform.DefaultHooks(), appVersion, desktop.DistFS())
 
