@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"log"
 	"runtime"
 	"sync"
@@ -141,6 +142,8 @@ var (
 	procDestroyWindow      = modUser32.NewProc("DestroyWindow")
 	procDefWindowProcW     = modUser32.NewProc("DefWindowProcW")
 	procLoadIconW          = modUser32.NewProc("LoadIconW")
+	procCreateIconFromRes  = modUser32.NewProc("CreateIconFromResourceEx")
+	procDestroyIcon        = modUser32.NewProc("DestroyIcon")
 	procCreatePopupMenu    = modUser32.NewProc("CreatePopupMenu")
 	procAppendMenuW        = modUser32.NewProc("AppendMenuW")
 	procDestroyMenu        = modUser32.NewProc("DestroyMenu")
@@ -163,7 +166,15 @@ var (
 	trayAppURL  string
 	trayOnQuit  func()
 	trayHWND    syscall.Handle
+	trayIconH   syscall.Handle
+	trayIconOwn bool // true when trayIconH must be released via DestroyIcon
 )
+
+// embeddedTrayICO is the J-Box application icon (16/32/48/256 px PNG-in-ICO),
+// baked into the binary so the tray icon works without external files.
+//
+//go:embed jbox.ico
+var embeddedTrayICO []byte
 
 // runTray creates the notification-area icon and blocks in the Win32 message
 // loop on the calling goroutine (which is locked to its OS thread, as Win32
@@ -236,6 +247,7 @@ func runTray(appURL string, ctrl *controller.Controller, onQuit func()) {
 	// when we left through WM_QUIT rather than the menu.
 	deleteTrayIcon(syscall.Handle(hwnd))
 	_, _, _ = procDestroyWindow.Call(hwnd)
+	releaseTrayIcon()
 	trayStateMu.Lock()
 	trayHWND = 0
 	trayStateMu.Unlock()
@@ -387,19 +399,105 @@ func handleTrayCommand(id uint32) {
 }
 
 func addTrayIcon(hwnd syscall.Handle) {
-	icon, _, _ := procLoadIconW.Call(0, trayIconResID)
+	hicon := loadCustomTrayIcon()
+	own := hicon != 0
+	if hicon == 0 {
+		// Fallback: the shared default application icon (never destroyed).
+		icon, _, _ := procLoadIconW.Call(0, trayIconResID)
+		hicon = syscall.Handle(icon)
+	} else {
+		log.Printf("tray: loaded embedded jbox.ico icon")
+	}
+	trayStateMu.Lock()
+	trayIconH = hicon
+	trayIconOwn = own
+	trayStateMu.Unlock()
+
 	nid := notifyIconDataW{
 		cbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
 		hWnd:             hwnd,
 		uID:              trayIconID,
 		uFlags:           nifMessage | nifIcon | nifTip,
 		uCallbackMessage: trayCallbackMsg,
-		hIcon:            syscall.Handle(icon),
+		hIcon:            hicon,
 	}
 	utf16Into(nid.szTip[:], "J-Box Desktop Client")
 	if r, _, callErr := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid))); r == 0 {
 		log.Printf("tray: Shell_NotifyIcon(NIM_ADD): %v", callErr)
 	}
+}
+
+// releaseTrayIcon destroys the custom HICON created from the embedded ICO, if
+// one was loaded. Shared system icons (IDI_APPLICATION) are never destroyed.
+func releaseTrayIcon() {
+	trayStateMu.Lock()
+	h := trayIconH
+	own := trayIconOwn
+	trayIconH = 0
+	trayIconOwn = false
+	trayStateMu.Unlock()
+	if h != 0 && own {
+		_, _, _ = procDestroyIcon.Call(uintptr(h))
+	}
+}
+
+// loadCustomTrayIcon parses the embedded jbox.ico (6-byte ICONDIR header plus
+// N 16-byte ICONDIRENTRY records, PNG payloads) and builds an HICON from the
+// entry closest to 32x32 via CreateIconFromResourceEx. Returns 0 when parsing
+// or creation fails so the caller can fall back to a system icon.
+func loadCustomTrayIcon() syscall.Handle {
+	const (
+		icoHeaderSize = 6
+		icoEntrySize  = 16
+		iconVersion   = 0x00030000
+		desired       = 32
+	)
+	data := embeddedTrayICO
+	if len(data) < icoHeaderSize || data[2] != 1 { // type must be 1 (icon)
+		return 0
+	}
+	count := int(data[4]) | int(data[5])<<8
+	best, bestDelta := -1, -1
+	for i := 0; i < count; i++ {
+		off := icoHeaderSize + i*icoEntrySize
+		if off+icoEntrySize > len(data) {
+			break
+		}
+		e := data[off : off+icoEntrySize]
+		w := int(e[0])
+		if w == 0 {
+			w = 256
+		}
+		size := int(e[8]) | int(e[9])<<8 | int(e[10])<<16 | int(e[11])<<24
+		imgOff := int(e[12]) | int(e[13])<<8 | int(e[14])<<16 | int(e[15])<<24
+		if size == 0 || imgOff+size > len(data) || imgOff < icoHeaderSize+count*icoEntrySize {
+			continue
+		}
+		delta := w - desired
+		if delta < 0 {
+			delta = -delta
+		}
+		if bestDelta < 0 || delta < bestDelta {
+			best, bestDelta = i, delta
+		}
+	}
+	if best < 0 {
+		return 0
+	}
+	e := data[icoHeaderSize+best*icoEntrySize : icoHeaderSize+(best+1)*icoEntrySize]
+	size := int(e[8]) | int(e[9])<<8 | int(e[10])<<16 | int(e[11])<<24
+	imgOff := int(e[12]) | int(e[13])<<8 | int(e[14])<<16 | int(e[15])<<24
+	png := data[imgOff : imgOff+size]
+	hicon, _, _ := procCreateIconFromRes.Call(
+		uintptr(unsafe.Pointer(&png[0])),
+		uintptr(size),
+		1, // fIcon = TRUE
+		iconVersion,
+		desired,
+		desired,
+		0, // LR_DEFAULTCOLOR
+	)
+	return syscall.Handle(hicon)
 }
 
 func deleteTrayIcon(hwnd syscall.Handle) {
