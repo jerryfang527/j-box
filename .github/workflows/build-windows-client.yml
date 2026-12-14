@@ -16,7 +16,7 @@ permissions:
   contents: write
 
 env:
-  SING_BOX_VERSION: "1.11.4"
+  SING_BOX_VERSION: "1.14.9"
   MIHOMO_VERSION: "v1.19.10"
 
 jobs:
