@@ -144,7 +144,10 @@ function asStringArray(value: unknown): string[] {
 
 /** Normalise a raw status payload into a fully populated Snapshot. */
 export function normalizeStatus(raw: unknown): Status {
-  const s = asRecord(raw)
+  const outer = asRecord(raw)
+  const s = 'status' in outer && typeof outer.status === 'object' && outer.status !== null
+    ? asRecord(outer.status)
+    : outer
   const state = asString(pick(s, ['state']), 'disconnected')
   return {
     state: (state === 'connected' || state === 'paused' ? state : 'disconnected') as Status['state'],
@@ -236,7 +239,10 @@ export function deleteProfile(id: string): Promise<void> {
 
 /** Normalise a raw preferences payload into a fully populated object. */
 export function normalizePrefs(raw: unknown): Preferences {
-  const p = asRecord(raw)
+  const outer = asRecord(raw)
+  const p = 'prefs' in outer && typeof outer.prefs === 'object' && outer.prefs !== null
+    ? asRecord(outer.prefs)
+    : outer
   const kernel = asString(pick(p, ['kernel']), 'sing-box')
   const proxyMode = asString(pick(p, ['proxyMode', 'mode']), 'sysproxy')
   const theme = asString(pick(p, ['theme']), 'system')
@@ -374,7 +380,10 @@ export async function testDelay(name: string, url: string, timeout: number): Pro
 
 export async function getConnections(): Promise<ConnectionsResponse> {
   const raw = await get<unknown>('/connections')
-  const rec = asRecord(raw)
+  const outer = asRecord(raw)
+  const rec = 'snapshot' in outer && typeof outer.snapshot === 'object' && outer.snapshot !== null
+    ? asRecord(outer.snapshot)
+    : outer
   const list = Array.isArray(raw) ? raw : Array.isArray(rec.connections) ? rec.connections : []
   const connections: Connection[] = (list as unknown[]).map((item) => {
     const c = asRecord(item)

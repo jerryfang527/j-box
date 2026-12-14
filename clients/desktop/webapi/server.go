@@ -384,7 +384,7 @@ func (s *Server) handlePutDNS(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	if err := s.ctrl.UpdateDNSSettings(r.Context(), req.DirectDNSMode, req.DirectDNS, req.ProxyDNS, req.FakeIP); err != nil {
+	if err := s.ctrl.UpdateDNSSettings(context.Background(), req.DirectDNSMode, req.DirectDNS, req.ProxyDNS, req.FakeIP); err != nil {
 		code := http.StatusInternalServerError
 		if strings.Contains(err.Error(), "unsupported direct dns mode") {
 			code = http.StatusBadRequest
