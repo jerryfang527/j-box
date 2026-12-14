@@ -1,0 +1,22 @@
+{
+  "name": "jbox-desktop-frontend",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "J-Box cross-platform desktop client UI (Vue 3 + TypeScript + Vite)",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit -p tsconfig.app.json && vite build",
+    "typecheck": "vue-tsc --noEmit -p tsconfig.app.json",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.1",
+    "typescript": "~5.7.2",
+    "vite": "^6.0.7",
+    "vue-tsc": "^2.2.0"
+  }
+}

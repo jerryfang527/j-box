@@ -8,3 +8,12 @@
 *.sqlite-wal
 .DS_Store
 /scripts/ui-tests/
+clients/desktop/frontend/node_modules/
+clients/desktop/dist/*
+!clients/desktop/dist/.keep
+
+# Cross-platform desktop client build artifacts
+clients/desktop/frontend/node_modules/
+clients/desktop/dist/*.html
+clients/desktop/dist/assets/
+!clients/desktop/dist/.keep

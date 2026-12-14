@@ -72,6 +72,7 @@ func New(deps Dependencies) http.Handler {
 	}
 	cfSvc := contentfilter.NewService(deps.Store)
 	colSvc := collector.NewService(deps.RootDir, deps.Store)
+	colSvc.ProfileProvider = cfgSvc.GetProfile
 	cfgSvc.OnConfigChanged = kernelMgr.ReloadIfRunning
 	cfgSvc.OnSubRefreshed = probeMgr.TriggerAIFilterAsync
 	colSvc.OnBackupImported = kernelMgr.ReloadIfRunning
@@ -94,6 +95,8 @@ func New(deps Dependencies) http.Handler {
 	root.HandleFunc("POST /api/auth/setup", deps.Auth.HandleSetup)
 	root.HandleFunc("POST /api/auth/login", deps.Auth.HandleLogin)
 	root.HandleFunc("POST /api/auth/logout", deps.Auth.HandleLogout)
+	root.HandleFunc("POST /api/jbox/client-sync/pair", colSvc.HandleClientSyncPair)
+	root.HandleFunc("GET /api/jbox/client-sync/bundle", colSvc.HandleClientSyncBundle)
 
 	// Protected API endpoints
 	api := http.NewServeMux()
@@ -211,6 +214,7 @@ func New(deps Dependencies) http.Handler {
 	api.HandleFunc("POST /api/jbox/factory-reset", colSvc.HandleFactoryReset)
 	api.HandleFunc("POST /api/jbox/rollback", colSvc.HandleRollback)
 	api.HandleFunc("GET /api/jbox/clients", colSvc.HandleClients)
+	api.HandleFunc("DELETE /api/jbox/clients/{id}", colSvc.HandleClientDelete)
 	api.HandleFunc("/api/jbox/client-config", colSvc.HandleClientConfig)
 	api.HandleFunc("/api/jbox/client-config/", colSvc.HandleClientConfig)
 	api.HandleFunc("/api/jbox/client-app/", colSvc.HandleClientApp)

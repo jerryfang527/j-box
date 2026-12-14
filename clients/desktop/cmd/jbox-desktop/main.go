@@ -1,0 +1,171 @@
+// Command jbox-desktop runs the J-Box desktop client: a local REST API with
+// an embedded frontend, launched in an app-mode browser window, plus a
+// background Wi-Fi pause watcher. On SIGINT/SIGTERM the system proxy is
+// restored before exit.
+package main
+
+import (
+	"context"
+	"flag"
+	"log"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"syscall"
+	"time"
+
+	coreruntime "jbox/clients/core/runtime"
+	"jbox/clients/core/store"
+	"jbox/clients/daemon/controller"
+	"jbox/clients/daemon/platform"
+	"jbox/clients/desktop"
+	"jbox/clients/desktop/webapi"
+)
+
+const (
+	appVersion   = "0.1.0"
+	defaultBind  = "127.0.0.1:17779"
+	wifiInterval = 10 * time.Second
+)
+
+func main() {
+	logger := log.New(os.Stdout, "jbox-desktop ", log.LstdFlags)
+
+	var (
+		dataDir = flag.String("data-dir", defaultDataDir(), "directory for profiles, prefs and generated configs")
+		listen  = flag.String("listen", defaultBind, "local HTTP listen address (loopback only)")
+		noOpen  = flag.Bool("no-browser", false, "do not open the desktop window (headless testing)")
+		singBox = flag.String("sing-box", "", "path to the sing-box binary (default: auto-detect bin/sing-box)")
+		mihomo  = flag.String("mihomo", "", "path to the mihomo binary (default: auto-detect bin/mihomo)")
+	)
+	flag.Parse()
+
+	if err := os.MkdirAll(*dataDir, 0o755); err != nil {
+		logger.Fatalf("create data dir: %v", err)
+	}
+	st, err := store.Open(*dataDir)
+	if err != nil {
+		logger.Fatalf("open store: %v", err)
+	}
+
+	// Kernel binaries: explicit flags win, then prefs, then auto-detection
+	// next to this executable (bin/<kernel>[.exe]).
+	exeDir := ""
+	if exe, err := os.Executable(); err == nil {
+		exeDir = filepath.Dir(exe)
+	}
+	prefs := st.GetPrefs()
+	binaries := map[string]string{}
+	if *singBox != "" {
+		binaries[store.KernelSingBox] = *singBox
+	} else if prefs.SingBoxPath != "" {
+		binaries[store.KernelSingBox] = prefs.SingBoxPath
+	} else if p := findKernelBinary(exeDir, store.KernelSingBox); p != "" {
+		binaries[store.KernelSingBox] = p
+	}
+	if *mihomo != "" {
+		binaries[store.KernelMihomo] = *mihomo
+	} else if prefs.MihomoPath != "" {
+		binaries[store.KernelMihomo] = prefs.MihomoPath
+	} else if p := findKernelBinary(exeDir, store.KernelMihomo); p != "" {
+		binaries[store.KernelMihomo] = p
+	}
+
+	rt := coreruntime.New(*dataDir, binaries)
+	ctrl := controller.New(*dataDir, st, rt, platform.DefaultHooks())
+
+	srv := webapi.New(ctrl, st, platform.DefaultHooks(), appVersion, desktop.DistFS())
+
+	httpServer := newHTTPServer(*listen, srv.Handler())
+	if err := httpServer.start(); err != nil {
+		logger.Fatalf("start web server on %s: %v", *listen, err)
+	}
+	logger.Printf("listening on http://%s (data dir %s, version %s)", *listen, *dataDir, appVersion)
+
+	// Background Wi-Fi pause patrol: every 10 seconds check whether we are
+	// on a paused network and connect/disconnect accordingly.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		ticker := time.NewTicker(wifiInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := ctrl.EvaluateWiFiPause(ctx); err != nil {
+					logger.Printf("wifi pause check: %v", err)
+				}
+			}
+		}
+	}()
+
+	// Open the desktop window unless the caller runs headless.
+	if !*noOpen {
+		url := "http://" + *listen
+		if err := openBrowserWindow(url); err != nil {
+			logger.Printf("open desktop window: %v (the UI is still reachable at %s)", err, url)
+		}
+	}
+
+	// Wait for SIGINT/SIGTERM, then restore the system proxy and shut down.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	sig := <-sigCh
+	logger.Printf("received %s, shutting down", sig)
+
+	cancel() // stop the Wi-Fi patrol
+	if err := ctrl.Disconnect(); err != nil {
+		logger.Printf("disconnect on shutdown: %v", err)
+	}
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
+	if err := httpServer.shutdown(shutdownCtx); err != nil {
+		logger.Printf("web server shutdown: %v", err)
+	}
+}
+
+// defaultDataDir returns the per-user config directory for the desktop
+// client (Windows %AppData%\JBoxClient, macOS ~/Library/Application
+// Support/JBoxClient, Linux ~/.config/JBoxClient).
+func defaultDataDir() string {
+	base, err := os.UserConfigDir()
+	if err != nil || base == "" {
+		home, herr := os.UserHomeDir()
+		if herr != nil || home == "" {
+			return filepath.Join(os.TempDir(), "JBoxClient")
+		}
+		base = home
+	}
+	return filepath.Join(base, "JBoxClient")
+}
+
+// findKernelBinary looks for <exeDir>/bin/<name>[.exe]; returns "" when the
+// binary is not present there.
+func findKernelBinary(exeDir, name string) string {
+	if exeDir == "" {
+		return ""
+	}
+	p := filepath.Join(exeDir, "bin", name)
+	if runtime.GOOS == "windows" {
+		p += ".exe"
+	}
+	if info, err := os.Stat(p); err == nil && !info.IsDir() {
+		return p
+	}
+	return ""
+}
+
+// startExec launches a detached child process, ignoring launch errors (the
+// caller falls back to another mechanism).
+func startExec(name string, args ...string) error {
+	cmd := exec.Command(name, args...)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}

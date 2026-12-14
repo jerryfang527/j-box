@@ -2,9 +2,12 @@ package collector
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -17,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"jbox/internal/engine"
 	"jbox/internal/storage"
 )
 
@@ -42,6 +46,8 @@ type Service struct {
 	bwMeasurements   map[string]*bandwidthEntry
 	upd              updateState
 	OnBackupImported func()
+	ProfileProvider  func() engine.Profile
+	clientMu         sync.Mutex
 }
 
 // NewService creates a collector Service.
@@ -81,7 +87,7 @@ func (s *Service) HandleSystemResources(w http.ResponseWriter, r *http.Request) 
 			"total":     memTotal,
 			"available": memAvail,
 			"used":      memUsed,
-			"jbox":   obMem,
+			"jbox":      obMem,
 		},
 	})
 }
@@ -1114,20 +1120,144 @@ func (s *Service) HandleBackgroundImage(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
-// HandleClients serves GET /api/jbox/clients.
-func (s *Service) HandleClients(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"clients": []any{}})
+// PairedClient represents a device that has completed client sync pairing.
+type PairedClient struct {
+	DeviceID   string `json:"deviceId"`
+	DeviceName string `json:"deviceName"`
+	Platform   string `json:"platform"`
+	AppVersion string `json:"appVersion"`
+	PairedAt   string `json:"pairedAt"`
+	LastSyncAt string `json:"lastSyncAt"`
+	LastIP     string `json:"lastIP"`
 }
 
-// HandleClientConfig serves /api/jbox/client-config*.
-func (s *Service) HandleClientConfig(w http.ResponseWriter, r *http.Request) {
+// ClientSyncBundle is the full configuration payload delivered to paired clients.
+type ClientSyncBundle struct {
+	SchemaVersion int                    `json:"schemaVersion"`
+	ExportedAt    string                 `json:"exportedAt"`
+	RouterID      string                 `json:"routerId"`
+	RouterName    string                 `json:"routerName"`
+	Profile       engine.Profile         `json:"profile"`
+	Subscriptions []storage.Subscription `json:"subscriptions"`
+	Nodes         []storage.Node         `json:"nodes"`
+	Groups        []storage.Group        `json:"groups"`
+}
+
+// generatePairingCode returns a 4-digit numeric pairing code.
+func generatePairingCode() string {
+	n, err := rand.Int(rand.Reader, big.NewInt(10000))
+	if err != nil {
+		return "0000"
+	}
+	return fmt.Sprintf("%04d", n.Int64())
+}
+
+// ensureClientTokenAndCode guarantees __internal_client_token and
+// __internal_client_pairing_code exist; when rotate is true both are renewed.
+func (s *Service) ensureClientTokenAndCode(rotate bool) (string, string) {
+	s.clientMu.Lock()
+	defer s.clientMu.Unlock()
 	token, _, _ := s.store.GetKV("__internal_client_token")
-	if token == "" || strings.HasSuffix(r.URL.Path, "/rotate") {
+	code, _, _ := s.store.GetKV("__internal_client_pairing_code")
+	if rotate || token == "" || code == "" {
 		buf := make([]byte, 12)
 		_, _ = rand.Read(buf)
 		token = hex.EncodeToString(buf)
 		_ = s.store.SetKV("__internal_client_token", token)
+		code = generatePairingCode()
+		_ = s.store.SetKV("__internal_client_pairing_code", code)
 	}
+	return token, code
+}
+
+// ensureRouterID guarantees __internal_router_id exists and returns it.
+func (s *Service) ensureRouterID() string {
+	routerID, _, _ := s.store.GetKV("__internal_router_id")
+	if routerID == "" {
+		buf := make([]byte, 8)
+		_, _ = rand.Read(buf)
+		routerID = hex.EncodeToString(buf)
+		_ = s.store.SetKV("__internal_router_id", routerID)
+	}
+	return routerID
+}
+
+// loadPairedClients reads the paired device list from KV storage.
+func (s *Service) loadPairedClients() []PairedClient {
+	s.clientMu.Lock()
+	defer s.clientMu.Unlock()
+	return s.loadPairedClientsLocked()
+}
+
+// loadPairedClientsLocked requires s.clientMu to be held by the caller.
+func (s *Service) loadPairedClientsLocked() []PairedClient {
+	raw, _, _ := s.store.GetKV("__internal_paired_clients")
+	var clients []PairedClient
+	if raw != "" {
+		_ = json.Unmarshal([]byte(raw), &clients)
+	}
+	if clients == nil {
+		clients = []PairedClient{}
+	}
+	return clients
+}
+
+// savePairedClients writes the paired device list to KV storage.
+func (s *Service) savePairedClients(clients []PairedClient) {
+	s.clientMu.Lock()
+	defer s.clientMu.Unlock()
+	s.savePairedClientsLocked(clients)
+}
+
+// savePairedClientsLocked requires s.clientMu to be held by the caller.
+func (s *Service) savePairedClientsLocked(clients []PairedClient) {
+	if clients == nil {
+		clients = []PairedClient{}
+	}
+	data, _ := json.Marshal(clients)
+	_ = s.store.SetKV("__internal_paired_clients", string(data))
+}
+
+// clientSyncEnabled reports whether client sync is enabled (default true).
+func (s *Service) clientSyncEnabled() bool {
+	raw, _, _ := s.store.GetKV("__internal_client_enabled")
+	return raw != "false"
+}
+
+// clientIPFromReq extracts the client IP from RemoteAddr (X-Forwarded-For is
+// untrusted and deliberately ignored).
+func clientIPFromReq(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// HandleClients serves GET /api/jbox/clients.
+func (s *Service) HandleClients(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"clients": s.loadPairedClients()})
+}
+
+// HandleClientDelete serves DELETE /api/jbox/clients/{id}.
+func (s *Service) HandleClientDelete(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	s.clientMu.Lock()
+	clients := s.loadPairedClientsLocked()
+	out := make([]PairedClient, 0, len(clients))
+	for _, c := range clients {
+		if c.DeviceID != id {
+			out = append(out, c)
+		}
+	}
+	s.savePairedClientsLocked(out)
+	s.clientMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// HandleClientConfig serves /api/jbox/client-config*.
+func (s *Service) HandleClientConfig(w http.ResponseWriter, r *http.Request) {
+	token, code := s.ensureClientTokenAndCode(strings.HasSuffix(r.URL.Path, "/rotate"))
 	enRaw, _, _ := s.store.GetKV("__internal_client_enabled")
 	enabled := enRaw != "false"
 	if strings.HasSuffix(r.URL.Path, "/enabled") && r.Method == http.MethodPatch {
@@ -1139,13 +1269,7 @@ func (s *Service) HandleClientConfig(w http.ResponseWriter, r *http.Request) {
 		_ = s.store.SetKV("__internal_client_enabled", strconv.FormatBool(enabled))
 	}
 
-	routerID, _, _ := s.store.GetKV("__internal_router_id")
-	if routerID == "" {
-		buf := make([]byte, 8)
-		_, _ = rand.Read(buf)
-		routerID = hex.EncodeToString(buf)
-		_ = s.store.SetKV("__internal_router_id", routerID)
-	}
+	routerID := s.ensureRouterID()
 	hostname, _ := os.Hostname()
 	if hostname == "" {
 		hostname = "jbox"
@@ -1166,6 +1290,10 @@ func (s *Service) HandleClientConfig(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	pairLink := ""
+	if len(lanAddrs) > 0 {
+		pairLink = fmt.Sprintf("jbox://pair?host=%s&port=%d&routerId=%s", lanAddrs[0], port, routerID)
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"enabled":      enabled,
@@ -1174,6 +1302,143 @@ func (s *Service) HandleClientConfig(w http.ResponseWriter, r *http.Request) {
 		"routerName":   hostname,
 		"panelPort":    port,
 		"lanAddresses": lanAddrs,
+		"pairingCode":  code,
+		"pairLink":     pairLink,
+	})
+}
+
+// HandleClientSyncPair serves POST /api/jbox/client-sync/pair.
+func (s *Service) HandleClientSyncPair(w http.ResponseWriter, r *http.Request) {
+	if !s.clientSyncEnabled() {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "client sync disabled"})
+		return
+	}
+	var req struct {
+		PairingCode string `json:"pairingCode"`
+		DeviceID    string `json:"deviceId"`
+		DeviceName  string `json:"deviceName"`
+		Platform    string `json:"platform"`
+		AppVersion  string `json:"appVersion"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	token, code := s.ensureClientTokenAndCode(false)
+	if subtle.ConstantTimeCompare([]byte(req.PairingCode), []byte(code)) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid pairing code"})
+		return
+	}
+	if req.DeviceID == "" {
+		buf := make([]byte, 16)
+		_, _ = rand.Read(buf)
+		req.DeviceID = hex.EncodeToString(buf)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	ip := clientIPFromReq(r)
+	s.clientMu.Lock()
+	clients := s.loadPairedClientsLocked()
+	found := false
+	for i := range clients {
+		if clients[i].DeviceID == req.DeviceID {
+			clients[i].DeviceName = req.DeviceName
+			clients[i].Platform = req.Platform
+			clients[i].AppVersion = req.AppVersion
+			clients[i].LastIP = ip
+			found = true
+		}
+	}
+	if !found {
+		clients = append(clients, PairedClient{
+			DeviceID:   req.DeviceID,
+			DeviceName: req.DeviceName,
+			Platform:   req.Platform,
+			AppVersion: req.AppVersion,
+			PairedAt:   now,
+			LastSyncAt: now,
+			LastIP:     ip,
+		})
+	}
+	s.savePairedClientsLocked(clients)
+	s.clientMu.Unlock()
+
+	hostname, _ := os.Hostname()
+	if hostname == "" {
+		hostname = "jbox"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"token":         token,
+		"routerId":      s.ensureRouterID(),
+		"routerName":    hostname,
+		"deviceId":      req.DeviceID,
+		"schemaVersion": 1,
+	})
+}
+
+// HandleClientSyncBundle serves GET /api/jbox/client-sync/bundle.
+func (s *Service) HandleClientSyncBundle(w http.ResponseWriter, r *http.Request) {
+	if !s.clientSyncEnabled() {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "client sync disabled"})
+		return
+	}
+	token, _, _ := s.store.GetKV("__internal_client_token")
+	given := ""
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		given = strings.TrimPrefix(auth, "Bearer ")
+	}
+	if given == "" {
+		given = r.URL.Query().Get("token")
+	}
+	if token == "" || subtle.ConstantTimeCompare([]byte(given), []byte(token)) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid client token"})
+		return
+	}
+	if devID := r.URL.Query().Get("deviceId"); devID != "" {
+		s.clientMu.Lock()
+		clients := s.loadPairedClientsLocked()
+		now := time.Now().UTC().Format(time.RFC3339)
+		ip := clientIPFromReq(r)
+		for i := range clients {
+			if clients[i].DeviceID == devID {
+				clients[i].LastSyncAt = now
+				clients[i].LastIP = ip
+			}
+		}
+		s.savePairedClientsLocked(clients)
+		s.clientMu.Unlock()
+	}
+
+	profile := engine.DefaultProfile()
+	if s.ProfileProvider != nil {
+		profile = s.ProfileProvider()
+	}
+	profile.ControllerSec = "" // never leak panel/controller credentials to clients
+	subs, _ := s.store.ListSubscriptions()
+	if subs == nil {
+		subs = []storage.Subscription{}
+	}
+	nodes, _ := s.store.ListNodes(false)
+	if nodes == nil {
+		nodes = []storage.Node{}
+	}
+	groups, _ := s.store.ListGroups()
+	if groups == nil {
+		groups = []storage.Group{}
+	}
+	hostname, _ := os.Hostname()
+	if hostname == "" {
+		hostname = "jbox"
+	}
+	writeJSON(w, http.StatusOK, ClientSyncBundle{
+		SchemaVersion: 1,
+		ExportedAt:    time.Now().UTC().Format(time.RFC3339),
+		RouterID:      s.ensureRouterID(),
+		RouterName:    hostname,
+		Profile:       profile,
+		Subscriptions: subs,
+		Nodes:         nodes,
+		Groups:        groups,
 	})
 }
 

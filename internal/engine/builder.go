@@ -13,6 +13,9 @@ import (
 	"jbox/internal/storage"
 )
 
+// DNSModeSystem is the DirectDNS sentinel meaning "use the OS resolver".
+const DNSModeSystem = "system"
+
 // ProfileDNS defines the nested DNS settings expected by the frontend Routing/DNS pages.
 type ProfileDNS struct {
 	Direct         string `json:"direct"`
@@ -1133,6 +1136,26 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 			},
 		}
 	}
+	mhNameserver := []string{p.DirectDNS}
+	mhDirectNameserver := []string{}
+	if p.DirectDNS == DNSModeSystem {
+		// OS resolver handles direct lookups; proxied lookups keep the proxy DNS.
+		mhNameserver = []string{p.ProxyDNS}
+		mhDirectNameserver = []string{DNSModeSystem}
+	}
+	mhDNS := map[string]any{
+		"enable":        true,
+		"enhanced-mode": "fake-ip",
+		"nameserver":    mhNameserver,
+		"fallback":      mhFallbackDNS,
+		"fallback-filter": map[string]any{
+			"geoip": false,
+		},
+	}
+	if len(mhDirectNameserver) > 0 {
+		mhDNS["direct-nameserver"] = mhDirectNameserver
+	}
+
 	cfg := map[string]any{
 		"mixed-port":          p.MixedPort,
 		"allow-lan":           true,
@@ -1149,15 +1172,7 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 			"auto-detect-interface": true,
 		},
 		"sniffer": mhSniffer,
-		"dns": map[string]any{
-			"enable":        true,
-			"enhanced-mode": "fake-ip",
-			"nameserver":    []string{p.DirectDNS},
-			"fallback":      mhFallbackDNS,
-			"fallback-filter": map[string]any{
-				"geoip": false,
-			},
-		},
+		"dns":      mhDNS,
 		"proxies":        proxies,
 		"proxy-groups":   proxyGroups,
 		"rule-providers": mhRuleProviders,
@@ -1381,6 +1396,11 @@ func buildSingBoxDNSServer(tag, addr, detour string) map[string]any {
 	srv := map[string]any{"tag": tag}
 	if detour != "" {
 		srv["detour"] = detour
+	}
+	if addr == DNSModeSystem {
+		// "system" means resolve through the OS resolver.
+		srv["type"] = "local"
+		return srv
 	}
 	switch {
 	case strings.HasPrefix(addr, "https://"):
