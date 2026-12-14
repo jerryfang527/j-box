@@ -10,6 +10,8 @@ import type {
   Connection,
   ConnectionsResponse,
   DelayResult,
+  DNSSettings,
+  DirectDnsMode,
   Preferences,
   ProxiesResponse,
   ProxyInfo,
@@ -250,7 +252,10 @@ export function normalizePrefs(raw: unknown): Preferences {
     theme: (theme === 'dark' || theme === 'light' ? theme : 'system') as Preferences['theme'],
     language: asString(pick(p, ['language']), 'zh-CN'),
     pauseWifiSsids: asStringArray(pick(p, ['pauseWifiSsids', 'pauseWiFiSsids'], [])),
-    directDnsMode: (directDns === 'router' ? 'router' : 'system') as Preferences['directDnsMode'],
+    directDnsMode: (directDns === 'router' || directDns === 'custom' ? directDns : 'system') as Preferences['directDnsMode'],
+    directDns: asString(pick(p, ['directDns'])) || undefined,
+    proxyDns: asString(pick(p, ['proxyDns'])) || undefined,
+    fakeIp: p.fakeIp === undefined || p.fakeIp === null ? undefined : asBool(p.fakeIp),
     singBoxPath: asString(pick(p, ['singBoxPath'])),
     mihomoPath: asString(pick(p, ['mihomoPath'])),
   }
@@ -264,6 +269,38 @@ export async function getPrefs(): Promise<Preferences> {
 export async function updatePrefs(prefs: Preferences): Promise<Preferences> {
   const raw = await put<unknown>('/prefs', prefs)
   return normalizePrefs(raw)
+}
+
+// --- DNS settings ---
+
+/** Normalise a raw /api/dns payload into a fully populated DNSSettings. */
+export function normalizeDNS(raw: unknown): DNSSettings {
+  const d = asRecord(raw)
+  const mode = asString(pick(d, ['directDnsMode']), 'system')
+  return {
+    enabled: asBool(pick(d, ['enabled']), true),
+    directDnsMode: (mode === 'router' || mode === 'custom' ? mode : 'system') as DirectDnsMode,
+    directDns: asString(pick(d, ['directDns'])),
+    proxyDns: asString(pick(d, ['proxyDns'])),
+    defaultNameservers: asStringArray(pick(d, ['defaultNameservers'], [])),
+    proxyServerNameservers: asStringArray(pick(d, ['proxyServerNameservers'], [])),
+    fakeIp: asBool(pick(d, ['fakeIp']), false),
+    routerDirectDns: asString(pick(d, ['routerDirectDns'])),
+    routerProxyDns: asString(pick(d, ['routerProxyDns'])),
+  }
+}
+
+export function getDNS(): Promise<DNSSettings> {
+  return get<unknown>('/dns').then(normalizeDNS)
+}
+
+export function updateDNS(payload: {
+  directDnsMode: DirectDnsMode
+  directDns: string
+  proxyDns: string
+  fakeIp: boolean
+}): Promise<DNSSettings> {
+  return put<unknown>('/dns', payload).then(normalizeDNS)
 }
 
 // --- proxies ---

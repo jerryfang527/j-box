@@ -971,6 +971,42 @@ select {
   color: var(--text-faint);
 }
 
+/* Standalone clickable delay badge (click tests the node without selecting it). */
+button.delay-btn {
+  border: none;
+  font-family: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: filter 0.14s var(--ease), transform 0.14s var(--ease),
+    box-shadow 0.14s var(--ease);
+}
+
+button.delay-btn:hover:not(:disabled) {
+  filter: brightness(1.12);
+  transform: translateY(-1px);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
+}
+
+button.delay-btn:active:not(:disabled) {
+  transform: translateY(0);
+  filter: brightness(0.95);
+}
+
+button.delay-btn:disabled {
+  cursor: default;
+}
+
+/* Node cards rendered as div (non-selector groups are not selectable,
+   but their delay badge stays clickable). */
+.node.no-select {
+  cursor: default;
+}
+
+.node.no-select:hover {
+  border-color: var(--border);
+  background: var(--surface-solid);
+}
+
 /* ================= connections ================= */
 
 .tabs {
@@ -1169,6 +1205,8 @@ select {
 }
 
 .mode-select {
+  width: auto;
+  flex-shrink: 0;
   height: 26px;
   padding: 0 8px;
   border-radius: 7px;

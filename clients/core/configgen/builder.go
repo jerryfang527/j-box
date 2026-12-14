@@ -35,6 +35,15 @@ const (
 	DefaultTunStack       = "system"
 )
 
+// Nameserver sets patched into every generated mihomo client config:
+// DefaultNameservers bootstraps DoH hostnames, ProxyServerNameservers
+// resolves proxy server domains (airport endpoints). Exposed so the
+// controller can report the effective values to the UI.
+var (
+	DefaultNameservers     = []string{"223.5.5.5", "119.29.29.29"}
+	ProxyServerNameservers = []string{"system", "223.5.5.5", "119.29.29.29"}
+)
+
 // BuildOptions overrides bundle-derived settings when generating a config.
 type BuildOptions struct {
 	Kernel           string
@@ -43,7 +52,11 @@ type BuildOptions struct {
 	ControllerAddr   string
 	ControllerSecret string
 	DirectDNSMode    string
-	RulesetDir       string
+	// Optional per-client DNS overrides (empty/nil = keep the bundle value).
+	DirectDNS string
+	ProxyDNS  string
+	FakeIP    *bool
+	RulesetDir string
 }
 
 // BuildClientConfig renders bundle with opts and returns the suggested file
@@ -70,8 +83,16 @@ func BuildClientConfig(bundle *collector.ClientSyncBundle, opts BuildOptions) (f
 	if prof.TunEnable && prof.TunStack == "" {
 		prof.TunStack = DefaultTunStack
 	}
-	if opts.DirectDNSMode == engine.DNSModeSystem {
+	if opts.DirectDNS != "" {
+		prof.DirectDNS = strings.TrimSpace(opts.DirectDNS)
+	} else if opts.DirectDNSMode == engine.DNSModeSystem {
 		prof.DirectDNS = engine.DNSModeSystem
+	}
+	if opts.ProxyDNS != "" {
+		prof.ProxyDNS = strings.TrimSpace(opts.ProxyDNS)
+	}
+	if opts.FakeIP != nil {
+		prof.DNS.FakeIP = *opts.FakeIP
 	}
 
 	switch opts.Kernel {
@@ -297,8 +318,8 @@ func patchMihomoClientConfig(raw, rulesetDir string) string {
 	// *.459292.xyz) and DoH bootstraps through direct/system DNS instead of
 	// blocked overseas DoH servers.
 	if dnsCfg, ok := cfg["dns"].(map[string]any); ok {
-		dnsCfg["default-nameserver"] = []string{"223.5.5.5", "119.29.29.29"}
-		dnsCfg["proxy-server-nameserver"] = []string{"system", "223.5.5.5", "119.29.29.29"}
+		dnsCfg["default-nameserver"] = append([]string{}, DefaultNameservers...)
+		dnsCfg["proxy-server-nameserver"] = append([]string{}, ProxyServerNameservers...)
 	}
 	if rulesetDir == "" {
 		b, err := yaml.Marshal(cfg)

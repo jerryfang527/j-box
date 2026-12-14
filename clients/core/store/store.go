@@ -56,8 +56,13 @@ type Preferences struct {
 	Language         string   `json:"language"` // default "zh-CN"
 	PauseWiFiSSIDs   []string `json:"pauseWifiSsids"`
 	DirectDNSMode    string   `json:"directDnsMode"` // default "system"
-	SingBoxPath      string   `json:"singBoxPath"`
-	MihomoPath       string   `json:"mihomoPath"`
+	// Optional per-client DNS overrides (empty/nil = follow the router's
+	// profile settings).
+	DirectDNS string `json:"directDns,omitempty"` // "system" | "223.5.5.5" | DoH URL | ...
+	ProxyDNS  string `json:"proxyDns,omitempty"`  // "https://dns.google/dns-query" | "tcp://1.1.1.1" | ...
+	FakeIP    *bool  `json:"fakeIp,omitempty"`
+	SingBoxPath string `json:"singBoxPath"`
+	MihomoPath  string `json:"mihomoPath"`
 }
 
 // Store is a JSON-file backed client store. It is safe for concurrent use.

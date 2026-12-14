@@ -372,22 +372,18 @@ onBeforeUnmount(() => {
             </div>
 
             <div v-if="expanded.has(group.name)" class="node-grid">
-              <button
+              <div
                 v-for="nodeName in group.all ?? []"
                 :key="nodeName"
                 class="node"
-                :class="{ on: group.now === nodeName }"
-                type="button"
-                :disabled="
-                  selecting === `${group.name}::${nodeName}` ||
-                  !isSelector(group)
-                "
+                :class="{ on: group.now === nodeName, 'no-select': !isSelector(group) }"
+                role="button"
                 :title="
                   isSelector(group)
                     ? `将「${group.name}」切换到 ${nodeName}`
                     : `${modeLabel(group.type)}策略不支持手动切换节点`
                 "
-                @click="select(group.name, nodeName)"
+                @click="isSelector(group) && select(group.name, nodeName)"
               >
                 <span class="node-name">{{ nodeName }}</span>
                 <span
@@ -396,10 +392,18 @@ onBeforeUnmount(() => {
                   style="padding: 0 5px"
                   >··</span
                 >
-                <span v-else class="delay" :class="delayClass(delayOf(nodeName))">
+                <button
+                  v-else
+                  type="button"
+                  class="delay-btn delay"
+                  :class="delayClass(delayOf(nodeName))"
+                  title="点击测试该节点延迟"
+                  :disabled="selecting === `${group.name}::${nodeName}`"
+                  @click.stop="testNode(nodeName)"
+                >
                   {{ delayText(delayOf(nodeName)) }}
-                </span>
-              </button>
+                </button>
+              </div>
             </div>
           </div>
         </template>
@@ -462,22 +466,18 @@ onBeforeUnmount(() => {
             </div>
 
             <div v-if="expanded.has(group.name)" class="node-grid">
-              <button
+              <div
                 v-for="nodeName in group.all ?? []"
                 :key="nodeName"
                 class="node"
-                :class="{ on: group.now === nodeName }"
-                type="button"
-                :disabled="
-                  selecting === `${group.name}::${nodeName}` ||
-                  !isSelector(group)
-                "
+                :class="{ on: group.now === nodeName, 'no-select': !isSelector(group) }"
+                role="button"
                 :title="
                   isSelector(group)
                     ? `将「${group.name}」切换到 ${nodeName}`
                     : `${modeLabel(group.type)}策略不支持手动切换节点`
                 "
-                @click="select(group.name, nodeName)"
+                @click="isSelector(group) && select(group.name, nodeName)"
               >
                 <span class="node-name">{{ nodeName }}</span>
                 <span
@@ -486,10 +486,18 @@ onBeforeUnmount(() => {
                   style="padding: 0 5px"
                   >··</span
                 >
-                <span v-else class="delay" :class="delayClass(delayOf(nodeName))">
+                <button
+                  v-else
+                  type="button"
+                  class="delay-btn delay"
+                  :class="delayClass(delayOf(nodeName))"
+                  title="点击测试该节点延迟"
+                  :disabled="selecting === `${group.name}::${nodeName}`"
+                  @click.stop="testNode(nodeName)"
+                >
                   {{ delayText(delayOf(nodeName)) }}
-                </span>
-              </button>
+                </button>
+              </div>
             </div>
           </div>
         </template>
@@ -514,11 +522,12 @@ onBeforeUnmount(() => {
             <span class="hint">{{ looseNodes.length }} 个节点</span>
           </div>
           <div v-if="expanded.has('__loose__')" class="node-grid">
-            <button
+            <div
               v-for="node in looseNodes"
               :key="node.name"
-              class="node"
-              type="button"
+              class="node no-select"
+              role="button"
+              title="点击测试该节点延迟"
               @click="testNode(node.name, false)"
             >
               <span class="node-name">{{ node.name }}</span>
@@ -528,10 +537,17 @@ onBeforeUnmount(() => {
                 style="padding: 0 5px"
                 >··</span
               >
-              <span v-else class="delay" :class="delayClass(delayOf(node.name))">
+              <button
+                v-else
+                type="button"
+                class="delay-btn delay"
+                :class="delayClass(delayOf(node.name))"
+                title="点击测试该节点延迟"
+                @click.stop="testNode(node.name)"
+              >
                 {{ delayText(delayOf(node.name)) }}
-              </span>
-            </button>
+              </button>
+            </div>
           </div>
         </div>
       </div>

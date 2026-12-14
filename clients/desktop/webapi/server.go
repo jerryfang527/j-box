@@ -95,6 +95,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/proxies/delay", s.handleProxyDelay)
 	mux.HandleFunc("PUT /api/groups/mode", s.handleUpdateGroupMode)
 
+	mux.HandleFunc("GET /api/dns", s.handleGetDNS)
+	mux.HandleFunc("PUT /api/dns", s.handlePutDNS)
+
 	mux.HandleFunc("GET /api/connections", s.handleGetConnections)
 	mux.HandleFunc("DELETE /api/connections", s.handleCloseAllConnections)
 	mux.HandleFunc("DELETE /api/connections/{id}", s.handleCloseConnection)
@@ -360,6 +363,36 @@ func (s *Server) handlePutPrefs(w http.ResponseWriter, r *http.Request) {
 	}
 	prefs.ControllerSecret = ""
 	writeJSON(w, http.StatusOK, map[string]any{"prefs": prefs})
+}
+
+// --- DNS settings ---
+
+func (s *Server) handleGetDNS(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.ctrl.DNSSettings())
+}
+
+// updateDNSRequest is the payload of PUT /api/dns.
+type updateDNSRequest struct {
+	DirectDNSMode string `json:"directDnsMode"`
+	DirectDNS     string `json:"directDns"`
+	ProxyDNS      string `json:"proxyDns"`
+	FakeIP        bool   `json:"fakeIp"`
+}
+
+func (s *Server) handlePutDNS(w http.ResponseWriter, r *http.Request) {
+	var req updateDNSRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if err := s.ctrl.UpdateDNSSettings(r.Context(), req.DirectDNSMode, req.DirectDNS, req.ProxyDNS, req.FakeIP); err != nil {
+		code := http.StatusInternalServerError
+		if strings.Contains(err.Error(), "unsupported direct dns mode") {
+			code = http.StatusBadRequest
+		}
+		writeJSON(w, code, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.ctrl.DNSSettings())
 }
 
 // --- Clash API passthroughs ---

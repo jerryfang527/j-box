@@ -144,6 +144,9 @@ func (c *Controller) connectLocked(ctx context.Context) error {
 		ControllerAddr:   prefs.ControllerAddr,
 		ControllerSecret: prefs.ControllerSecret,
 		DirectDNSMode:    prefs.DirectDNSMode,
+		DirectDNS:        prefs.DirectDNS,
+		ProxyDNS:         prefs.ProxyDNS,
+		FakeIP:           prefs.FakeIP,
 		RulesetDir:       c.rulesetDir,
 	})
 	if err != nil {
@@ -329,6 +332,70 @@ func (c *Controller) UpdateGroupMode(ctx context.Context, groupName, mode string
 		return c.connectLocked(context.Background())
 	}
 	return nil
+}
+
+// DNSSettings is the JSON-serialisable DNS state shown by the UI: what the
+// client is configured to resolve with, what the paired router's profile
+// says, and the nameserver sets patched into generated mihomo configs.
+type DNSSettings struct {
+	Enabled                bool     `json:"enabled"` // the client DNS engine is always on
+	DirectDNSMode          string   `json:"directDnsMode"`
+	DirectDNS              string   `json:"directDns"` // per-client override, "" = follow the router
+	ProxyDNS               string   `json:"proxyDns"`  // per-client override, "" = follow the router
+	DefaultNameservers     []string `json:"defaultNameservers"`
+	ProxyServerNameservers []string `json:"proxyServerNameservers"`
+	FakeIP                 bool     `json:"fakeIp"`
+	RouterDirectDNS        string   `json:"routerDirectDns"`
+	RouterProxyDNS         string   `json:"routerProxyDns"`
+}
+
+// DNSSettings returns the effective DNS state of the client.
+func (c *Controller) DNSSettings() DNSSettings {
+	prefs := c.st.GetPrefs()
+	out := DNSSettings{
+		Enabled:                true,
+		DirectDNSMode:          prefs.DirectDNSMode,
+		DirectDNS:              prefs.DirectDNS,
+		ProxyDNS:               prefs.ProxyDNS,
+		DefaultNameservers:     append([]string{}, configgen.DefaultNameservers...),
+		ProxyServerNameservers: append([]string{}, configgen.ProxyServerNameservers...),
+		FakeIP:                 prefs.FakeIP != nil && *prefs.FakeIP,
+	}
+	if profile, ok := c.st.ActiveProfile(); ok && profile.Bundle != nil {
+		out.RouterDirectDNS = profile.Bundle.Profile.DirectDNS
+		out.RouterProxyDNS = profile.Bundle.Profile.ProxyDNS
+	}
+	return out
+}
+
+// UpdateDNSSettings validates and persists the per-client DNS overrides.
+// When the kernel is running, the config is regenerated and the kernel
+// hot-restarts so the change takes effect immediately.
+func (c *Controller) UpdateDNSSettings(_ context.Context, directDNSMode, directDNS, proxyDNS string, fakeIP bool) error {
+	directDNSMode = strings.TrimSpace(directDNSMode)
+	switch directDNSMode {
+	case "system", "router", "custom":
+	default:
+		return fmt.Errorf("controller: unsupported direct dns mode %q (want system, router or custom)", directDNSMode)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	prefs := c.st.GetPrefs()
+	prefs.DirectDNSMode = directDNSMode
+	prefs.DirectDNS = strings.TrimSpace(directDNS)
+	prefs.ProxyDNS = strings.TrimSpace(proxyDNS)
+	prefs.FakeIP = &fakeIP
+	if err := c.st.SavePrefs(prefs); err != nil {
+		return fmt.Errorf("controller: save prefs: %w", err)
+	}
+	if !c.connected {
+		return nil
+	}
+	// Hot-reload the kernel with a fresh background context so a cancelled
+	// request cannot leave the kernel half-restarted.
+	return c.connectLocked(context.Background())
 }
 
 // PairAndSync pairs this device with a J-Box server, downloads the config

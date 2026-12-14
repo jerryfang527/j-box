@@ -4,17 +4,19 @@ import AppIcon from '@/components/AppIcon.vue'
 import HomeView from '@/views/HomeView.vue'
 import ProxiesView from '@/views/ProxiesView.vue'
 import ConnectionsView from '@/views/ConnectionsView.vue'
+import DNSView from '@/views/DNSView.vue'
 import SettingsView from '@/views/SettingsView.vue'
 import { isConnected, isPaused, prefs, pushToast, refreshPrefs, refreshStatus, status, useToasts } from '@/stores/app'
 import { getPrefs, updatePrefs } from '@/api/client'
 import type { Preferences } from '@/api/types'
 
-type ViewId = 'home' | 'proxies' | 'connections' | 'settings'
+type ViewId = 'home' | 'proxies' | 'connections' | 'dns' | 'settings'
 
 const views: { id: ViewId; label: string; icon: string }[] = [
   { id: 'home', label: '首页', icon: 'home' },
   { id: 'proxies', label: '代理 · 策略', icon: 'proxy' },
   { id: 'connections', label: '连接 · 路由', icon: 'connection' },
+  { id: 'dns', label: 'DNS', icon: 'globe' },
   { id: 'settings', label: '设置', icon: 'settings' },
 ]
 
@@ -134,6 +136,7 @@ onBeforeUnmount(() => {
       <HomeView v-if="current === 'home'" @navigate="onNavigate" />
       <ProxiesView v-else-if="current === 'proxies'" @navigate="onNavigate" />
       <ConnectionsView v-else-if="current === 'connections'" @navigate="onNavigate" />
+      <DNSView v-else-if="current === 'dns'" @navigate="onNavigate" />
       <SettingsView v-else @navigate="onNavigate" />
     </main>
 

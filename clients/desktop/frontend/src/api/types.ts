@@ -9,7 +9,7 @@
 export type Kernel = 'sing-box' | 'mihomo'
 export type ProxyMode = 'sysproxy' | 'tun'
 export type ThemeMode = 'system' | 'dark' | 'light'
-export type DirectDnsMode = 'system' | 'router'
+export type DirectDnsMode = 'system' | 'router' | 'custom'
 export type ClientState = 'disconnected' | 'connected' | 'paused'
 
 /** Snapshot returned by GET /api/status. */
@@ -55,8 +55,30 @@ export interface Preferences {
   language: string
   pauseWifiSsids: string[]
   directDnsMode: DirectDnsMode
+  /** Optional per-client DNS overrides (omitted = follow the router). */
+  directDns?: string
+  proxyDns?: string
+  fakeIp?: boolean
   singBoxPath: string
   mihomoPath: string
+}
+
+/** DNS state returned by GET /api/dns. */
+export interface DNSSettings {
+  /** The client DNS engine is always enabled. */
+  enabled: boolean
+  directDnsMode: DirectDnsMode
+  /** Per-client direct DNS override, '' = follow the router. */
+  directDns: string
+  /** Per-client proxy DNS override, '' = follow the router. */
+  proxyDns: string
+  /** DoH bootstrap nameservers patched into generated configs. */
+  defaultNameservers: string[]
+  /** Proxy-server-domain resolvers (system / 223.5.5.5 / 119.29.29.29). */
+  proxyServerNameservers: string[]
+  fakeIp: boolean
+  routerDirectDns: string
+  routerProxyDns: string
 }
 
 /** One proxy or proxy group as reported by the Clash API. */
