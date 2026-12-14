@@ -96,6 +96,29 @@ jobs:
 
           Remove-Item -Recurse -Force $tmp
 
+      - name: Bundle offline GeoSite & GeoIP rulesets (.srs & .mrs)
+        shell: pwsh
+        run: |
+          $rsDir = "dist/jbox-windows-${{ steps.ver.outputs.version }}-amd64/bin/rulesets"
+          New-Item -ItemType Directory -Force -Path $rsDir | Out-Null
+          $geosites = @(
+            "cn","google-gemini","youtube","telegram","google","category-ai-!cn",
+            "openspeedtest","tiktok","tiktok@!cn","netflix","github","microsoft",
+            "apple","steam","sony","gfw"
+          )
+          $geoips = @(
+            "cn","private","telegram","netflix","cloudflare","facebook",
+            "cloudfront","fastly","google","tor","twitter"
+          )
+          foreach ($g in $geosites) {
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/$g.srs" -OutFile "$rsDir/geosite-$g.srs"
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/$g.mrs" -OutFile "$rsDir/geosite-$g.mrs"
+          }
+          foreach ($g in $geoips) {
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/$g.srs" -OutFile "$rsDir/geoip-$g.srs"
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/$g.mrs" -OutFile "$rsDir/geoip-$g.mrs"
+          }
+
       - name: Package portable ZIP & SHA256
         shell: pwsh
         run: |

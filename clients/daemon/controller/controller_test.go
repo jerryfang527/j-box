@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -151,6 +152,14 @@ func (f *fakeServer) setBundle(b []byte) {
 func fakeKernel(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
+	if goruntime.GOOS == "windows" {
+		path := filepath.Join(dir, "fake-kernel.bat")
+		script := "@echo off\r\n:loop\r\nping -n 2 127.0.0.1 >nul\r\ngoto loop\r\n"
+		if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake kernel: %v", err)
+		}
+		return path
+	}
 	path := filepath.Join(dir, "fake-kernel")
 	script := "#!/bin/sh\nwhile true; do sleep 1; done\n"
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
