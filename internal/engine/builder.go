@@ -1139,9 +1139,10 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 	mhNameserver := []string{p.DirectDNS}
 	mhDirectNameserver := []string{}
 	if p.DirectDNS == DNSModeSystem {
-		// OS resolver handles direct lookups; proxied lookups keep the proxy DNS.
-		mhNameserver = []string{p.ProxyDNS}
-		mhDirectNameserver = []string{DNSModeSystem}
+		// Use fast domestic DNS for Mihomo nameserver instead of overseas ProxyDNS
+		// (which fails on domestic direct networks when resolving airport node domains).
+		mhNameserver = []string{"223.5.5.5", "119.29.29.29"}
+		mhDirectNameserver = []string{"223.5.5.5", "119.29.29.29"}
 	}
 	mhDNS := map[string]any{
 		"enable":        true,

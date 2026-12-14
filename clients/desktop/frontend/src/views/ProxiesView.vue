@@ -18,6 +18,7 @@ const testingGroups = ref<Set<string>>(new Set())
 const selecting = ref<string>('')
 
 const DEFAULT_TEST_URL = 'http://www.gstatic.com/generate_204'
+const DIRECT_TEST_URL = 'http://connect.rom.miui.com/generate_204'
 const TEST_TIMEOUT = 5000
 /** Maximum number of simultaneous delay probes per group. */
 const TEST_CONCURRENCY = 6
@@ -34,8 +35,9 @@ const GROUP_TYPES = new Set([
   'Compatible',
 ])
 
-/** Built-in outbounds that must never be delay-tested. */
-const NON_TESTABLE = new Set(['direct', 'block', 'reject', 'DIRECT', 'REJECT'])
+/** Built-in block outbounds that must never be delay-tested. */
+const NON_TESTABLE = new Set(['block', 'reject', 'REJECT'])
+const DIRECT_NAMES = new Set(['direct', 'DIRECT'])
 
 /** Internal/hidden groups that are not user-facing policy groups. */
 function isHiddenGroup(name: string): boolean {
@@ -142,7 +144,8 @@ async function testNode(name: string, quiet = true): Promise<number> {
   if (NON_TESTABLE.has(name)) return 0
   testing.value = new Set(testing.value).add(name)
   try {
-    const res = await api.testDelay(name, DEFAULT_TEST_URL, TEST_TIMEOUT)
+    const testUrl = DIRECT_NAMES.has(name) ? DIRECT_TEST_URL : DEFAULT_TEST_URL
+    const res = await api.testDelay(name, testUrl, TEST_TIMEOUT)
     const delay = res.delay > 0 ? res.delay : -1
     delays.value = { ...delays.value, [name]: delay }
     return delay
