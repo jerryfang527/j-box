@@ -140,7 +140,7 @@ func patchSingBoxClientConfig(raw, rulesetDir string) string {
 		cfg["experimental"] = exp
 	}
 	if _, ok := exp["cache_file"]; !ok {
-		exp["cache_file"] = map[string]any{"enabled": true}
+		exp["cache_file"] = map[string]any{"enabled": true, "path": "sing-box-cache.db"}
 	}
 	if rulesetDir != "" {
 		if route, ok := cfg["route"].(map[string]any); ok {
