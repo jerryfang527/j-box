@@ -1294,6 +1294,12 @@ func (s *Service) HandleClientConfig(w http.ResponseWriter, r *http.Request) {
 	if len(lanAddrs) > 0 {
 		pairLink = fmt.Sprintf("jbox://pair?host=%s&port=%d&routerId=%s", lanAddrs[0], port, routerID)
 	}
+	lastSyncAt := ""
+	for _, c := range s.loadPairedClients() {
+		if c.LastSyncAt > lastSyncAt {
+			lastSyncAt = c.LastSyncAt
+		}
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"enabled":      enabled,
@@ -1302,8 +1308,10 @@ func (s *Service) HandleClientConfig(w http.ResponseWriter, r *http.Request) {
 		"routerName":   hostname,
 		"panelPort":    port,
 		"lanAddresses": lanAddrs,
+		"pairCode":     code,
 		"pairingCode":  code,
 		"pairLink":     pairLink,
+		"lastSyncAt":   lastSyncAt,
 	})
 }
 

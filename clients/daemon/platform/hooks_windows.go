@@ -130,12 +130,12 @@ func (h *windowsHooks) IsAutoStartEnabled(appName string) (bool, error) {
 // notifyProxyChanged tells WinINET (and therefore browsers) that the proxy
 // settings changed.
 func notifyProxyChanged() error {
-	// InternetSetOptionW(0, INTERNET_OPTION_SETTINGS_CHANGED, 0, 0)
-	if _, _, err := procInternetSet.Call(0, internetOptionSettingsChange, 0, 0); err != nil {
+	// InternetSetOptionW returns BOOL: non-zero on success, 0 on failure.
+	// LazyProc.Call always returns a non-nil syscall.Errno(0) on Windows.
+	if r1, _, err := procInternetSet.Call(0, internetOptionSettingsChange, 0, 0); r1 == 0 {
 		return fmt.Errorf("platform: InternetSetOptionW(settings changed): %w", err)
 	}
-	// InternetSetOptionW(0, INTERNET_OPTION_REFRESH, 0, 0)
-	if _, _, err := procInternetSet.Call(0, internetOptionRefresh, 0, 0); err != nil {
+	if r1, _, err := procInternetSet.Call(0, internetOptionRefresh, 0, 0); r1 == 0 {
 		return fmt.Errorf("platform: InternetSetOptionW(refresh): %w", err)
 	}
 	return nil

@@ -109,6 +109,7 @@ func (m *Manager) Start(ctx context.Context, kernel, configPath string) error {
 	}
 
 	cmd := exec.Command(binPath, args...)
+	prepareCommand(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return m.startFailed(fmt.Errorf("runtime: stdout pipe: %w", err), kernel, configPath)
