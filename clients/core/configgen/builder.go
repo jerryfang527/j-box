@@ -3,8 +3,10 @@
 package configgen
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"jbox/internal/collector"
 	"jbox/internal/engine"
@@ -63,8 +65,8 @@ func BuildClientConfig(bundle *collector.ClientSyncBundle, opts BuildOptions) (f
 	if prof.TunEnable && prof.TunStack == "" {
 		prof.TunStack = DefaultTunStack
 	}
-	if opts.DirectDNSMode != "" {
-		prof.DirectDNS = opts.DirectDNSMode
+	if opts.DirectDNSMode == engine.DNSModeSystem {
+		prof.DirectDNS = engine.DNSModeSystem
 	}
 
 	switch opts.Kernel {
@@ -73,14 +75,40 @@ func BuildClientConfig(bundle *collector.ClientSyncBundle, opts BuildOptions) (f
 		if err != nil {
 			return "", "", fmt.Errorf("configgen: build sing-box: %w", err)
 		}
+		out = patchSingBoxClientConfig(out)
 		return "sing-box.json", out, nil
 	case KernelMihomo:
 		out, err := engine.BuildMihomoYAML(prof, bundle.Nodes, bundle.Groups)
 		if err != nil {
 			return "", "", fmt.Errorf("configgen: build mihomo: %w", err)
 		}
+		out = strings.ReplaceAll(out, "https://testingcf.jsdelivr.net/", "https://fastly.jsdelivr.net/")
 		return "mihomo.yaml", out, nil
 	default:
 		return "", "", fmt.Errorf("configgen: unsupported kernel %q", opts.Kernel)
 	}
+}
+
+// patchSingBoxClientConfig switches rule-set URLs away from testingcf.jsdelivr.net
+// (frequently TLS-poisoned on domestic direct links) and enables cache_file so
+// downloaded rule-sets persist across restarts.
+func patchSingBoxClientConfig(raw string) string {
+	raw = strings.ReplaceAll(raw, "https://testingcf.jsdelivr.net/", "https://fastly.jsdelivr.net/")
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return raw
+	}
+	exp, _ := cfg["experimental"].(map[string]any)
+	if exp == nil {
+		exp = map[string]any{}
+		cfg["experimental"] = exp
+	}
+	if _, ok := exp["cache_file"]; !ok {
+		exp["cache_file"] = map[string]any{"enabled": true}
+	}
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return raw
+	}
+	return string(b)
 }

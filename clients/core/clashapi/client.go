@@ -65,7 +65,9 @@ func New(addr, secret string) *Client {
 	return &Client{
 		baseURL: addr,
 		secret:  secret,
-		http:    &http.Client{},
+		http: &http.Client{
+			Transport: &http.Transport{Proxy: nil},
+		},
 	}
 }
 

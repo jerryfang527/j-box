@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 )
@@ -156,7 +157,13 @@ func (m *Manager) Start(ctx context.Context, kernel, configPath string) error {
 			m.state = StateStopped
 		} else {
 			m.state = StateError
-			if err != nil {
+			tail := ""
+			if n := len(m.logs); n > 0 {
+				tail = strings.TrimSpace(m.logs[n-1])
+			}
+			if err != nil && tail != "" {
+				m.lastError = fmt.Sprintf("process exited unexpectedly: %v (%s)", err, tail)
+			} else if err != nil {
 				m.lastError = fmt.Sprintf("process exited unexpectedly: %v", err)
 			} else {
 				m.lastError = "process exited unexpectedly"
