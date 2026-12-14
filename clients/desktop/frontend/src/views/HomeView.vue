@@ -23,7 +23,6 @@ const upRate = ref(0)
 const downRate = ref(0)
 
 let timer: number | undefined
-let lastSample: { up: number; down: number; at: number } | null = null
 
 const kernelOptions = [
   { value: 'sing-box', label: 'Sing-Box' },
@@ -66,20 +65,20 @@ const activeProfileId = computed(
   () => status.value.activeProfileId || prefs.value.activeProfileId,
 )
 
-/** Poll the traffic endpoint once per second and derive a rate. */
+/**
+ * Poll the traffic endpoint once per second.
+ * Clash API /traffic already reports bytes-per-second, so the sample is the
+ * rate itself — no differencing needed.
+ */
 async function pollTraffic(): Promise<void> {
   try {
     const sample = await api.getTraffic()
-    const now = Date.now()
-    if (lastSample && now > lastSample.at) {
-      const seconds = (now - lastSample.at) / 1000
-      upRate.value = Math.max(0, (sample.up - lastSample.up) / seconds)
-      downRate.value = Math.max(0, (sample.down - lastSample.down) / seconds)
-    }
-    lastSample = { up: sample.up, down: sample.down, at: now }
+    upRate.value = Math.max(0, sample.up)
+    downRate.value = Math.max(0, sample.down)
   } catch {
-    // The core may be restarting; drop the sample so the next one re-bases.
-    lastSample = null
+    // The core may be restarting; report zero until the next sample lands.
+    upRate.value = 0
+    downRate.value = 0
   }
 }
 
@@ -90,7 +89,6 @@ async function tick(): Promise<void> {
   } else {
     upRate.value = 0
     downRate.value = 0
-    lastSample = null
   }
 }
 

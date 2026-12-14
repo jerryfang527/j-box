@@ -48,15 +48,21 @@ export function formatRelative(iso: string): string {
   return `${day} 天前`
 }
 
-/** Delay badge class: green < 150ms, yellow < 400ms, red on timeout. */
-export function delayClass(delay: number): string {
-  if (!Number.isFinite(delay) || delay <= 0) return 'none'
+/**
+ * Delay badge class.
+ * undefined or 0 -> not measured yet; negative -> timeout/measurement failure.
+ */
+export function delayClass(delay: number | undefined): string {
+  if (delay === undefined || delay === 0) return 'none'
+  if (delay < 0) return 'bad'
   if (delay < 150) return 'good'
   if (delay < 400) return 'mid'
   return 'bad'
 }
 
-export function delayText(delay: number): string {
-  if (!Number.isFinite(delay) || delay <= 0) return '超时'
+/** Delay label: '—' when never measured, '超时' when the probe failed. */
+export function delayText(delay: number | undefined): string {
+  if (delay === undefined || delay === 0) return '—'
+  if (delay < 0) return '超时'
   return `${delay}ms`
 }

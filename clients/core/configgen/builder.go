@@ -94,15 +94,25 @@ func BuildClientConfig(bundle *collector.ClientSyncBundle, opts BuildOptions) (f
 	}
 }
 
+// Prefixes of the router-only AI probe scaffolding that must never leak
+// into a client bundle: 16 dedicated inbounds plus 16 hidden selectors.
+const (
+	aiProbeInboundPrefix  = "ai-probe-in-"
+	aiProbeMihomoPrefix   = "ai-probe-"
+	aiProbeOutboundPrefix = "__AI_PROBE_"
+)
+
 // patchSingBoxClientConfig switches bundled rule-sets to local offline .srs files
 // (eliminating startup CDN hangs), rewrites remaining remote URLs away from
-// testingcf.jsdelivr.net, and enables cache_file persistence.
+// testingcf.jsdelivr.net, enables cache_file persistence, and strips the
+// router-only AI probe inbounds/outbounds/rules.
 func patchSingBoxClientConfig(raw, rulesetDir string) string {
 	raw = strings.ReplaceAll(raw, "https://testingcf.jsdelivr.net/", "https://fastly.jsdelivr.net/")
 	var cfg map[string]any
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return raw
 	}
+	stripSingBoxAIProbe(cfg)
 	exp, _ := cfg["experimental"].(map[string]any)
 	if exp == nil {
 		exp = map[string]any{}
@@ -143,20 +153,160 @@ func patchSingBoxClientConfig(raw, rulesetDir string) string {
 	return string(b)
 }
 
+// isAIProbeName reports whether a tag/name belongs to the router-only AI
+// probe scaffolding. Mihomo names its listeners "ai-probe-<n>" while
+// sing-box uses "ai-probe-in-<n>"; the broader prefix covers both.
+func isAIProbeName(s string) bool {
+	return strings.HasPrefix(s, aiProbeInboundPrefix) || strings.HasPrefix(s, aiProbeMihomoPrefix)
+}
+
+// isAIProbeOutboundName reports whether a tag/name is a hidden AI probe
+// selector ("__AI_PROBE_<n>__").
+func isAIProbeOutboundName(s string) bool {
+	return strings.HasPrefix(s, aiProbeOutboundPrefix)
+}
+
+// stripSingBoxAIProbe removes the 16 ai-probe inbounds, their hidden
+// __AI_PROBE_ outbounds and every routing rule bound to them.
+func stripSingBoxAIProbe(cfg map[string]any) {
+	if list, ok := cfg["inbounds"].([]any); ok {
+		kept := make([]any, 0, len(list))
+		for _, raw := range list {
+			ib, ok := raw.(map[string]any)
+			if ok {
+				tag, _ := ib["tag"].(string)
+				if isAIProbeName(tag) {
+					continue
+				}
+			}
+			kept = append(kept, raw)
+		}
+		cfg["inbounds"] = kept
+	}
+	if list, ok := cfg["outbounds"].([]any); ok {
+		kept := make([]any, 0, len(list))
+		for _, raw := range list {
+			ob, ok := raw.(map[string]any)
+			if ok {
+				tag, _ := ob["tag"].(string)
+				if isAIProbeOutboundName(tag) {
+					continue
+				}
+			}
+			kept = append(kept, raw)
+		}
+		cfg["outbounds"] = kept
+	}
+	route, ok := cfg["route"].(map[string]any)
+	if !ok {
+		return
+	}
+	rules, ok := route["rules"].([]any)
+	if !ok {
+		return
+	}
+	kept := make([]any, 0, len(rules))
+	for _, raw := range rules {
+		rule, ok := raw.(map[string]any)
+		if ok && ruleReferencesAIProbe(rule) {
+			continue
+		}
+		kept = append(kept, raw)
+	}
+	route["rules"] = kept
+}
+
+// ruleReferencesAIProbe reports whether a sing-box route rule binds to any
+// ai-probe inbound. The "inbound" field may be a string or a list of strings.
+func ruleReferencesAIProbe(rule map[string]any) bool {
+	switch v := rule["inbound"].(type) {
+	case string:
+		return isAIProbeName(v)
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok && isAIProbeName(s) {
+				return true
+			}
+		}
+	case []string:
+		for _, s := range v {
+			if isAIProbeName(s) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// stripMihomoAIProbe removes the 16 ai-probe listeners, their hidden
+// __AI_PROBE_ proxy-groups and every rule line referencing them.
+func stripMihomoAIProbe(cfg map[string]any) {
+	if list, ok := cfg["listeners"].([]any); ok {
+		kept := make([]any, 0, len(list))
+		for _, raw := range list {
+			l, ok := raw.(map[string]any)
+			if ok {
+				name, _ := l["name"].(string)
+				if isAIProbeName(name) {
+					continue
+				}
+			}
+			kept = append(kept, raw)
+		}
+		cfg["listeners"] = kept
+	}
+	if list, ok := cfg["proxy-groups"].([]any); ok {
+		kept := make([]any, 0, len(list))
+		for _, raw := range list {
+			g, ok := raw.(map[string]any)
+			if ok {
+				name, _ := g["name"].(string)
+				if isAIProbeOutboundName(name) {
+					continue
+				}
+			}
+			kept = append(kept, raw)
+		}
+		cfg["proxy-groups"] = kept
+	}
+	if list, ok := cfg["rules"].([]any); ok {
+		kept := make([]any, 0, len(list))
+		for _, raw := range list {
+			line, ok := raw.(string)
+			if ok && (strings.Contains(line, aiProbeOutboundPrefix) || strings.Contains(line, aiProbeInboundPrefix)) {
+				continue
+			}
+			kept = append(kept, raw)
+		}
+		cfg["rules"] = kept
+	}
+}
+
 // patchMihomoClientConfig switches bundled rule-providers to local offline .mrs
-// files so Mihomo starts instantly without waiting on external CDNs.
+// files so Mihomo starts instantly without waiting on external CDNs. It also
+// strips the router-only AI probe listeners/groups/rules, and does so even
+// when no ruleset directory is supplied.
 func patchMihomoClientConfig(raw, rulesetDir string) string {
 	raw = strings.ReplaceAll(raw, "https://testingcf.jsdelivr.net/", "https://fastly.jsdelivr.net/")
-	if rulesetDir == "" {
-		return raw
-	}
 	var cfg map[string]any
 	if err := yaml.Unmarshal([]byte(raw), &cfg); err != nil {
 		return raw
 	}
+	stripMihomoAIProbe(cfg)
+	if rulesetDir == "" {
+		b, err := yaml.Marshal(cfg)
+		if err != nil {
+			return raw
+		}
+		return string(b)
+	}
 	rps, ok := cfg["rule-providers"].(map[string]any)
 	if !ok {
-		return raw
+		b, err := yaml.Marshal(cfg)
+		if err != nil {
+			return raw
+		}
+		return string(b)
 	}
 	changed := false
 	for tag, item := range rps {
@@ -174,7 +324,11 @@ func patchMihomoClientConfig(raw, rulesetDir string) string {
 		}
 	}
 	if !changed {
-		return raw
+		b, err := yaml.Marshal(cfg)
+		if err != nil {
+			return raw
+		}
+		return string(b)
 	}
 	b, err := yaml.Marshal(cfg)
 	if err != nil {
