@@ -108,8 +108,14 @@ const looseNodes = computed(() =>
     .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')),
 )
 
-/** The current delay for a node: a fresh measurement wins over history. */
-function delayOf(name: string): number {
+/**
+ * The current delay for a node or group: a fresh measurement wins over history,
+ * and nested groups recursively inherit the delay of their active `now` target
+ * (e.g. Youtube -> 所有 vps -> vps | 香港-02 -> 171ms).
+ */
+function delayOf(name: string, seen = new Set<string>()): number {
+  if (!name || seen.has(name)) return 0
+  seen.add(name)
   if (name in delays.value) return delays.value[name]
   const node = proxies.value[name]
   const history = node?.history
@@ -117,6 +123,9 @@ function delayOf(name: string): number {
     const last = history[history.length - 1].delay
     if (last < 0) return -1
     if (last > 0) return last
+  }
+  if (node && isGroup(node) && node.now && node.now !== name) {
+    return delayOf(node.now, seen)
   }
   return 0
 }

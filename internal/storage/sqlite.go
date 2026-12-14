@@ -78,7 +78,7 @@ type Group struct {
 	BusinessPreference bool           `json:"businessPreference,omitempty"`
 	Members            []string       `json:"members"`
 	Outbounds          []string       `json:"outbounds,omitempty"`
-	Raw                map[string]any `json:"-"`
+	Raw                map[string]any `json:"raw,omitempty"`
 }
 
 // ContentFilter represents a Surge/Clash/AdBlock rewrite or filter rule list.

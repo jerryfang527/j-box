@@ -293,6 +293,13 @@ func patchMihomoClientConfig(raw, rulesetDir string) string {
 		return raw
 	}
 	stripMihomoAIProbe(cfg)
+	// Ensure Mihomo resolves proxy server hostnames (e.g. airport domains like
+	// *.459292.xyz) and DoH bootstraps through direct/system DNS instead of
+	// blocked overseas DoH servers.
+	if dnsCfg, ok := cfg["dns"].(map[string]any); ok {
+		dnsCfg["default-nameserver"] = []string{"223.5.5.5", "119.29.29.29"}
+		dnsCfg["proxy-server-nameserver"] = []string{"system", "223.5.5.5", "119.29.29.29"}
+	}
 	if rulesetDir == "" {
 		b, err := yaml.Marshal(cfg)
 		if err != nil {
