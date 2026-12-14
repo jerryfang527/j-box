@@ -57,7 +57,4 @@ Filename: "{app}\jbox-desktop.exe"; Description: "立即运行 J-Box"; Flags: no
 
 [UninstallRun]
 ; Kill any running J-Box processes first so files are not locked during removal.
-RunOnceId: "KillJBoxProcesses"
-Filename: "{sys}\taskkill.exe"
-Parameters: "/F /IM jbox-desktop.exe /IM sing-box.exe /IM mihomo.exe"
-Flags: runhidden
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM jbox-desktop.exe /IM sing-box.exe /IM mihomo.exe"; Flags: runhidden; RunOnceId: "KillJBoxProcesses"
