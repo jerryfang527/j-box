@@ -1,0 +1,160 @@
+package io.jbox.client.core
+
+import android.content.Context
+import android.os.Build
+import io.jbox.client.BuildConfig
+import jboxmobile.Core
+import jboxmobile.Jboxmobile
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+/**
+ * Thread-safe singleton bridge over gomobile-compiled jboxmobile.Core.
+ * Also extracts bundled offline .srs / .mrs rulesets from APK assets on first launch.
+ */
+object JBoxCoreBridge {
+    @Volatile
+    private var core: Core? = null
+    private val lock = Any()
+
+    fun ensureInitialized(context: Context): Core {
+        core?.let { return it }
+        synchronized(lock) {
+            core?.let { return it }
+            val appCtx = context.applicationContext
+            val dataDir = File(appCtx.filesDir, "jbox_data").apply { mkdirs() }
+            val rulesetDir = File(appCtx.filesDir, "rulesets").apply { mkdirs() }
+            extractRulesetsIfNeeded(appCtx, rulesetDir)
+            val created = Jboxmobile.newCore(dataDir.absolutePath, rulesetDir.absolutePath)
+            core = created
+            return created
+        }
+    }
+
+    private fun extractRulesetsIfNeeded(context: Context, targetDir: File) {
+        val assetFiles = runCatching { context.assets.list("rulesets") }.getOrNull() ?: return
+        for (name in assetFiles) {
+            val outFile = File(targetDir, name)
+            if (outFile.exists() && outFile.length() > 0) continue
+            runCatching {
+                context.assets.open("rulesets/$name").use { input ->
+                    outFile.outputStream().use { output -> input.copyTo(output) }
+                }
+            }
+        }
+    }
+
+    suspend fun listProfiles(context: Context): List<ProfileSummary> = withContext(Dispatchers.IO) {
+        val raw = ensureInitialized(context).listProfilesJSON()
+        parseProfileList(raw)
+    }
+
+    suspend fun getPrefs(context: Context): ClientPrefs = withContext(Dispatchers.IO) {
+        val raw = ensureInitialized(context).getPrefsJSON()
+        parsePrefs(raw)
+    }
+
+    suspend fun updatePrefs(context: Context, patch: Map<String, Any?>): ClientPrefs = withContext(Dispatchers.IO) {
+        val obj = JSONObject()
+        for ((k, v) in patch) {
+            when (v) {
+                is List<*> -> obj.put(k, JSONArray(v))
+                null -> obj.put(k, JSONObject.NULL)
+                else -> obj.put(k, v)
+            }
+        }
+        val raw = ensureInitialized(context).updatePrefsJSON(obj.toString())
+        parsePrefs(raw)
+    }
+
+    suspend fun pair(context: Context, serverLink: String, pairingCode: String): ProfileSummary =
+        withContext(Dispatchers.IO) {
+            val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifEmpty { "Android" }
+            val raw = ensureInitialized(context).pair(
+                serverLink.trim(),
+                pairingCode.trim(),
+                deviceName,
+                BuildConfig.VERSION_NAME
+            )
+            parseProfile(JSONObject(raw))
+        }
+
+    suspend fun importOfflineBackup(context: Context, rawJson: String, name: String): ProfileSummary =
+        withContext(Dispatchers.IO) {
+            val raw = ensureInitialized(context).importOfflineBackup(rawJson, name.trim())
+            parseProfile(JSONObject(raw))
+        }
+
+    suspend fun syncProfile(context: Context, profileId: String): ProfileSummary =
+        withContext(Dispatchers.IO) {
+            val raw = ensureInitialized(context).syncProfile(profileId)
+            parseProfile(JSONObject(raw))
+        }
+
+    suspend fun selectProfile(context: Context, profileId: String) = withContext(Dispatchers.IO) {
+        ensureInitialized(context).selectProfile(profileId)
+    }
+
+    suspend fun deleteProfile(context: Context, profileId: String) = withContext(Dispatchers.IO) {
+        ensureInitialized(context).deleteProfile(profileId)
+    }
+
+    suspend fun buildRuntimeConfig(context: Context, kernel: String): RuntimeConfigResult =
+        withContext(Dispatchers.IO) {
+            val workDir = File(context.applicationContext.filesDir, "runtime").apply { mkdirs() }
+            val raw = ensureInitialized(context).buildRuntimeConfig(kernel, workDir.absolutePath)
+            val o = JSONObject(raw)
+            RuntimeConfigResult(
+                configPath = o.getString("configPath"),
+                kernel = o.getString("kernel"),
+                mixedPort = o.optInt("mixedPort", 7890),
+                controllerAddr = o.optString("controllerAddr", "127.0.0.1:19090"),
+                controllerSecret = o.optString("controllerSecret", ""),
+                profileId = o.optString("profileId", ""),
+                profileName = o.optString("profileName", "")
+            )
+        }
+
+    private fun parseProfileList(raw: String): List<ProfileSummary> {
+        val arr = JSONArray(raw)
+        return (0 until arr.length()).map { parseProfile(arr.getJSONObject(it)) }
+    }
+
+    private fun parseProfile(o: JSONObject): ProfileSummary = ProfileSummary(
+        id = o.optString("id"),
+        name = o.optString("name"),
+        serverUrl = o.optString("serverUrl"),
+        routerId = o.optString("routerId"),
+        routerName = o.optString("routerName"),
+        lastSyncAt = o.optString("lastSyncAt"),
+        syncError = o.optString("syncError"),
+        nodeCount = o.optInt("nodeCount", 0),
+        groupCount = o.optInt("groupCount", 0),
+        isOffline = o.optBoolean("isOffline", false),
+        isActive = o.optBoolean("isActive", false)
+    )
+
+    private fun parsePrefs(raw: String): ClientPrefs {
+        val o = JSONObject(raw)
+        val ssids = mutableListOf<String>()
+        o.optJSONArray("pauseWifiSsids")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val s = arr.optString(i).trim()
+                if (s.isNotEmpty()) ssids.add(s)
+            }
+        }
+        return ClientPrefs(
+            activeProfileId = o.optString("activeProfileId", ""),
+            kernel = o.optString("kernel", ClientPrefs.KERNEL_SING_BOX),
+            mixedPort = o.optInt("mixedPort", 7890),
+            controllerAddr = o.optString("controllerAddr", "127.0.0.1:19090"),
+            controllerSecret = o.optString("controllerSecret", ""),
+            directDns = o.optString("directDns", ""),
+            proxyDns = o.optString("proxyDns", ""),
+            pauseWifiSsids = ssids
+        )
+    }
+}

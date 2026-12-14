@@ -1,0 +1,2 @@
+-keep class jboxmobile.** { *; }
+-keep class hev.htproxy.** { *; }

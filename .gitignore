@@ -17,3 +17,13 @@ clients/desktop/frontend/node_modules/
 clients/desktop/dist/*.html
 clients/desktop/dist/assets/
 !clients/desktop/dist/.keep
+
+# Android client build artifacts & downloaded native kernels/rulesets
+clients/android/.gradle/
+clients/android/build/
+clients/android/app/build/
+clients/android/local.properties
+clients/android/app/libs/*.aar
+clients/android/app/libs/*.jar
+clients/android/app/src/main/jniLibs/
+clients/android/app/src/main/assets/rulesets/
