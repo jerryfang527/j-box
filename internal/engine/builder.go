@@ -207,17 +207,26 @@ func strField(m map[string]any, key string) string {
 }
 
 func strSliceField(m map[string]any, key string) []string {
-	arr, ok := m[key].([]any)
-	if !ok {
+	switch arr := m[key].(type) {
+	case []string:
+		out := make([]string, 0, len(arr))
+		for _, s := range arr {
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(arr))
+		for _, it := range arr {
+			if s, ok := it.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
 		return nil
 	}
-	out := make([]string, 0, len(arr))
-	for _, it := range arr {
-		if s, ok := it.(string); ok && s != "" {
-			out = append(out, s)
-		}
-	}
-	return out
 }
 
 func filterMembers(candidates []string, valid map[string]bool, fallback []string) []string {
@@ -488,7 +497,7 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 		})
 	}
 	seenSB := map[string]bool{"proxy": true, "auto": true, "direct": true, "block": true}
-	enabledSB := map[string]bool{"direct": true, "block": true, "auto": true}
+	enabledSB := map[string]bool{"direct": true, "block": true, "auto": true, "proxy": true}
 	sbChoices := []string{"direct"}
 	for _, g := range groups {
 		seenSB[g.Name] = true
@@ -510,6 +519,13 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 	if len(sbChoices) == 1 {
 		sbChoices = append(sbChoices, "auto", "block")
 	}
+	defaultProxySB := "auto"
+	for _, c := range sbChoices {
+		if c != "direct" && c != "block" {
+			defaultProxySB = c
+			break
+		}
+	}
 	for _, pol := range p.Routing.Policies {
 		pm, ok := pol.(map[string]any)
 		if !ok {
@@ -524,11 +540,26 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 		}
 		seenSB[name] = true
 		obs := append([]string{}, sbChoices...)
-		if defOut, _ := pm["outbound"].(string); defOut != "" && defOut != name {
-			if defOut == "直连" {
+		defOut := strings.TrimSpace(strField(pm, "outbound"))
+		if defOut == "" {
+			defOut = strings.TrimSpace(strField(pm, "group"))
+		}
+		if defOut == "" {
+			defOut = strings.TrimSpace(strField(pm, "target"))
+		}
+		if defOut != "" && defOut != name {
+			switch strings.ToUpper(defOut) {
+			case "DIRECT", "直连":
 				defOut = "direct"
-			} else if defOut == "拒绝" {
+			case "REJECT", "BLOCK", "拒绝":
 				defOut = "block"
+			case "PROXY":
+				defOut = "proxy"
+			case "AUTO":
+				defOut = "auto"
+			}
+			if !enabledSB[defOut] {
+				defOut = defaultProxySB
 			}
 			if enabledSB[defOut] {
 				reordered := []string{defOut}
@@ -540,11 +571,15 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 				obs = reordered
 			}
 		}
-		allOutbounds = append(allOutbounds, map[string]any{
+		sbSel := map[string]any{
 			"type":      "selector",
 			"tag":       name,
 			"outbounds": obs,
-		})
+		}
+		if len(obs) > 0 {
+			sbSel["default"] = obs[0]
+		}
+		allOutbounds = append(allOutbounds, sbSel)
 	}
 	sbFallbackName := strings.TrimSpace(p.Routing.FallbackName)
 	if sbFallbackName == "" {
@@ -557,7 +592,7 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 		if strings.EqualFold(p.Routing.Rules.Final, "direct") || p.Routing.Rules.Final == "直连" || strings.EqualFold(p.Rules.Final, "direct") {
 			defOut = "direct"
 		} else if !enabledSB[defOut] {
-			defOut = "auto"
+			defOut = defaultProxySB
 		}
 		if enabledSB[defOut] {
 			reordered := []string{defOut}
@@ -568,11 +603,15 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 			}
 			fbObs = reordered
 		}
-		allOutbounds = append(allOutbounds, map[string]any{
+		fbSel := map[string]any{
 			"type":      "selector",
 			"tag":       sbFallbackName,
 			"outbounds": fbObs,
-		})
+		}
+		if len(fbObs) > 0 {
+			fbSel["default"] = fbObs[0]
+		}
+		allOutbounds = append(allOutbounds, fbSel)
 	}
 	for i := 0; i < 16; i++ {
 		allOutbounds = append(allOutbounds, map[string]any{
@@ -990,7 +1029,7 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 	}
 	// Emit policy selector groups pointing to enabled outbound groups so 代理 -> 策略 shows 策略穿透
 	seenGroup := map[string]bool{"PROXY": true, "AUTO": true}
-	enabledGroup := map[string]bool{"DIRECT": true, "REJECT": true, "AUTO": true}
+	enabledGroup := map[string]bool{"DIRECT": true, "REJECT": true, "AUTO": true, "PROXY": true}
 	policyChoices := []string{"DIRECT"}
 	for _, g := range groups {
 		seenGroup[g.Name] = true
@@ -1012,6 +1051,13 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 	if len(policyChoices) == 1 {
 		policyChoices = append(policyChoices, "AUTO", "REJECT")
 	}
+	defaultProxyMH := "AUTO"
+	for _, c := range policyChoices {
+		if c != "DIRECT" && c != "REJECT" {
+			defaultProxyMH = c
+			break
+		}
+	}
 	for _, pol := range p.Routing.Policies {
 		pm, ok := pol.(map[string]any)
 		if !ok {
@@ -1026,11 +1072,26 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 		}
 		seenGroup[name] = true
 		obs := append([]string{}, policyChoices...)
-		if defOut, _ := pm["outbound"].(string); defOut != "" && defOut != name {
-			if defOut == "直连" {
+		defOut := strings.TrimSpace(strField(pm, "outbound"))
+		if defOut == "" {
+			defOut = strings.TrimSpace(strField(pm, "group"))
+		}
+		if defOut == "" {
+			defOut = strings.TrimSpace(strField(pm, "target"))
+		}
+		if defOut != "" && defOut != name {
+			switch strings.ToUpper(defOut) {
+			case "DIRECT", "直连":
 				defOut = "DIRECT"
-			} else if defOut == "拒绝" {
+			case "REJECT", "BLOCK", "拒绝":
 				defOut = "REJECT"
+			case "PROXY":
+				defOut = "PROXY"
+			case "AUTO":
+				defOut = "AUTO"
+			}
+			if !enabledGroup[defOut] {
+				defOut = defaultProxyMH
 			}
 			if enabledGroup[defOut] {
 				reordered := []string{defOut}
@@ -1059,7 +1120,7 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 		if strings.EqualFold(p.Routing.Rules.Final, "direct") || p.Routing.Rules.Final == "直连" || strings.EqualFold(p.Rules.Final, "direct") {
 			defOut = "DIRECT"
 		} else if !enabledGroup[defOut] {
-			defOut = "AUTO"
+			defOut = defaultProxyMH
 		}
 		if enabledGroup[defOut] {
 			reordered := []string{defOut}

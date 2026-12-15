@@ -6,12 +6,21 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"gopkg.in/yaml.v3"
 )
 
 func TestMobileCoreOfflineImportAndDualKernelBuild(t *testing.T) {
 	dataDir := t.TempDir()
 	rulesetDir := t.TempDir()
-	workDir := t.TempDir()
+	workDir := filepath.Join(dataDir, "runtime")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Seed stale kernel selector caches to verify ImportOfflineBackup clears them.
+	staleSB := filepath.Join(workDir, "sing-box-cache.db")
+	staleMH := filepath.Join(workDir, "cache.db")
+	_ = os.WriteFile(staleSB, []byte("stale"), 0o600)
+	_ = os.WriteFile(staleMH, []byte("stale"), 0o600)
 
 	// Create a dummy offline ruleset to verify local ruleset rewriting.
 	if err := os.WriteFile(filepath.Join(rulesetDir, "geosite-cn.srs"), []byte("srs"), 0o644); err != nil {
@@ -40,20 +49,47 @@ func TestMobileCoreOfflineImportAndDualKernelBuild(t *testing.T) {
 				"uuid": "11111111-1111-1111-1111-111111111111",
 				"tls": true,
 				"sni": "hk.example.com"
+			},
+			{
+				"id": "n2",
+				"name": "US-01",
+				"protocol": "vless",
+				"server": "us.example.com",
+				"port": 443,
+				"uuid": "22222222-2222-2222-2222-222222222222",
+				"tls": true,
+				"sni": "us.example.com"
 			}
 		],
-		"groups": []
+		"groups": [
+			{"id": "g1", "name": "香港组", "type": "select", "enabled": true, "nodes": ["HK-01"]},
+			{"id": "g2", "name": "美国组", "type": "select", "enabled": true, "nodes": ["US-01"]}
+		],
+		"profile": {
+			"routing": {
+				"policies": [
+					{"name": "Youtube", "enabled": true, "outbound": "美国组", "rulesets": ["geosite-youtube"]},
+					{"name": "AI", "enabled": true, "outbound": "香港组", "rulesets": ["geosite-openai"]}
+				]
+			}
+		}
 	}`
 
 	summaryStr, err := core.ImportOfflineBackup(backupJSON, "测试备份")
 	if err != nil {
 		t.Fatalf("ImportOfflineBackup: %v", err)
 	}
+	if _, err := os.Stat(staleSB); !os.IsNotExist(err) {
+		t.Errorf("expected stale sing-box-cache.db to be cleared on import")
+	}
+	if _, err := os.Stat(staleMH); !os.IsNotExist(err) {
+		t.Errorf("expected stale cache.db to be cleared on import")
+	}
 	var summary ProfileSummary
 	if err := json.Unmarshal([]byte(summaryStr), &summary); err != nil {
 		t.Fatalf("unmarshal summary: %v", err)
 	}
-	if summary.Name != "测试备份" || summary.NodeCount != 1 || !summary.IsOffline || !summary.IsActive {
+	if summary.Name != "测试备份" || summary.NodeCount != 2 || summary.GroupCount != 2 || !summary.IsOffline || !summary.IsActive {
 		t.Fatalf("unexpected summary: %+v", summary)
 	}
 
@@ -74,9 +110,47 @@ func TestMobileCoreOfflineImportAndDualKernelBuild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"sing-box-cache.db", `"quic"`, "googleapis.cn", "custom.test"} {
+	for _, want := range []string{"sing-box-cache.db", `"quic"`, "googleapis.cn", "custom.test", "geosite-youtube", "geosite-openai"} {
 		if !strings.Contains(string(sbData), want) {
 			t.Errorf("expected %q in generated sing-box.json", want)
+		}
+	}
+
+	// Verify Sing-Box rule order (sniff + hijack-dns FIRST) and policy selector defaults.
+	var sbCfg map[string]any
+	if err := json.Unmarshal(sbData, &sbCfg); err != nil {
+		t.Fatalf("parse sing-box.json: %v", err)
+	}
+	sbRoute := sbCfg["route"].(map[string]any)
+	sbRules := sbRoute["rules"].([]any)
+	if len(sbRules) < 3 {
+		t.Fatalf("expected >= 3 sing-box route rules, got %d", len(sbRules))
+	}
+	if act, _ := sbRules[0].(map[string]any)["action"].(string); act != "sniff" {
+		t.Errorf("expected rule[0] action=sniff, got %v", sbRules[0])
+	}
+	if act, _ := sbRules[1].(map[string]any)["action"].(string); act != "hijack-dns" {
+		t.Errorf("expected rule[1] action=hijack-dns, got %v", sbRules[1])
+	}
+	sbOuts := sbCfg["outbounds"].([]any)
+	wantPolicyDefaults := map[string]string{"Youtube": "美国组", "AI": "香港组"}
+	for polName, wantDef := range wantPolicyDefaults {
+		found := false
+		for _, item := range sbOuts {
+			ob, _ := item.(map[string]any)
+			if ob["tag"] == polName {
+				found = true
+				if def, _ := ob["default"].(string); def != wantDef {
+					t.Errorf("sing-box policy %q default=%q, want %q", polName, def, wantDef)
+				}
+				obs, _ := ob["outbounds"].([]any)
+				if len(obs) == 0 || obs[0] != wantDef {
+					t.Errorf("sing-box policy %q outbounds[0]=%v, want %q", polName, obs, wantDef)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("sing-box policy selector %q not found", polName)
 		}
 	}
 
@@ -96,9 +170,30 @@ func TestMobileCoreOfflineImportAndDualKernelBuild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"mixed-port", "DST-PORT,443", "googleapis.cn", "DOMAIN-SUFFIX,custom.test,DIRECT"} {
+	for _, want := range []string{"mixed-port", "DST-PORT,443", "googleapis.cn", "DOMAIN-SUFFIX,custom.test,DIRECT", "RULE-SET,geosite-youtube,Youtube", "RULE-SET,geosite-openai,AI"} {
 		if !strings.Contains(string(mhData), want) {
 			t.Errorf("expected %q in generated mihomo.yaml", want)
+		}
+	}
+	var mhCfg map[string]any
+	if err := yaml.Unmarshal(mhData, &mhCfg); err != nil {
+		t.Fatalf("parse mihomo.yaml: %v", err)
+	}
+	mhGroups := mhCfg["proxy-groups"].([]any)
+	for polName, wantDef := range wantPolicyDefaults {
+		found := false
+		for _, item := range mhGroups {
+			gm, _ := item.(map[string]any)
+			if gm["name"] == polName {
+				found = true
+				proxies, _ := gm["proxies"].([]any)
+				if len(proxies) == 0 || proxies[0] != wantDef {
+					t.Errorf("mihomo policy %q proxies[0]=%v, want %q", polName, proxies, wantDef)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("mihomo policy group %q not found", polName)
 		}
 	}
 

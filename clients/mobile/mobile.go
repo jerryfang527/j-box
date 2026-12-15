@@ -227,6 +227,7 @@ func (c *Core) Pair(rawLink, pairingCode, deviceName, appVersion string) (string
 	if err := c.st.SavePrefs(prefs); err != nil {
 		return "", err
 	}
+	c.clearKernelCaches()
 
 	b, err := json.Marshal(summarizeProfile(prof, prefs.ActiveProfileID))
 	if err != nil {
@@ -271,6 +272,7 @@ func (c *Core) ImportOfflineBackup(rawJSON, name string) (string, error) {
 	if err := c.st.SavePrefs(prefs); err != nil {
 		return "", err
 	}
+	c.clearKernelCaches()
 
 	b, err := json.Marshal(summarizeProfile(prof, prefs.ActiveProfileID))
 	if err != nil {
@@ -313,6 +315,7 @@ func (c *Core) SyncProfile(profileID string) (string, error) {
 	if err := c.st.UpsertProfile(prof); err != nil {
 		return "", err
 	}
+	c.clearKernelCaches()
 	prefs := c.st.GetPrefs()
 	b, err := json.Marshal(summarizeProfile(prof, prefs.ActiveProfileID))
 	if err != nil {
@@ -330,7 +333,11 @@ func (c *Core) SelectProfile(profileID string) error {
 	}
 	prefs := c.st.GetPrefs()
 	prefs.ActiveProfileID = profileID
-	return c.st.SavePrefs(prefs)
+	if err := c.st.SavePrefs(prefs); err != nil {
+		return err
+	}
+	c.clearKernelCaches()
+	return nil
 }
 
 // DeleteProfile deletes a profile by ID and updates ActiveProfileID if needed.
@@ -500,17 +507,28 @@ func patchSingBoxForAndroid(raw, workDir string, opts AndroidRuntimeOptions) str
 		if proxyTag == "" {
 			proxyTag = "PROXY"
 		}
-		var prepend []any
+		googleTag := proxyTag
+		if outs, ok := cfg["outbounds"].([]any); ok {
+			for _, item := range outs {
+				if ob, ok := item.(map[string]any); ok {
+					if tag, _ := ob["tag"].(string); tag == "Google" {
+						googleTag = "Google"
+						break
+					}
+				}
+			}
+		}
+		var inject []any
 		if opts.BlockQuic {
-			prepend = append(prepend, map[string]any{
+			inject = append(inject, map[string]any{
 				"protocol": "quic",
 				"action":   "reject",
 			})
 		}
 		if opts.GoogleCnRewrite {
-			prepend = append(prepend, map[string]any{
+			inject = append(inject, map[string]any{
 				"domain_suffix": []string{"googleapis.cn", "google.cn", "xn--ngstr-lra8j.com"},
-				"outbound":      proxyTag,
+				"outbound":      googleTag,
 			})
 		}
 		for _, r := range opts.CustomRules {
@@ -539,11 +557,30 @@ func patchSingBoxForAndroid(raw, workDir string, opts AndroidRuntimeOptions) str
 			default:
 				ruleObj["outbound"] = proxyTag
 			}
-			prepend = append(prepend, ruleObj)
+			inject = append(inject, ruleObj)
 		}
-		if len(prepend) > 0 {
+		if len(inject) > 0 {
 			existing, _ := route["rules"].([]any)
-			route["rules"] = append(prepend, existing...)
+			// Keep leading sniff and hijack-dns rules at the very top so protocol/SNI
+			// sniffing runs BEFORE QUIC rejection, Google CN, and custom domain rules.
+			splitIdx := 0
+			for splitIdx < len(existing) {
+				rm, ok := existing[splitIdx].(map[string]any)
+				if !ok {
+					break
+				}
+				act, _ := rm["action"].(string)
+				if act == "sniff" || act == "hijack-dns" {
+					splitIdx++
+					continue
+				}
+				break
+			}
+			merged := make([]any, 0, len(existing)+len(inject))
+			merged = append(merged, existing[:splitIdx]...)
+			merged = append(merged, inject...)
+			merged = append(merged, existing[splitIdx:]...)
+			route["rules"] = merged
 		}
 	}
 
@@ -563,12 +600,24 @@ func patchMihomoForAndroid(raw string, opts AndroidRuntimeOptions) string {
 	}
 
 	proxyTag := "PROXY"
+	googleTag := ""
 	if groups, ok := cfg["proxy-groups"].([]any); ok && len(groups) > 0 {
 		if first, ok := groups[0].(map[string]any); ok {
 			if name, ok := first["name"].(string); ok && strings.TrimSpace(name) != "" {
 				proxyTag = strings.TrimSpace(name)
 			}
 		}
+		for _, g := range groups {
+			if gm, ok := g.(map[string]any); ok {
+				if name, _ := gm["name"].(string); name == "Google" {
+					googleTag = "Google"
+					break
+				}
+			}
+		}
+	}
+	if googleTag == "" {
+		googleTag = proxyTag
 	}
 
 	var prepend []any
@@ -577,9 +626,9 @@ func patchMihomoForAndroid(raw string, opts AndroidRuntimeOptions) string {
 	}
 	if opts.GoogleCnRewrite {
 		prepend = append(prepend,
-			"DOMAIN-SUFFIX,googleapis.cn,"+proxyTag,
-			"DOMAIN-SUFFIX,google.cn,"+proxyTag,
-			"DOMAIN-SUFFIX,xn--ngstr-lra8j.com,"+proxyTag,
+			"DOMAIN-SUFFIX,googleapis.cn,"+googleTag,
+			"DOMAIN-SUFFIX,google.cn,"+googleTag,
+			"DOMAIN-SUFFIX,xn--ngstr-lra8j.com,"+googleTag,
 		)
 	}
 	for _, r := range opts.CustomRules {
@@ -639,6 +688,16 @@ func summarizeProfile(p store.ServerProfile, activeID string) ProfileSummary {
 		GroupCount: groupCount,
 		IsOffline:  strings.TrimSpace(p.ServerURL) == "",
 		IsActive:   p.ID == activeID,
+	}
+}
+
+// clearKernelCaches removes persisted selector cache databases so newly synced,
+// imported, or switched profile policy defaults take effect immediately instead of
+// being overridden by stale store_selected entries from a previous profile.
+func (c *Core) clearKernelCaches() {
+	runtimeDir := filepath.Join(c.dataDir, "runtime")
+	for _, name := range []string{"sing-box-cache.db", "cache.db"} {
+		_ = os.Remove(filepath.Join(runtimeDir, name))
 	}
 }
 
