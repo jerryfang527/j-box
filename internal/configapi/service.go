@@ -16,6 +16,48 @@ import (
 )
 
 const kvProfileKey = "__internal_profile_json"
+const kvSelectionsKey = "__internal_proxy_selections"
+
+// SaveProxySelection persists a user's manual proxy/policy selection in SQLite
+// and updates the matching policy's outbound in __internal_profile_json so both
+// backup export and client sync carry over the exact chosen routing.
+func (s *Service) SaveProxySelection(group, selected string) {
+	group = strings.TrimSpace(group)
+	selected = strings.TrimSpace(selected)
+	if group == "" || selected == "" || strings.HasPrefix(group, "__") {
+		return
+	}
+	selMap := map[string]string{}
+	if raw, ok, err := s.store.GetKV(kvSelectionsKey); err == nil && ok && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &selMap)
+	}
+	selMap[group] = selected
+	if b, err := json.Marshal(selMap); err == nil {
+		_ = s.store.SetKV(kvSelectionsKey, string(b))
+	}
+	// Also sync policy outbound in profile JSON when group matches a routing policy.
+	pmap := s.getProfileMap()
+	if routing, ok := pmap["routing"].(map[string]any); ok {
+		if pols, ok := routing["policies"].([]any); ok {
+			changed := false
+			for _, item := range pols {
+				pm, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				if name, _ := pm["name"].(string); strings.EqualFold(strings.TrimSpace(name), group) {
+					pm["outbound"] = selected
+					changed = true
+				}
+			}
+			if changed {
+				if b, err := json.Marshal(pmap); err == nil {
+					_ = s.store.SetKV(kvProfileKey, string(b))
+				}
+			}
+		}
+	}
+}
 
 // Service provides HTTP handlers for storage, profile, subscriptions, and groups.
 type Service struct {

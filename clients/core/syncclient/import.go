@@ -27,6 +27,8 @@ type backupEnvelope struct {
 	RouterID      string                 `json:"routerId"`
 	RouterName    string                 `json:"routerName"`
 	Profile       json.RawMessage        `json:"profile"`
+	Storage       map[string]string      `json:"storage"`
+	Selections    map[string]string      `json:"selections"`
 	Subscriptions []storage.Subscription `json:"subscriptions"`
 	Nodes         []storage.Node         `json:"nodes"`
 	Groups        []json.RawMessage      `json:"groups"`
@@ -58,6 +60,23 @@ func ParseOfflineBundle(data []byte) (*collector.ClientSyncBundle, error) {
 	}
 
 	prof := parseProfileWithDefaults(env.Profile)
+	selections := map[string]string{}
+	if rawSel := strings.TrimSpace(env.Storage["__internal_proxy_selections"]); rawSel != "" {
+		_ = json.Unmarshal([]byte(rawSel), &selections)
+	}
+	for k, v := range prof.Selections {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			selections[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	for k, v := range env.Selections {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			selections[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	if len(selections) > 0 {
+		prof.Selections = selections
+	}
 	groups := parseGroups(env.Groups)
 
 	subs := env.Subscriptions
@@ -88,6 +107,7 @@ func ParseOfflineBundle(data []byte) (*collector.ClientSyncBundle, error) {
 		RouterID:      routerID,
 		RouterName:    routerName,
 		Profile:       prof,
+		Selections:    selections,
 		Subscriptions: subs,
 		Nodes:         env.Nodes,
 		Groups:        groups,

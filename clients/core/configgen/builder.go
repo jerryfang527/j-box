@@ -67,6 +67,18 @@ func BuildClientConfig(bundle *collector.ClientSyncBundle, opts BuildOptions) (f
 	}
 
 	prof := bundle.Profile
+	if len(bundle.Selections) > 0 {
+		mergedSel := map[string]string{}
+		for k, v := range prof.Selections {
+			mergedSel[k] = v
+		}
+		for k, v := range bundle.Selections {
+			if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+				mergedSel[strings.TrimSpace(k)] = strings.TrimSpace(v)
+			}
+		}
+		prof.Selections = mergedSel
+	}
 	prof.Kernel = opts.Kernel
 	if opts.MixedPort > 0 {
 		prof.MixedPort = opts.MixedPort

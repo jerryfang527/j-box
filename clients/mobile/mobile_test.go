@@ -42,6 +42,7 @@ func TestMobileCoreOfflineImportAndDualKernelBuild(t *testing.T) {
 		"nodes": [
 			{
 				"id": "n1",
+				"tag": "HK-01",
 				"name": "HK-01",
 				"protocol": "vless",
 				"server": "hk.example.com",
@@ -52,6 +53,7 @@ func TestMobileCoreOfflineImportAndDualKernelBuild(t *testing.T) {
 			},
 			{
 				"id": "n2",
+				"tag": "US-01",
 				"name": "US-01",
 				"protocol": "vless",
 				"server": "us.example.com",
@@ -62,14 +64,19 @@ func TestMobileCoreOfflineImportAndDualKernelBuild(t *testing.T) {
 			}
 		],
 		"groups": [
-			{"id": "g1", "name": "香港组", "type": "select", "enabled": true, "nodes": ["HK-01"]},
-			{"id": "g2", "name": "美国组", "type": "select", "enabled": true, "nodes": ["US-01"]}
+			{"id": "g1", "name": "香港组", "type": "select", "enabled": true, "nodes": ["HK-01", "US-01"]},
+			{"id": "g2", "name": "美国组", "type": "select", "enabled": true, "nodes": ["HK-01", "US-01"]}
 		],
+		"selections": {
+			"Youtube": "美国组",
+			"AI": "香港组",
+			"美国组": "US-01"
+		},
 		"profile": {
 			"routing": {
 				"policies": [
-					{"name": "Youtube", "enabled": true, "outbound": "美国组", "rulesets": ["geosite-youtube"]},
-					{"name": "AI", "enabled": true, "outbound": "香港组", "rulesets": ["geosite-openai"]}
+					{"name": "Youtube", "enabled": true, "outbound": "所有-自动", "rulesets": ["geosite-youtube"]},
+					{"name": "AI", "enabled": true, "outbound": "所有-自动", "rulesets": ["geosite-openai"]}
 				]
 			}
 		}
@@ -136,7 +143,7 @@ func TestMobileCoreOfflineImportAndDualKernelBuild(t *testing.T) {
 		t.Errorf("expected rule[1] action=hijack-dns, got %v", sbRules[1])
 	}
 	sbOuts := sbCfg["outbounds"].([]any)
-	wantPolicyDefaults := map[string]string{"Youtube": "美国组", "AI": "香港组"}
+	wantPolicyDefaults := map[string]string{"Youtube": "美国组", "AI": "香港组", "美国组": "US-01"}
 	for polName, wantDef := range wantPolicyDefaults {
 		found := false
 		for _, item := range sbOuts {

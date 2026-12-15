@@ -43,6 +43,25 @@ func (c *Controller) HandleHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
+	var selectGroup, selectTarget string
+	if r.Method == http.MethodPut {
+		trimmed := strings.TrimPrefix(r.URL.Path, "/api/controller")
+		if strings.HasPrefix(trimmed, "/proxies/") && !strings.HasSuffix(trimmed, "/delay") {
+			rawGroup := strings.TrimPrefix(trimmed, "/proxies/")
+			if gName, err := url.PathUnescape(rawGroup); err == nil && gName != "" && r.Body != nil {
+				if reqBody, err := io.ReadAll(io.LimitReader(r.Body, 64<<10)); err == nil {
+					r.Body = io.NopCloser(bytes.NewReader(reqBody))
+					var payload struct {
+						Name string `json:"name"`
+					}
+					if json.Unmarshal(reqBody, &payload) == nil && payload.Name != "" {
+						selectGroup = gName
+						selectTarget = payload.Name
+					}
+				}
+			}
+		}
+	}
 	rp := httputil.NewSingleHostReverseProxy(u)
 	origDirector := rp.Director
 	rp.Director = func(req *http.Request) {
@@ -57,6 +76,9 @@ func (c *Controller) HandleHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	rp.ModifyResponse = func(resp *http.Response) error {
+		if selectGroup != "" && selectTarget != "" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			go c.cfgSvc.SaveProxySelection(selectGroup, selectTarget)
+		}
 		if resp.StatusCode != http.StatusOK {
 			return nil
 		}

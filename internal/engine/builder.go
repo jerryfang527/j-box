@@ -81,9 +81,10 @@ type Profile struct {
 	Sniffer        *bool          `json:"sniffer"`
 	DNS            ProfileDNS     `json:"dns"`
 	Rules          ProfileRules   `json:"rules"`
-	Routing        ProfileRouting `json:"routing"`
-	Updates        ProfileUpdates `json:"updates"`
-	ChainProxies   []ChainProxy   `json:"chainProxies,omitempty"`
+	Routing        ProfileRouting    `json:"routing"`
+	Updates        ProfileUpdates    `json:"updates"`
+	ChainProxies   []ChainProxy      `json:"chainProxies,omitempty"`
+	Selections     map[string]string `json:"selections,omitempty"`
 }
 
 func parseChainProxyLink(raw string) (proto, server string, port int, user, pass string, useTLS bool, ok bool) {
@@ -227,6 +228,31 @@ func strSliceField(m map[string]any, key string) []string {
 	default:
 		return nil
 	}
+}
+
+func applySelection(obs []string, sel string) []string {
+	sel = strings.TrimSpace(sel)
+	if sel == "" || len(obs) <= 1 {
+		return obs
+	}
+	found := false
+	for _, c := range obs {
+		if c == sel {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return obs
+	}
+	reordered := make([]string, 0, len(obs))
+	reordered = append(reordered, sel)
+	for _, c := range obs {
+		if c != sel {
+			reordered = append(reordered, c)
+		}
+	}
+	return reordered
 }
 
 func filterMembers(candidates []string, valid map[string]bool, fallback []string) []string {
@@ -490,11 +516,18 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 			gType = "urltest"
 		}
 		obs := resolveGroupMembers(g, nodes, nodeTags, sbGroupNames...)
-		allOutbounds = append(allOutbounds, map[string]any{
+		if gType == "selector" && len(p.Selections) > 0 {
+			obs = applySelection(obs, p.Selections[g.Name])
+		}
+		obEntry := map[string]any{
 			"type":      gType,
 			"tag":       g.Name,
 			"outbounds": obs,
-		})
+		}
+		if gType == "selector" && len(obs) > 0 {
+			obEntry["default"] = obs[0]
+		}
+		allOutbounds = append(allOutbounds, obEntry)
 	}
 	seenSB := map[string]bool{"proxy": true, "auto": true, "direct": true, "block": true}
 	enabledSB := map[string]bool{"direct": true, "block": true, "auto": true, "proxy": true}
@@ -540,7 +573,10 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 		}
 		seenSB[name] = true
 		obs := append([]string{}, sbChoices...)
-		defOut := strings.TrimSpace(strField(pm, "outbound"))
+		defOut := strings.TrimSpace(p.Selections[name])
+		if defOut == "" {
+			defOut = strings.TrimSpace(strField(pm, "outbound"))
+		}
 		if defOut == "" {
 			defOut = strings.TrimSpace(strField(pm, "group"))
 		}
@@ -1002,6 +1038,9 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 			gType = "load-balance"
 		}
 		obs := resolveGroupMembers(g, nodes, names, mhGroupNames...)
+		if gType == "select" && len(p.Selections) > 0 {
+			obs = applySelection(obs, p.Selections[g.Name])
+		}
 		grp := map[string]any{
 			"name":    g.Name,
 			"type":    gType,
@@ -1072,7 +1111,10 @@ func BuildMihomoYAML(p Profile, nodes []storage.Node, groups []storage.Group) (s
 		}
 		seenGroup[name] = true
 		obs := append([]string{}, policyChoices...)
-		defOut := strings.TrimSpace(strField(pm, "outbound"))
+		defOut := strings.TrimSpace(p.Selections[name])
+		if defOut == "" {
+			defOut = strings.TrimSpace(strField(pm, "outbound"))
+		}
 		if defOut == "" {
 			defOut = strings.TrimSpace(strField(pm, "group"))
 		}

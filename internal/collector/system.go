@@ -956,12 +956,33 @@ func (s *Service) HandleBackupExport(w http.ResponseWriter, r *http.Request) {
 		rulesets = []storage.Ruleset{}
 	}
 
+	liveSel := s.collectLiveSelections()
+	if len(liveSel) > 0 {
+		if b, err := json.Marshal(liveSel); err == nil {
+			safeKV["__internal_proxy_selections"] = string(b)
+		}
+		if routing, ok := profileObj["routing"].(map[string]any); ok {
+			if pols, ok := routing["policies"].([]any); ok {
+				for _, item := range pols {
+					if pm, ok := item.(map[string]any); ok {
+						if name, _ := pm["name"].(string); name != "" {
+							if chosen := strings.TrimSpace(liveSel[name]); chosen != "" {
+								pm["outbound"] = chosen
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"format":        "jbox-backup",
 		"version":       1,
 		"exportedAt":    time.Now().UTC().Format(time.RFC3339),
 		"profile":       profileObj,
 		"storage":       safeKV,
+		"selections":    liveSel,
 		"subscriptions": subs,
 		"nodes":         nodes,
 		"groups":        rawGroups,
@@ -970,12 +991,59 @@ func (s *Service) HandleBackupExport(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// collectLiveSelections merges persisted __internal_proxy_selections with the
+// currently running kernel's Clash API /proxies selector "now" values.
+func (s *Service) collectLiveSelections() map[string]string {
+	out := map[string]string{}
+	if raw, ok, err := s.store.GetKV("__internal_proxy_selections"); err == nil && ok && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &out)
+	}
+	profile := engine.DefaultProfile()
+	if s.ProfileProvider != nil {
+		profile = s.ProfileProvider()
+	}
+	addr := strings.TrimSpace(profile.ControllerAddr)
+	if addr == "" {
+		addr = "127.0.0.1:9090"
+	}
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/proxies", nil)
+	if err == nil {
+		if profile.ControllerSec != "" {
+			req.Header.Set("Authorization", "Bearer "+profile.ControllerSec)
+		}
+		if resp, err := client.Do(req); err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				var body struct {
+					Proxies map[string]struct {
+						Type string `json:"type"`
+						Now  string `json:"now"`
+					} `json:"proxies"`
+				}
+				if json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&body) == nil {
+					for name, info := range body.Proxies {
+						if strings.HasPrefix(name, "__") || strings.EqualFold(name, "GLOBAL") {
+							continue
+						}
+						if strings.EqualFold(info.Type, "Selector") && strings.TrimSpace(info.Now) != "" {
+							out[name] = strings.TrimSpace(info.Now)
+						}
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
 // HandleBackupImport serves POST /api/jbox/backup/import.
 func (s *Service) HandleBackupImport(w http.ResponseWriter, r *http.Request) {
 	var payload struct {
 		Format        string                  `json:"format"`
 		Profile       map[string]any          `json:"profile"`
 		Storage       map[string]string       `json:"storage"`
+		Selections    map[string]string       `json:"selections"`
 		Subscriptions []storage.Subscription  `json:"subscriptions"`
 		Nodes         []storage.Node          `json:"nodes"`
 		Groups        []map[string]any        `json:"groups"`
@@ -1000,6 +1068,11 @@ func (s *Service) HandleBackupImport(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		_ = s.store.SetKV(k, v)
+	}
+	if len(payload.Selections) > 0 {
+		if b, err := json.Marshal(payload.Selections); err == nil {
+			_ = s.store.SetKV("__internal_proxy_selections", string(b))
+		}
 	}
 
 	subMode := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("subscriptions")))
@@ -1138,6 +1211,7 @@ type ClientSyncBundle struct {
 	RouterID      string                 `json:"routerId"`
 	RouterName    string                 `json:"routerName"`
 	Profile       engine.Profile         `json:"profile"`
+	Selections    map[string]string      `json:"selections,omitempty"`
 	Subscriptions []storage.Subscription `json:"subscriptions"`
 	Nodes         []storage.Node         `json:"nodes"`
 	Groups        []storage.Group        `json:"groups"`
@@ -1422,6 +1496,19 @@ func (s *Service) HandleClientSyncBundle(w http.ResponseWriter, r *http.Request)
 		profile = s.ProfileProvider()
 	}
 	profile.ControllerSec = "" // never leak panel/controller credentials to clients
+	liveSel := s.collectLiveSelections()
+	if len(liveSel) > 0 {
+		profile.Selections = liveSel
+		for _, item := range profile.Routing.Policies {
+			if pm, ok := item.(map[string]any); ok {
+				if name, _ := pm["name"].(string); name != "" {
+					if chosen := strings.TrimSpace(liveSel[name]); chosen != "" {
+						pm["outbound"] = chosen
+					}
+				}
+			}
+		}
+	}
 	subs, _ := s.store.ListSubscriptions()
 	if subs == nil {
 		subs = []storage.Subscription{}
@@ -1444,6 +1531,7 @@ func (s *Service) HandleClientSyncBundle(w http.ResponseWriter, r *http.Request)
 		RouterID:      s.ensureRouterID(),
 		RouterName:    hostname,
 		Profile:       profile,
+		Selections:    liveSel,
 		Subscriptions: subs,
 		Nodes:         nodes,
 		Groups:        groups,
