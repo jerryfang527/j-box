@@ -122,6 +122,9 @@ func TestMobileCoreOfflineImportAndDualKernelBuild(t *testing.T) {
 		t.Fatalf("parse sing-box.json: %v", err)
 	}
 	sbRoute := sbCfg["route"].(map[string]any)
+	if autoDetect, _ := sbRoute["auto_detect_interface"].(bool); autoDetect {
+		t.Errorf("expected route.auto_detect_interface=false on Android, got true")
+	}
 	sbRules := sbRoute["rules"].([]any)
 	if len(sbRules) < 3 {
 		t.Fatalf("expected >= 3 sing-box route rules, got %d", len(sbRules))

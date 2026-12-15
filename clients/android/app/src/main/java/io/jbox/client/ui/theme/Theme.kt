@@ -159,12 +159,12 @@ fun PillSegmentedControl(
                     .clip(CircleShape)
                     .background(if (selected) MaterialTheme.colorScheme.primary else Color.Transparent)
                     .clickable { onSelect(idx) }
-                    .padding(horizontal = if (compact) 14.dp else 10.dp, vertical = if (compact) 7.dp else 9.dp),
+                    .padding(horizontal = if (compact) 11.dp else 10.dp, vertical = if (compact) 6.dp else 9.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = label,
-                    fontSize = if (compact) 14.sp else 14.sp,
+                    fontSize = if (compact) 13.sp else 14.sp,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                     color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1

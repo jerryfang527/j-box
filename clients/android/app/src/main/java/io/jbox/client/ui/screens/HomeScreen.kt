@@ -1,6 +1,7 @@
 package io.jbox.client.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -27,7 +29,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -63,27 +69,29 @@ fun HomeScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f))
-                .padding(horizontal = 18.dp, vertical = 14.dp),
+                .statusBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
-                        .size(30.dp)
+                        .size(28.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(JBoxPalette.Emerald.copy(alpha = 0.2f))
                         .border(1.5.dp, JBoxPalette.Emerald, RoundedCornerShape(8.dp)),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("J", color = JBoxPalette.Emerald, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text("J", color = JBoxPalette.Emerald, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 }
-                Spacer(Modifier.width(10.dp))
+                Spacer(Modifier.width(8.dp))
                 Text(
                     text = "J-Box",
-                    fontSize = 22.sp,
+                    fontSize = 19.sp,
                     fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onBackground
+                    color = MaterialTheme.colorScheme.onBackground,
+                    maxLines = 1
                 )
             }
 
@@ -132,11 +140,28 @@ fun HomeScreen(
                         strokeWidth = 2.5.dp
                     )
                 } else {
-                    Text(
-                        text = "⏻",
-                        fontSize = 30.sp,
-                        color = if (connected) JBoxPalette.Emerald else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    val powerColor = if (connected) JBoxPalette.Emerald else MaterialTheme.colorScheme.onSurfaceVariant
+                    Canvas(modifier = Modifier.size(30.dp)) {
+                        val strokePx = 2.8.dp.toPx()
+                        val pad = strokePx / 2f + 2.dp.toPx()
+                        val arcSize = Size(size.width - pad * 2, size.height - pad * 2)
+                        drawArc(
+                            color = powerColor,
+                            startAngle = -55f,
+                            sweepAngle = 290f,
+                            useCenter = false,
+                            topLeft = Offset(pad, pad),
+                            size = arcSize,
+                            style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                        )
+                        drawLine(
+                            color = powerColor,
+                            start = Offset(size.width / 2f, 2.dp.toPx()),
+                            end = Offset(size.width / 2f, size.height * 0.48f),
+                            strokeWidth = strokePx,
+                            cap = StrokeCap.Round
+                        )
+                    }
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(

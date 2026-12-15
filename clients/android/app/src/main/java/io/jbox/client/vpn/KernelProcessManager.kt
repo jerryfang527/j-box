@@ -29,10 +29,13 @@ object KernelProcessManager {
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
 
+    private val ansiRegex = Regex("\\u001B\\[[0-9;]*[a-zA-Z]")
+
     @Synchronized
     fun appendLog(line: String) {
+        val clean = ansiRegex.replace(line, "")
         if (logBuffer.size >= MAX_LOG_LINES) logBuffer.removeFirst()
-        logBuffer.addLast(line)
+        logBuffer.addLast(clean)
         _logs.value = logBuffer.toList()
     }
 

@@ -503,6 +503,12 @@ func patchSingBoxForAndroid(raw, workDir string, opts AndroidRuntimeOptions) str
 	}
 
 	if route, ok := cfg["route"].(map[string]any); ok {
+		// Android non-root processes cannot open netlink sockets (banned by SELinux/Google).
+		// JBoxVpnService already excludes our own app UID from TUN via addDisallowedApplication,
+		// so Sing-Box sockets route directly over the physical network without interface monitoring.
+		route["auto_detect_interface"] = false
+		delete(route, "default_network_strategy")
+
 		proxyTag, _ := route["final"].(string)
 		if proxyTag == "" {
 			proxyTag = "PROXY"
