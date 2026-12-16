@@ -19,6 +19,7 @@ import io.jbox.client.core.RouteDiagnostics
 import io.jbox.client.core.RouteTraceResult
 import io.jbox.client.core.TrafficSnapshot
 import io.jbox.client.core.UpdateChecker
+import io.jbox.client.core.UpdateInfo
 import io.jbox.client.vpn.JBoxVpnService
 import io.jbox.client.vpn.KernelProcessManager
 import io.jbox.client.vpn.VpnRuntimeState
@@ -54,7 +55,10 @@ data class MainUiState(
     val busy: Boolean = false,
     val testingGroup: String? = null,
     val toastMessage: String? = null,
-    val pendingPairLink: String? = null
+    val pendingPairLink: String? = null,
+    val availableUpdate: UpdateInfo? = null,
+    val updateDownloading: Boolean = false,
+    val updateProgress: Int = 0
 )
 
 class JBoxViewModel(application: Application) : AndroidViewModel(application) {
@@ -116,9 +120,31 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateSettings(transform: (AndroidSettings) -> AndroidSettings) {
-        val next = transform(_ui.value.settings)
+        applySettings(silentWhenConnected = false, transform = transform)
+    }
+
+    private fun applySettings(
+        silentWhenConnected: Boolean,
+        transform: (AndroidSettings) -> AndroidSettings
+    ) {
+        val prev = _ui.value.settings
+        val next = transform(prev)
         AndroidSettingsStore.save(app, next)
         _ui.value = _ui.value.copy(settings = next)
+
+        if (!silentWhenConnected && vpnState.value.status == VpnStatus.CONNECTED) {
+            val vpnChanged = prev.ipv6Enabled != next.ipv6Enabled ||
+                prev.blockQuic != next.blockQuic ||
+                prev.directBypassCore != next.directBypassCore ||
+                prev.googleCnRewrite != next.googleCnRewrite ||
+                prev.perAppMode != next.perAppMode ||
+                prev.selectedApps != next.selectedApps ||
+                prev.wifiPauseEnabled != next.wifiPauseEnabled ||
+                prev.pauseWifiSsids != next.pauseWifiSsids
+            if (vpnChanged) {
+                showToast("设置已保存，重新连接后生效")
+            }
+        }
     }
 
     fun addCustomRule(type: String, value: String, action: String) {
@@ -131,7 +157,7 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
             action = action,
             isDefault = false
         )
-        updateSettings { it.copy(customRules = listOf(rule) + it.customRules) }
+        applySettings(silentWhenConnected = true) { it.copy(customRules = listOf(rule) + it.customRules) }
         showToast("已添加规则（重连后生效）")
     }
 
@@ -307,8 +333,45 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
     fun checkForUpdates() {
         viewModelScope.launch {
             showToast("正在检查更新...")
-            val (_, msg) = UpdateChecker.checkLatestAndroidRelease(BuildConfig.VERSION_NAME)
-            showToast(msg)
+            val info = UpdateChecker.checkLatestAndroidRelease(BuildConfig.VERSION_NAME)
+            if (info.hasUpdate) {
+                _ui.value = _ui.value.copy(availableUpdate = info, updateDownloading = false, updateProgress = 0)
+            } else {
+                showToast(info.message)
+            }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        if (_ui.value.updateDownloading) return
+        _ui.value = _ui.value.copy(availableUpdate = null, updateProgress = 0)
+    }
+
+    fun downloadAndInstallUpdate() {
+        val info = _ui.value.availableUpdate ?: return
+        if (info.apkUrl.isBlank()) {
+            showToast("该版本尚未上传 APK，请点击「浏览器打开」查看")
+            return
+        }
+        if (_ui.value.updateDownloading) return
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(updateDownloading = true, updateProgress = 0)
+            runCatching {
+                UpdateChecker.downloadApk(app, info.apkUrl, info.apkName) { pct ->
+                    _ui.value = _ui.value.copy(updateProgress = pct)
+                }
+            }.onSuccess { apkFile ->
+                _ui.value = _ui.value.copy(updateDownloading = false, updateProgress = 100)
+                val started = UpdateChecker.installApk(app, apkFile)
+                if (started) {
+                    _ui.value = _ui.value.copy(availableUpdate = null)
+                } else {
+                    showToast("请先开启「允许安装未知应用」，返回后再次点击「立即下载安装」")
+                }
+            }.onFailure { err ->
+                _ui.value = _ui.value.copy(updateDownloading = false, updateProgress = 0)
+                showToast("下载失败: ${err.message?.take(48)}（可点「浏览器打开」下载）")
+            }
         }
     }
 
@@ -344,8 +407,20 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
             _ui.value = _ui.value.copy(testingGroup = groupName)
             runCatching {
                 val client = ClashApiClient(st.controllerAddr, st.controllerSecret)
-                client.testGroupDelay(groupName)
-                client.fetchProxyGroups()
+                val tested = client.testGroupDelay(groupName)
+                val fetched = client.fetchProxyGroups()
+                fetched.map { g ->
+                    if (g.name == groupName) {
+                        val merged = g.delays.toMutableMap()
+                        for (member in g.all) {
+                            val d = tested[member]
+                            merged[member] = if (d != null && d > 0) d else -1
+                        }
+                        g.copy(delays = merged)
+                    } else {
+                        g
+                    }
+                }
             }.onSuccess { groups ->
                 _ui.value = _ui.value.copy(groups = groups, testingGroup = null)
             }.onFailure {

@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
@@ -32,11 +33,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -46,6 +47,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -55,6 +57,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -67,12 +70,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import io.jbox.client.BuildConfig
@@ -82,6 +88,7 @@ import io.jbox.client.ui.MainUiState
 import io.jbox.client.ui.theme.EmeraldSwitch
 import io.jbox.client.ui.theme.GlassCard
 import io.jbox.client.ui.theme.JBoxPalette
+import io.jbox.client.ui.theme.LocalJBoxStrings
 import io.jbox.client.ui.theme.PillSegmentedControl
 import io.jbox.client.vpn.VpnRuntimeState
 import io.jbox.client.vpn.VpnStatus
@@ -100,14 +107,39 @@ fun SettingsScreen(
     onUpdateSettings: ((AndroidSettings) -> AndroidSettings) -> Unit,
     onLoadInstalledApps: () -> Unit,
     onCheckUpdates: () -> Unit,
+    onDownloadUpdate: () -> Unit,
+    onDismissUpdate: () -> Unit,
     onShowToast: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val strings = LocalJBoxStrings.current
     var subTab by remember { mutableIntStateOf(0) } // 0: 配置, 1: 设置
     var showAddConfigSheet by remember { mutableStateOf(false) }
     var showSystemSettingsSheet by remember { mutableStateOf(false) }
     var showWifiDialog by remember { mutableStateOf(false) }
     var showAppPickerDialog by remember { mutableStateOf(false) }
+    var resumeTick by remember { mutableIntStateOf(0) }
+
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                resumeTick++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+
+    val locationPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            onUpdateSettings { it.copy(wifiPauseEnabled = true) }
+        } else {
+            onShowToast("需要定位权限才能读取当前 Wi-Fi 名称（Android 系统限制）")
+        }
+    }
 
     // If a jbox://pair deep link arrived, open Add Config sheet automatically
     LaunchedEffect(ui.pendingPairLink) {
@@ -117,10 +149,10 @@ fun SettingsScreen(
         }
     }
 
-    val notificationsAllowed = remember(showSystemSettingsSheet) {
+    val notificationsAllowed = remember(showSystemSettingsSheet, resumeTick) {
         NotificationManagerCompat.from(context).areNotificationsEnabled()
     }
-    val batteryUnrestricted = remember(showSystemSettingsSheet) {
+    val batteryUnrestricted = remember(showSystemSettingsSheet, resumeTick) {
         isIgnoringBatteryOptimizations(context)
     }
     val pendingSystemCount = remember(notificationsAllowed, batteryUnrestricted) {
@@ -149,7 +181,7 @@ fun SettingsScreen(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             PillSegmentedControl(
-                items = listOf("配置", "设置"),
+                items = listOf(strings.settingsConfigTab, strings.settingsAppTab),
                 selectedIndex = subTab,
                 onSelect = { subTab = it },
                 compact = true
@@ -170,7 +202,19 @@ fun SettingsScreen(
                 onSelectProfile = onSelectProfile,
                 onSyncProfile = onSyncProfile,
                 onDeleteProfile = onDeleteProfile,
-                onUpdateSettings = onUpdateSettings,
+                onUpdateSettings = { tf ->
+                    val next = tf(ui.settings)
+                    if (!ui.settings.wifiPauseEnabled && next.wifiPauseEnabled) {
+                        val hasLoc = ContextCompat.checkSelfPermission(
+                            context, Manifest.permission.ACCESS_FINE_LOCATION
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (!hasLoc) {
+                            locationPermLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+                            return@ConfigTabContent
+                        }
+                    }
+                    onUpdateSettings(tf)
+                },
                 onOpenWifiManager = { showWifiDialog = true },
                 onOpenAppPicker = {
                     onLoadInstalledApps()
@@ -197,6 +241,89 @@ fun SettingsScreen(
             onImportRaw = { raw -> onImportRaw(raw) { showAddConfigSheet = false } },
             onPickFile = { filePicker.launch(arrayOf("application/json", "text/*", "*/*")) },
             onShowToast = onShowToast
+        )
+    }
+
+    // Modal 1.5: 发现新版本更新弹窗
+    ui.availableUpdate?.let { upd ->
+        val sizeMb = if (upd.apkSizeBytes > 0L) {
+            String.format("%.1f MB", upd.apkSizeBytes / (1024.0 * 1024.0))
+        } else ""
+        AlertDialog(
+            onDismissRequest = { if (!ui.updateDownloading) onDismissUpdate() },
+            title = {
+                Text(
+                    text = "发现新版本 ${upd.latestTag}",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = buildString {
+                            append("当前版本：v${BuildConfig.VERSION_NAME}\n")
+                            append("最新版本：${upd.latestTag}")
+                            if (sizeMb.isNotEmpty()) append("（$sizeMb）")
+                        },
+                        fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (upd.releaseNotes.isNotBlank()) {
+                        Text(
+                            text = upd.releaseNotes.take(400),
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    if (ui.updateDownloading) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            LinearProgressIndicator(
+                                progress = { ui.updateProgress / 100f },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text(
+                                text = "正在下载安装包... ${ui.updateProgress}%",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = onDownloadUpdate,
+                    enabled = !ui.updateDownloading
+                ) {
+                    Text(if (ui.updateDownloading) "下载中..." else "立即下载安装")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val openUrl = upd.apkUrl.ifBlank { upd.releaseUrl }
+                    if (openUrl.isNotBlank()) {
+                        TextButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse(openUrl))
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    )
+                                }
+                            },
+                            enabled = !ui.updateDownloading
+                        ) {
+                            Text("浏览器打开")
+                        }
+                    }
+                    TextButton(
+                        onClick = onDismissUpdate,
+                        enabled = !ui.updateDownloading
+                    ) {
+                        Text("稍后")
+                    }
+                }
+            }
         )
     }
 
@@ -422,7 +549,7 @@ private fun ConfigTabContent(
                             color = JBoxPalette.Emerald
                         )
                         Icon(
-                            imageVector = Icons.Rounded.KeyboardArrowRight,
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(20.dp)
@@ -481,7 +608,7 @@ private fun ConfigTabContent(
                             color = JBoxPalette.Emerald
                         )
                         Icon(
-                            imageVector = Icons.Rounded.KeyboardArrowRight,
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(20.dp)
@@ -555,7 +682,7 @@ private fun ConfigTabContent(
                             color = if (pendingSystemCount > 0) JBoxPalette.WarningOrange else JBoxPalette.Emerald
                         )
                         Icon(
-                            imageVector = Icons.Rounded.KeyboardArrowRight,
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(20.dp)
@@ -573,6 +700,7 @@ private fun AppSettingsTabContent(
     onUpdateSettings: ((AndroidSettings) -> AndroidSettings) -> Unit,
     onCheckUpdates: () -> Unit
 ) {
+    val strings = LocalJBoxStrings.current
     LazyColumn(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 112.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -580,7 +708,7 @@ private fun AppSettingsTabContent(
         item {
             GlassCard {
                 Text(
-                    text = "语言",
+                    text = strings.languageTitle,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface
@@ -611,7 +739,7 @@ private fun AppSettingsTabContent(
                 )
 
                 Text(
-                    text = "主题",
+                    text = strings.themeTitle,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface
@@ -623,7 +751,7 @@ private fun AppSettingsTabContent(
                     else -> 0
                 }
                 PillSegmentedControl(
-                    items = listOf("系统", "亮色", "深色"),
+                    items = listOf(strings.themeSystem, strings.themeLight, strings.themeDark),
                     selectedIndex = themeIndex,
                     onSelect = { idx ->
                         val mode = when (idx) {
@@ -641,7 +769,7 @@ private fun AppSettingsTabContent(
         item {
             GlassCard {
                 SwitchRowWithSubtitle(
-                    title = "开启背景",
+                    title = strings.backgroundTitle,
                     subtitle = null,
                     checked = ui.settings.backgroundEnabled,
                     onCheckedChange = { v -> onUpdateSettings { it.copy(backgroundEnabled = v) } }
@@ -659,17 +787,27 @@ private fun AppSettingsTabContent(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "检查更新",
+                        text = strings.checkUpdatesTitle,
                         fontSize = 17.sp,
                         fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
-                    Icon(
-                        imageVector = Icons.Rounded.KeyboardArrowRight,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp)
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        ui.availableUpdate?.let { upd ->
+                            Text(
+                                text = "发现 ${upd.latestTag}",
+                                fontSize = 13.sp,
+                                color = JBoxPalette.Emerald,
+                                modifier = Modifier.padding(end = 4.dp)
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
             }
         }
@@ -1151,7 +1289,33 @@ private fun WifiSsidManagerDialog(
     onAddSsid: (String) -> Unit,
     onRemoveSsid: (String) -> Unit
 ) {
+    val context = LocalContext.current
     var input by remember { mutableStateOf("") }
+    var currentSsidHint by remember { mutableStateOf<String?>(null) }
+
+    @Suppress("DEPRECATION")
+    fun readCurrentWifiSsid(): String? {
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return null
+        val raw = wm.connectionInfo?.ssid?.trim()?.removePrefix("\"")?.removeSuffix("\"") ?: return null
+        return if (raw.isBlank() || raw == "<unknown ssid>") null else raw
+    }
+
+    val locLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            val ssid = readCurrentWifiSsid()
+            if (ssid != null) {
+                input = ssid
+                currentSsidHint = null
+            } else {
+                currentSsidHint = "未检测到已连接的 Wi-Fi（请确认已开启定位开关）"
+            }
+        } else {
+            currentSsidHint = "需要定位权限才能读取当前 Wi-Fi 名称"
+        }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Wi-Fi 管理") },
@@ -1181,6 +1345,34 @@ private fun WifiSsidManagerDialog(
                             }
                         }
                     ) { Text("添加") }
+                }
+                TextButton(
+                    onClick = {
+                        val hasLoc = ContextCompat.checkSelfPermission(
+                            context, Manifest.permission.ACCESS_FINE_LOCATION
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (hasLoc) {
+                            val ssid = readCurrentWifiSsid()
+                            if (ssid != null) {
+                                input = ssid
+                                currentSsidHint = null
+                            } else {
+                                currentSsidHint = "未检测到已连接的 Wi-Fi（请确认已开启定位开关）"
+                            }
+                        } else {
+                            locLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                ) {
+                    Text("填入当前 Wi-Fi 名称", fontSize = 13.sp)
+                }
+                if (currentSsidHint != null) {
+                    Text(
+                        text = currentSsidHint!!,
+                        fontSize = 12.sp,
+                        color = JBoxPalette.WarningOrange
+                    )
                 }
                 if (ssids.isEmpty()) {
                     Text("暂未添加 Wi-Fi", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)

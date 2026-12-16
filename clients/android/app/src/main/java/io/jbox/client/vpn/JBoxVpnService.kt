@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -17,6 +18,7 @@ import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.service.quicksettings.TileService
 import androidx.core.app.NotificationCompat
 import hev.htproxy.TProxyService
 import io.jbox.client.MainActivity
@@ -178,6 +180,7 @@ class JBoxVpnService : VpnService() {
                 lastError = ""
             )
             startForegroundNotification("已连接 · ${runtimeCfg.profileName} (${runtimeCfg.kernel})")
+            notifyTileChanged()
         } catch (e: Throwable) {
             KernelProcessManager.appendLog("[J-Box] 连接失败: ${e.message}")
             cleanupResources()
@@ -185,6 +188,7 @@ class JBoxVpnService : VpnService() {
                 status = VpnStatus.ERROR,
                 lastError = e.message ?: "启动失败"
             )
+            notifyTileChanged()
             stopSelf()
         }
     }
@@ -207,6 +211,7 @@ class JBoxVpnService : VpnService() {
                 mixedPort = runtimeCfg.mixedPort
             ).getOrThrow()
 
+            lastActiveKernel = runtimeCfg.kernel
             _state.value = _state.value.copy(
                 status = VpnStatus.CONNECTED,
                 kernel = runtimeCfg.kernel,
@@ -217,10 +222,12 @@ class JBoxVpnService : VpnService() {
                 lastError = ""
             )
             startForegroundNotification("已连接 · ${runtimeCfg.profileName} (${runtimeCfg.kernel})")
+            notifyTileChanged()
         } catch (e: Throwable) {
             KernelProcessManager.appendLog("[J-Box] 切换内核失败: ${e.message}")
             _state.value = _state.value.copy(status = VpnStatus.ERROR, lastError = e.message ?: "切换失败")
             cleanupResources()
+            notifyTileChanged()
             stopSelf()
         }
     }
@@ -251,25 +258,46 @@ class JBoxVpnService : VpnService() {
         val targets = settings.pauseWifiSsids.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
         if (targets.isEmpty()) return
 
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                val ssid = extractSsid(caps) ?: return
-                if (ssid in targets && !pausedByWifi) {
-                    pausedByWifi = true
-                    KernelProcessManager.appendLog("[J-Box] 检测到指定 Wi-Fi「$ssid」，已自动暂停 VPN")
-                    serviceScope.launch {
-                        cleanupTunnelOnly()
-                        _state.value = _state.value.copy(status = VpnStatus.DISCONNECTED)
-                        startForegroundNotification("已在 Wi-Fi「$ssid」下暂停，离开后自动恢复")
+        val handleCaps: (NetworkCapabilities) -> Unit = { caps ->
+            val ssid = extractSsid(caps)
+            if (ssid != null && ssid in targets && !pausedByWifi) {
+                pausedByWifi = true
+                KernelProcessManager.appendLog("[J-Box] 检测到指定 Wi-Fi「$ssid」，已自动暂停 VPN")
+                serviceScope.launch {
+                    cleanupTunnelOnly()
+                    _state.value = _state.value.copy(status = VpnStatus.DISCONNECTED)
+                    notifyTileChanged()
+                    startForegroundNotification("已在 Wi-Fi「$ssid」下暂停，离开后自动恢复")
+                }
+            }
+        }
+
+        val cb = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    handleCaps(caps)
+                }
+
+                override fun onLost(network: Network) {
+                    if (pausedByWifi) {
+                        pausedByWifi = false
+                        KernelProcessManager.appendLog("[J-Box] 已离开指定 Wi-Fi，自动恢复 VPN 连接")
+                        serviceScope.launch { startVpnInternal(lastActiveKernel) }
                     }
                 }
             }
+        } else {
+            object : ConnectivityManager.NetworkCallback() {
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    handleCaps(caps)
+                }
 
-            override fun onLost(network: Network) {
-                if (pausedByWifi) {
-                    pausedByWifi = false
-                    KernelProcessManager.appendLog("[J-Box] 已离开指定 Wi-Fi，自动恢复 VPN 连接")
-                    serviceScope.launch { startVpnInternal(lastActiveKernel) }
+                override fun onLost(network: Network) {
+                    if (pausedByWifi) {
+                        pausedByWifi = false
+                        KernelProcessManager.appendLog("[J-Box] 已离开指定 Wi-Fi，自动恢复 VPN 连接")
+                        serviceScope.launch { startVpnInternal(lastActiveKernel) }
+                    }
                 }
             }
         }
@@ -278,6 +306,15 @@ class JBoxVpnService : VpnService() {
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .build()
         runCatching { cm.registerNetworkCallback(req, cb) }
+
+        // Check immediately if already connected to a target Wi-Fi
+        runCatching {
+            cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }?.let { caps ->
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    handleCaps(caps)
+                }
+            }
+        }
     }
 
     private fun unregisterWifiPauseWatcher() {
@@ -310,8 +347,15 @@ class JBoxVpnService : VpnService() {
         unregisterWifiPauseWatcher()
         cleanupResources()
         _state.value = _state.value.copy(status = VpnStatus.DISCONNECTED, lastError = "")
+        notifyTileChanged()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    private fun notifyTileChanged() {
+        runCatching {
+            TileService.requestListeningState(this, ComponentName(this, JBoxTileService::class.java))
+        }
     }
 
     private fun cleanupResources() {
@@ -322,6 +366,7 @@ class JBoxVpnService : VpnService() {
     override fun onRevoke() {
         cleanupResources()
         _state.value = _state.value.copy(status = VpnStatus.DISCONNECTED)
+        notifyTileChanged()
         super.onRevoke()
     }
 

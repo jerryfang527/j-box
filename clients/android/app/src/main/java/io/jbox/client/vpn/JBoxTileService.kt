@@ -1,8 +1,12 @@
 package io.jbox.client.vpn
 
+import android.app.PendingIntent
+import android.content.Intent
 import android.net.VpnService
+import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import io.jbox.client.MainActivity
 
 /**
  * Quick Settings Tile for one-tap VPN toggle from Android notification shade.
@@ -14,6 +18,7 @@ class JBoxTileService : TileService() {
         refreshTile()
     }
 
+    @Suppress("DEPRECATION")
     override fun onClick() {
         super.onClick()
         val status = JBoxVpnService.state.value.status
@@ -23,6 +28,19 @@ class JBoxTileService : TileService() {
             val prep = VpnService.prepare(this)
             if (prep == null) {
                 JBoxVpnService.start(this)
+            } else {
+                val launch = Intent(this, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    val pi = PendingIntent.getActivity(
+                        this, 0, launch,
+                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                    )
+                    startActivityAndCollapse(pi)
+                } else {
+                    startActivityAndCollapse(launch)
+                }
             }
         }
         refreshTile()

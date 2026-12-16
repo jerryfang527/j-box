@@ -44,6 +44,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -69,8 +70,10 @@ import io.jbox.client.ui.screens.HomeScreen
 import io.jbox.client.ui.screens.ProxiesScreen
 import io.jbox.client.ui.screens.SettingsScreen
 import io.jbox.client.ui.theme.JBoxTheme
+import io.jbox.client.ui.theme.LocalJBoxStrings
 import io.jbox.client.ui.theme.TopCapsuleToast
 import io.jbox.client.ui.theme.jboxBackgroundBrush
+import io.jbox.client.ui.theme.jboxStringsFor
 import io.jbox.client.vpn.JBoxVpnService
 import io.jbox.client.vpn.VpnStatus
 
@@ -115,6 +118,9 @@ class MainActivity : ComponentActivity() {
             }
 
             JBoxTheme(themeMode = ui.settings.themeMode) {
+                CompositionLocalProvider(
+                    LocalJBoxStrings provides jboxStringsFor(ui.settings.language)
+                ) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -163,6 +169,8 @@ class MainActivity : ComponentActivity() {
                             onUpdateSettings = { tf -> vm.updateSettings(tf) },
                             onLoadInstalledApps = { vm.loadInstalledApps() },
                             onCheckUpdates = { vm.checkForUpdates() },
+                            onDownloadUpdate = { vm.downloadAndInstallUpdate() },
+                            onDismissUpdate = { vm.dismissUpdateDialog() },
                             onShowToast = { msg -> vm.showToast(msg) }
                         )
                     }
@@ -191,6 +199,7 @@ class MainActivity : ComponentActivity() {
                             TopCapsuleToast(text = msg)
                         }
                     }
+                }
                 }
             }
         }
@@ -233,7 +242,8 @@ private fun FloatingCapsuleBottomBar(
     onSelectTab: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val tabs = listOf("首页", "代理", "连接", "设置")
+    val strings = LocalJBoxStrings.current
+    val tabs = listOf(strings.tabHome, strings.tabProxies, strings.tabConnections, strings.tabSettings)
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(34.dp),
