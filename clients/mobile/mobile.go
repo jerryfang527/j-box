@@ -160,13 +160,18 @@ func (c *Core) Pair(rawLink, pairingCode, deviceName, appVersion string) (string
 	sc := c.sc
 	c.mu.Unlock()
 
-	serverURL, routerID, err := syncclient.ParsePairLink(rawLink)
+	parsed, err := syncclient.ParsePairLinkDetailed(rawLink)
 	if err != nil {
 		return "", err
 	}
+	serverURL := parsed.ServerURL
+	routerID := parsed.RouterID
 	code := strings.TrimSpace(pairingCode)
+	if code == "" || strings.EqualFold(code, "undefined") || strings.EqualFold(code, "null") {
+		code = parsed.PairingCode
+	}
 	if code == "" {
-		return "", errors.New("jboxmobile: pairing code is required")
+		return "", errors.New("请输入路由器面板上显示的 4 位配对码")
 	}
 	if strings.TrimSpace(deviceName) == "" {
 		deviceName = "Android"
@@ -200,6 +205,9 @@ func (c *Core) Pair(rawLink, pairingCode, deviceName, appVersion string) (string
 		rID = routerID
 	}
 	rName := strings.TrimSpace(pairResp.RouterName)
+	if rName == "" {
+		rName = parsed.RouterName
+	}
 	if rName == "" {
 		rName = serverURL
 	}

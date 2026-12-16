@@ -6,7 +6,7 @@ on:
       version:
         description: "Release version tag (e.g. android-v0.1.0)"
         required: false
-        default: "android-v0.2.4"
+        default: "android-v0.2.5"
   push:
     tags:
       - "android-v*"

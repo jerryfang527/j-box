@@ -1384,6 +1384,7 @@ func (s *Service) HandleClientConfig(w http.ResponseWriter, r *http.Request) {
 		"lanAddresses": lanAddrs,
 		"pairCode":     code,
 		"pairingCode":  code,
+		"nonce":        code,
 		"pairLink":     pairLink,
 		"lastSyncAt":   lastSyncAt,
 	})

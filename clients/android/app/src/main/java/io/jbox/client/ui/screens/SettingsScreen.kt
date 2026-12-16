@@ -1,7 +1,9 @@
 package io.jbox.client.ui.screens
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
@@ -70,6 +72,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import io.jbox.client.BuildConfig
 import io.jbox.client.core.AndroidSettings
 import io.jbox.client.ui.InstalledAppItem
@@ -706,6 +711,28 @@ private fun SwitchRowWithSubtitle(
     }
 }
 
+private fun extractEmbeddedPairCode(raw: String): String {
+    val s = raw.trim()
+    if (!s.startsWith("jbox://", ignoreCase = true) &&
+        !s.startsWith("http://", ignoreCase = true) &&
+        !s.startsWith("https://", ignoreCase = true)
+    ) return ""
+    return runCatching {
+        val uri = Uri.parse(s)
+        for (key in listOf("code", "pairCode", "pairingCode", "p")) {
+            val v = uri.getQueryParameter(key)?.trim().orEmpty()
+            if (v.isNotEmpty() &&
+                !v.equals("undefined", ignoreCase = true) &&
+                !v.equals("null", ignoreCase = true) &&
+                !v.equals("none", ignoreCase = true)
+            ) {
+                return@runCatching v
+            }
+        }
+        ""
+    }.getOrDefault("")
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AddConfigBottomSheet(
@@ -717,13 +744,66 @@ private fun AddConfigBottomSheet(
     onPickFile: () -> Unit,
     onShowToast: (String) -> Unit
 ) {
+    val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var input by remember(initialText) { mutableStateOf(initialText) }
-    var pairCode by remember { mutableStateOf("") }
+    var pairCode by remember(initialText) { mutableStateOf(extractEmbeddedPairCode(initialText)) }
     val trimmed = input.trim()
     val looksLikePairUrl = trimmed.startsWith("jbox://", ignoreCase = true) ||
         trimmed.startsWith("http://", ignoreCase = true) ||
         trimmed.startsWith("https://", ignoreCase = true)
+
+    val qrScanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val contents = result.contents?.trim().orEmpty()
+        if (contents.isEmpty()) return@rememberLauncherForActivityResult
+        input = contents
+        val isUrl = contents.startsWith("jbox://", ignoreCase = true) ||
+            contents.startsWith("http://", ignoreCase = true) ||
+            contents.startsWith("https://", ignoreCase = true)
+        if (isUrl) {
+            val embedded = extractEmbeddedPairCode(contents)
+            if (embedded.isNotEmpty()) {
+                pairCode = embedded
+                onPair(contents, embedded)
+            } else {
+                onShowToast("已扫描路由器链接，请输入面板上的 4 位配对码后点击「立即导入」")
+            }
+        } else if (contents.startsWith("{")) {
+            onImportRaw(contents)
+        } else {
+            onShowToast("已扫描内容，请确认后点击「立即导入」")
+        }
+    }
+
+    fun startQrScan() {
+        val options = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("将路由器 J-Box 二维码对准取景框")
+            setBeepEnabled(false)
+            setOrientationLocked(true)
+        }
+        qrScanLauncher.launch(options)
+    }
+
+    val cameraPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startQrScan()
+        } else {
+            onShowToast("需要相机权限才能扫码导入")
+        }
+    }
+
+    fun onTapScanQr() {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            startQrScan()
+        } else {
+            cameraPermLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -809,19 +889,35 @@ private fun AddConfigBottomSheet(
 
             Spacer(modifier = Modifier.height(16.dp))
 
+            if (trimmed.isNotEmpty()) {
+                Button(
+                    onClick = {
+                        if (looksLikePairUrl) onPair(trimmed, pairCode.trim())
+                        else onImportRaw(trimmed)
+                    },
+                    enabled = !busy,
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(vertical = 13.dp)
+                ) {
+                    Text(
+                        text = if (busy) "导入中..." else "立即导入",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        maxLines = 1
+                    )
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Button(
-                    onClick = {
-                        if (trimmed.isNotEmpty()) {
-                            if (looksLikePairUrl) onPair(trimmed, pairCode.trim())
-                            else onImportRaw(trimmed)
-                        } else {
-                            onShowToast("请先粘贴路由器配对链接，或从系统相机扫码打开 jbox:// 链接")
-                        }
-                    },
+                    onClick = { onTapScanQr() },
                     enabled = !busy,
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
@@ -829,7 +925,7 @@ private fun AddConfigBottomSheet(
                     contentPadding = PaddingValues(vertical = 12.dp)
                 ) {
                     Text(
-                        text = if (trimmed.isNotEmpty()) "立即导入" else "扫码导入",
+                        text = "扫码导入",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = Color.White,
@@ -844,6 +940,10 @@ private fun AddConfigBottomSheet(
                             onShowToast("剪贴板为空")
                         } else {
                             input = clip
+                            val embedded = extractEmbeddedPairCode(clip)
+                            if (embedded.isNotEmpty()) {
+                                pairCode = embedded
+                            }
                             if (clip.startsWith("{")) {
                                 onImportRaw(clip)
                             }

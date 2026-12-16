@@ -220,3 +220,25 @@ func TestNewDefaultsTimeout(t *testing.T) {
 		t.Errorf("timeout = %v, want 30s", c.http.Timeout)
 	}
 }
+
+func TestParsePairLinkImportV2(t *testing.T) {
+	p1, err := ParsePairLinkDetailed("jbox://import?v=2&r=802cec65c49d6511&n=debian12&lan=172.16.17.247&port=7777&p=undefined")
+	if err != nil {
+		t.Fatalf("ParsePairLinkDetailed(v2 undefined p): %v", err)
+	}
+	if p1.ServerURL != "http://172.16.17.247:7777" || p1.RouterID != "802cec65c49d6511" || p1.RouterName != "debian12" || p1.PairingCode != "" {
+		t.Fatalf("unexpected p1: %+v", p1)
+	}
+
+	p2, err := ParsePairLinkDetailed("jbox://import?v=2&r=abc&n=Home&lan=192.168.1.2&port=8888&p=4829")
+	if err != nil {
+		t.Fatalf("ParsePairLinkDetailed(v2 with p): %v", err)
+	}
+	if p2.ServerURL != "http://192.168.1.2:8888" || p2.RouterID != "abc" || p2.RouterName != "Home" || p2.PairingCode != "4829" {
+		t.Fatalf("unexpected p2: %+v", p2)
+	}
+
+	if _, err := ParsePairLinkDetailed("jbox://import?v=2&r=abc"); err == nil {
+		t.Fatalf("expected error for jbox://import missing host/lan")
+	}
+}

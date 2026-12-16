@@ -58,58 +58,135 @@ func New(timeout time.Duration) *Client {
 	return &Client{http: &http.Client{Timeout: timeout}}
 }
 
-// ParsePairLink accepts either a jbox://pair deep link
-// (jbox://pair?host=172.16.17.247&port=7777&routerId=abc) or a plain
-// http(s)://host:port base URL, and returns the normalised server URL plus the
-// router ID (empty for plain URLs).
-func ParsePairLink(raw string) (serverURL, routerID string, err error) {
+// ParsedPairLink holds the normalized fields extracted from a jbox://pair,
+// jbox://import, or plain http(s):// server URL.
+type ParsedPairLink struct {
+	ServerURL   string
+	RouterID    string
+	RouterName  string
+	PairingCode string
+}
+
+func cleanPairParam(v string) string {
+	s := strings.TrimSpace(v)
+	lower := strings.ToLower(s)
+	if s == "" || lower == "undefined" || lower == "null" || lower == "none" {
+		return ""
+	}
+	return s
+}
+
+// ParsePairLinkDetailed parses jbox://pair, jbox://import (v2 router panel QR
+// link), or plain http(s):// server URLs, extracting server URL, router ID,
+// router name, and optional embedded pairing code.
+func ParsePairLinkDetailed(raw string) (ParsedPairLink, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return "", "", errors.New("syncclient: empty pair link")
+		return ParsedPairLink{}, errors.New("syncclient: empty pair link")
 	}
 	lower := strings.ToLower(s)
 	if strings.HasPrefix(lower, "jbox://") || strings.HasPrefix(lower, "jbox:") {
 		u, err := url.Parse(s)
 		if err != nil {
-			return "", "", fmt.Errorf("syncclient: parse pair link: %w", err)
+			return ParsedPairLink{}, fmt.Errorf("syncclient: parse pair link: %w", err)
 		}
-		host := strings.TrimSpace(u.Query().Get("host"))
-		if host == "" && !strings.EqualFold(u.Hostname(), "pair") {
-			// Allow jbox://172.16.17.247:7777 style as well. The literal
-			// host "pair" is the deep-link marker, never a real host.
-			host = u.Hostname()
+		q := u.Query()
+
+		routerID := cleanPairParam(q.Get("routerId"))
+		if routerID == "" {
+			routerID = cleanPairParam(q.Get("r"))
 		}
-		if host == "" {
-			return "", "", errors.New("syncclient: pair link missing host")
+		routerName := cleanPairParam(q.Get("routerName"))
+		if routerName == "" {
+			routerName = cleanPairParam(q.Get("n"))
 		}
+		pairCode := ""
+		for _, k := range []string{"code", "pairCode", "pairingCode", "p"} {
+			if v := cleanPairParam(q.Get(k)); v != "" {
+				pairCode = v
+				break
+			}
+		}
+
 		port := 7777
-		if ps := u.Query().Get("port"); ps != "" {
+		if ps := cleanPairParam(q.Get("port")); ps != "" {
 			pv, err := strconv.Atoi(ps)
 			if err != nil || pv <= 0 || pv > 65535 {
-				return "", "", fmt.Errorf("syncclient: invalid port %q", ps)
+				return ParsedPairLink{}, fmt.Errorf("syncclient: invalid port %q", ps)
 			}
 			port = pv
 		} else if p := u.Port(); p != "" {
 			pv, err := strconv.Atoi(p)
 			if err != nil || pv <= 0 || pv > 65535 {
-				return "", "", fmt.Errorf("syncclient: invalid port %q", p)
+				return ParsedPairLink{}, fmt.Errorf("syncclient: invalid port %q", p)
 			}
 			port = pv
 		}
-		return fmt.Sprintf("http://%s:%d", host, port), strings.TrimSpace(u.Query().Get("routerId")), nil
+
+		// Check explicit host / lan / wan / pub / publicBase parameters first.
+		var candidateHost string
+		for _, k := range []string{"host", "lan", "wan", "pub", "publicBase"} {
+			if v := cleanPairParam(q.Get(k)); v != "" {
+				candidateHost = v
+				break
+			}
+		}
+		if candidateHost != "" && (strings.HasPrefix(strings.ToLower(candidateHost), "http://") || strings.HasPrefix(strings.ToLower(candidateHost), "https://")) {
+			base, err := normalizeBase(candidateHost)
+			if err != nil {
+				return ParsedPairLink{}, err
+			}
+			return ParsedPairLink{
+				ServerURL:   base,
+				RouterID:    routerID,
+				RouterName:  routerName,
+				PairingCode: pairCode,
+			}, nil
+		}
+
+		host := candidateHost
+		if host == "" {
+			hn := strings.TrimSpace(u.Hostname())
+			// Literal hosts "pair" and "import" are deep-link markers, never real hosts.
+			if hn != "" && !strings.EqualFold(hn, "pair") && !strings.EqualFold(hn, "import") {
+				host = hn
+			}
+		}
+		if host == "" {
+			return ParsedPairLink{}, errors.New("syncclient: pair link missing host")
+		}
+		return ParsedPairLink{
+			ServerURL:   fmt.Sprintf("http://%s:%d", host, port),
+			RouterID:    routerID,
+			RouterName:  routerName,
+			PairingCode: pairCode,
+		}, nil
 	}
 
 	u, err := url.Parse(s)
 	if err != nil {
-		return "", "", fmt.Errorf("syncclient: parse server url: %w", err)
+		return ParsedPairLink{}, fmt.Errorf("syncclient: parse server url: %w", err)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return "", "", fmt.Errorf("syncclient: unsupported scheme %q", u.Scheme)
+		return ParsedPairLink{}, fmt.Errorf("syncclient: unsupported scheme %q", u.Scheme)
 	}
 	if u.Host == "" {
-		return "", "", errors.New("syncclient: server url missing host")
+		return ParsedPairLink{}, errors.New("syncclient: server url missing host")
 	}
-	return strings.TrimRight(u.String(), "/"), "", nil
+	return ParsedPairLink{
+		ServerURL: strings.TrimRight(u.String(), "/"),
+	}, nil
+}
+
+// ParsePairLink accepts either a jbox://pair or jbox://import deep link
+// or a plain http(s)://host:port base URL, and returns the normalised server URL
+// plus the router ID (empty for plain URLs).
+func ParsePairLink(raw string) (serverURL, routerID string, err error) {
+	parsed, err := ParsePairLinkDetailed(raw)
+	if err != nil {
+		return "", "", err
+	}
+	return parsed.ServerURL, parsed.RouterID, nil
 }
 
 // Pair exchanges a pairing code for a client token.
