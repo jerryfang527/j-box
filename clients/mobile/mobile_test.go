@@ -189,6 +189,17 @@ func TestMobileCoreOfflineImportAndDualKernelBuild(t *testing.T) {
 	if err := yaml.Unmarshal(mhData, &mhCfg); err != nil {
 		t.Fatalf("parse mihomo.yaml: %v", err)
 	}
+	if fpm, _ := mhCfg["find-process-mode"].(string); fpm != "off" {
+		t.Errorf("expected mihomo find-process-mode=off on Android, got %q", fpm)
+	}
+	if mhTun, ok := mhCfg["tun"].(map[string]any); ok {
+		if adi, _ := mhTun["auto-detect-interface"].(bool); adi {
+			t.Errorf("expected mihomo tun.auto-detect-interface=false on Android, got true")
+		}
+		if ar, _ := mhTun["auto-route"].(bool); ar {
+			t.Errorf("expected mihomo tun.auto-route=false on Android, got true")
+		}
+	}
 	mhGroups := mhCfg["proxy-groups"].([]any)
 	for polName, wantDef := range wantPolicyDefaults {
 		found := false

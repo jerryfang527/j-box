@@ -36,6 +36,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,10 +66,8 @@ fun ProxiesScreen(
     onDeleteRule: (id: String) -> Unit,
     onSaveDns: (directDns: String, proxyDns: String) -> Unit
 ) {
-    var subTab by remember { mutableIntStateOf(0) } // 0=分流节点, 1=规则, 2=DNS
-    var selectedGroupName by remember(ui.groups) {
-        mutableStateOf(ui.groups.firstOrNull()?.name.orEmpty())
-    }
+    var subTab by rememberSaveable { mutableIntStateOf(0) } // 0=分流节点, 1=规则, 2=DNS
+    var selectedGroupName by rememberSaveable { mutableStateOf("") }
     val currentGroup = ui.groups.firstOrNull { it.name == selectedGroupName } ?: ui.groups.firstOrNull()
 
     var showAddRuleDialog by remember { mutableStateOf(false) }

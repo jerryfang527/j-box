@@ -605,13 +605,37 @@ func patchSingBoxForAndroid(raw, workDir string, opts AndroidRuntimeOptions) str
 	return string(b)
 }
 
-// patchMihomoForAndroid injects Android-specific routing rules (QUIC block,
-// Google CN proxy, and device-local custom rules) at the top of mihomo.yaml.
+// patchMihomoForAndroid disables Android-banned netlink/process-lookup features
+// (auto-detect-interface, auto-route, find-process-mode), enables store-selected
+// persistence, and injects Android-specific routing rules (QUIC block, Google CN
+// proxy, and device-local custom rules) at the top of mihomo.yaml.
 func patchMihomoForAndroid(raw string, opts AndroidRuntimeOptions) string {
 	var cfg map[string]any
 	if err := yaml.Unmarshal([]byte(raw), &cfg); err != nil || cfg == nil {
 		return raw
 	}
+
+	// Android 11+ SELinux blocks netlinkrib for non-root apps; Mihomo triggers
+	// netlinkrib on every dial if tun.auto-detect-interface is true (even when
+	// tun.enable is false). JBoxVpnService already excludes our app UID from TUN,
+	// so outbound sockets route directly over the physical network without it.
+	cfg["find-process-mode"] = "off"
+	delete(cfg, "interface-name")
+	tun, _ := cfg["tun"].(map[string]any)
+	if tun == nil {
+		tun = map[string]any{}
+	}
+	tun["enable"] = false
+	tun["auto-route"] = false
+	tun["auto-detect-interface"] = false
+	cfg["tun"] = tun
+
+	prof, _ := cfg["profile"].(map[string]any)
+	if prof == nil {
+		prof = map[string]any{}
+	}
+	prof["store-selected"] = true
+	cfg["profile"] = prof
 
 	proxyTag := "PROXY"
 	googleTag := ""
@@ -671,11 +695,10 @@ func patchMihomoForAndroid(raw string, opts AndroidRuntimeOptions) string {
 		}
 	}
 
-	if len(prepend) == 0 {
-		return raw
+	if len(prepend) > 0 {
+		existing, _ := cfg["rules"].([]any)
+		cfg["rules"] = append(prepend, existing...)
 	}
-	existing, _ := cfg["rules"].([]any)
-	cfg["rules"] = append(prepend, existing...)
 	out, err := yaml.Marshal(cfg)
 	if err != nil {
 		return raw
