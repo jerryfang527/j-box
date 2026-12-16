@@ -185,6 +185,7 @@ type AINodeResult struct {
 	Protocol    string `json:"protocol,omitempty"`
 	LatencyMs   int    `json:"latencyMs,omitempty"`
 	JitterMs    int    `json:"jitterMs,omitempty"`
+	CFShared    bool   `json:"cfShared,omitempty"`
 	Gemini      bool   `json:"gemini"`
 	Antigravity bool   `json:"antigravity"`
 	Reason      string `json:"reason,omitempty"`
@@ -200,8 +201,8 @@ func isUDPProneProtocol(proto string) bool {
 }
 
 // aiNodeStabilityScore ranks AI nodes for fallback ordering (lower = preferred #1).
-// TCP-based protocols (vless/trojan/vmess/ss/anytls) are preferred over UDP protocols
-// (hysteria2/tuic) that suffer peak-hour ISP QoS/packet loss, combined with latency + jitter.
+// Native/dedicated TCP protocols are preferred over UDP protocols (hysteria2/tuic) and
+// Cloudflare Workers/WARP shared rotating exits, combined with latency + jitter.
 func aiNodeStabilityScore(r AINodeResult) int {
 	lat := r.LatencyMs
 	if lat <= 0 {
@@ -210,6 +211,9 @@ func aiNodeStabilityScore(r AINodeResult) int {
 	score := lat + r.JitterMs
 	if isUDPProneProtocol(r.Protocol) {
 		score += 120
+	}
+	if r.CFShared {
+		score += 250
 	}
 	return score
 }
@@ -331,7 +335,29 @@ func checkNonCFExitIP(ctx context.Context, client *http.Client) (string, error) 
 	return ip, nil
 }
 
-func checkExitRegion(ctx context.Context, client *http.Client) (string, bool, string) {
+func checkIP2LocationCountry(ctx context.Context, client *http.Client) string {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.ip2location.io/", nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	var payload struct {
+		CountryCode string `json:"country_code"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&payload) != nil {
+		return ""
+	}
+	return normalizeCountryCode(payload.CountryCode)
+}
+
+func checkExitRegion(ctx context.Context, client *http.Client) (string, bool, bool, string) {
 	var (
 		cfLoc   string
 		cfIP    string
@@ -339,9 +365,10 @@ func checkExitRegion(ctx context.Context, client *http.Client) (string, bool, st
 		cfErr   error
 		nonCFIP string
 		awsErr  error
+		ip2Loc  string
 		wg      sync.WaitGroup
 	)
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.cloudflare.com/cdn-cgi/trace", nil)
@@ -374,34 +401,46 @@ func checkExitRegion(ctx context.Context, client *http.Client) (string, bool, st
 		defer wg.Done()
 		nonCFIP, awsErr = checkNonCFExitIP(ctx, client)
 	}()
+	go func() {
+		defer wg.Done()
+		ip2Loc = checkIP2LocationCountry(ctx, client)
+	}()
 	wg.Wait()
 
-	if cfErr != nil {
-		return "", false, cfErr.Error()
-	}
-	if cfLoc == "" {
-		return "", false, "empty exit region (possible CF workers loop)"
-	}
-	if !isAllowedAICountry(cfLoc) {
-		return cfLoc, false, "unsupported exit region " + cfLoc
-	}
-	if cfWarp != "" && cfWarp != "off" {
-		return cfLoc, false, "cloudflare warp exit (" + cfWarp + ")"
-	}
-	if isCloudflareSharedExitIP(cfIP) {
-		return cfLoc, false, "cloudflare shared exit (" + cfIP + ")"
-	}
+	isCFShared := (cfWarp != "" && cfWarp != "off") || isCloudflareSharedExitIP(cfIP)
 	if awsErr == nil && nonCFIP != "" {
 		if isCloudflareSharedExitIP(nonCFIP) {
-			return cfLoc, false, "cloudflare warp/workers shared exit (" + nonCFIP + ")"
-		}
-		if cfAddr, err1 := netip.ParseAddr(cfIP); err1 == nil {
+			isCFShared = true
+		} else if cfAddr, err1 := netip.ParseAddr(cfIP); err1 == nil {
 			if awsAddr, err2 := netip.ParseAddr(nonCFIP); err2 == nil && cfAddr.Is4() && awsAddr.Is4() && cfAddr != awsAddr {
-				return cfLoc, false, fmt.Sprintf("split/rotating exit IP (%s vs %s)", cfIP, nonCFIP)
+				isCFShared = true
 			}
 		}
 	}
-	return cfLoc, true, ""
+
+	// Reject broadcast/anycast IPs whose IP2Location country is unsupported (e.g. HK/CN/EG),
+	// which Google Cloud / Antigravity API rejects even when web Gemini reports US.
+	if ip2Loc != "" && !isAllowedAICountry(ip2Loc) {
+		return ip2Loc, isCFShared, false, "ip2location geo-blocked (" + ip2Loc + ")"
+	}
+
+	// For Cloudflare Workers/WARP shared exits, cf-trace hits ProxyIP rather than the
+	// actual Google egress IP, so allow them to be validated strictly by 3x Gemini vXmutd
+	// and ranked below native/dedicated nodes via CFShared penalty.
+	if isCFShared {
+		return "", true, true, ""
+	}
+
+	if cfErr != nil {
+		return "", false, false, cfErr.Error()
+	}
+	if cfLoc == "" {
+		return "", false, false, "empty exit region"
+	}
+	if !isAllowedAICountry(cfLoc) {
+		return cfLoc, false, false, "unsupported exit region " + cfLoc
+	}
+	return cfLoc, false, true, ""
 }
 
 func classifyNodeRegion(tag string) (string, string) {
@@ -644,22 +683,23 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 				} else {
 					probeTransport.CloseIdleConnections()
 					var (
-						loc       string
-						regOK     bool
-						regReason string
-						gemOK     bool
-						gemLoc    string
-						gemJitter int
-						gemAvgMs  int
-						gemReason string
-						agOK      bool
-						agReason  string
-						cwg       sync.WaitGroup
+						loc        string
+						isCFShared bool
+						regOK      bool
+						regReason  string
+						gemOK      bool
+						gemLoc     string
+						gemJitter  int
+						gemAvgMs   int
+						gemReason  string
+						agOK       bool
+						agReason   string
+						cwg        sync.WaitGroup
 					)
 					cwg.Add(3)
 					go func() {
 						defer cwg.Done()
-						loc, regOK, regReason = checkExitRegion(ctx, probeClient)
+						loc, isCFShared, regOK, regReason = checkExitRegion(ctx, probeClient)
 					}()
 					go func() {
 						defer cwg.Done()
@@ -671,9 +711,10 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 					}()
 					cwg.Wait()
 
+					res.CFShared = isCFShared
 					if !regOK {
 						res.Reason = "region: " + regReason
-					} else if loc != "" && gemLoc != "" && normalizeCountryCode(loc) != normalizeCountryCode(gemLoc) {
+					} else if !isCFShared && loc != "" && gemLoc != "" && normalizeCountryCode(loc) != normalizeCountryCode(gemLoc) {
 						res.Reason = fmt.Sprintf("region mismatch (exit=%s google=%s)", loc, gemLoc)
 					} else {
 						effectiveLoc := loc

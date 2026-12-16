@@ -115,4 +115,11 @@ func TestAINodeStabilityScore(t *testing.T) {
 	if aiNodeStabilityScore(hy2Fast) >= aiNodeStabilityScore(vlessSlow) {
 		t.Fatalf("expected low-jitter hy2 (%d) to beat slow vless (%d)", aiNodeStabilityScore(hy2Fast), aiNodeStabilityScore(vlessSlow))
 	}
+	cfSharedFast := AINodeResult{Tag: "vps | 美国-13", Protocol: "vless", LatencyMs: 120, JitterMs: 10, CFShared: true}
+	if aiNodeStabilityScore(vlessStable) >= aiNodeStabilityScore(cfSharedFast) {
+		t.Fatalf("expected native vless (%d) to beat CF shared exit (%d)", aiNodeStabilityScore(vlessStable), aiNodeStabilityScore(cfSharedFast))
+	}
+	if aiNodeStabilityScore(hy2Fast) >= aiNodeStabilityScore(cfSharedFast) {
+		t.Fatalf("expected native hy2 (%d) to beat CF shared exit (%d)", aiNodeStabilityScore(hy2Fast), aiNodeStabilityScore(cfSharedFast))
+	}
 }
