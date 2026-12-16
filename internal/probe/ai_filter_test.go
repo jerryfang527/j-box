@@ -65,6 +65,39 @@ func TestEvaluateGeminiSamples(t *testing.T) {
 	if ok || reason == "" {
 		t.Fatalf("expected inconsistent US/SG to fail, got ok=%v reason=%q", ok, reason)
 	}
+
+	ok, _, reason = evaluateGeminiSamples([]geminiProbeSample{
+		{ok: true, loc: ""},
+		{ok: true, loc: ""},
+		{ok: true, loc: ""},
+	})
+	if ok || reason == "" {
+		t.Fatalf("expected missing country code to fail, got ok=%v reason=%q", ok, reason)
+	}
+
+	ok, _, reason = evaluateGeminiSamples([]geminiProbeSample{
+		{ok: true, loc: "EG"},
+		{ok: true, loc: "EG"},
+		{ok: true, loc: "EG"},
+	})
+	if ok || reason == "" {
+		t.Fatalf("expected unsupported country EG to fail, got ok=%v reason=%q", ok, reason)
+	}
+}
+
+func TestIsCloudflareSharedExitIP(t *testing.T) {
+	if !isCloudflareSharedExitIP("104.28.165.53") {
+		t.Fatal("expected 104.28.165.53 to be detected as Cloudflare WARP/Workers shared exit")
+	}
+	if !isCloudflareSharedExitIP("2a09:bac5:1234::1") {
+		t.Fatal("expected 2a09:bac5:: to be detected as Cloudflare WARP IPv6")
+	}
+	if isCloudflareSharedExitIP("192.238.244.97") {
+		t.Fatal("expected 192.238.244.97 (QQG VPS) not to be flagged as Cloudflare shared exit")
+	}
+	if isCloudflareSharedExitIP("1.162.157.75") {
+		t.Fatal("expected 1.162.157.75 (TW Hinet) not to be flagged as Cloudflare shared exit")
+	}
 }
 
 func TestAINodeStabilityScore(t *testing.T) {

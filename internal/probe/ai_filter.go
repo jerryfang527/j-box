@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strconv"
@@ -231,6 +232,51 @@ var blockedAICountries = map[string]bool{
 	"IR": true, "KP": true, "SY": true, "CU": true, "SD": true, "VE": true,
 }
 
+var allowedAICountries = map[string]bool{
+	"US": true, "JP": true, "SG": true, "TW": true, "KR": true,
+	"GB": true, "UK": true, "DE": true, "FR": true, "NL": true,
+	"CA": true, "AU": true, "IE": true, "CH": true, "IT": true,
+	"SE": true, "FI": true, "PL": true, "ES": true, "AT": true,
+	"BE": true, "CZ": true, "DK": true, "NO": true, "PT": true,
+	"RO": true, "LU": true,
+}
+
+var cloudflareSharedExitPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("104.28.0.0/16"),   // Cloudflare WARP / Workers shared IPv4 egress
+	netip.MustParsePrefix("172.64.0.0/13"),   // Cloudflare edge/WARP IPv4
+	netip.MustParsePrefix("2a09:bac0::/29"),  // Cloudflare WARP IPv6
+	netip.MustParsePrefix("2606:4700::/32"),  // Cloudflare Workers/WARP IPv6
+}
+
+func normalizeCountryCode(loc string) string {
+	c := strings.ToUpper(strings.TrimSpace(loc))
+	if c == "UK" {
+		return "GB"
+	}
+	return c
+}
+
+func isAllowedAICountry(loc string) bool {
+	c := normalizeCountryCode(loc)
+	if c == "" || c == "ZZ" || blockedAICountries[c] {
+		return false
+	}
+	return allowedAICountries[c]
+}
+
+func isCloudflareSharedExitIP(rawIP string) bool {
+	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
+	if err != nil {
+		return false
+	}
+	for _, p := range cloudflareSharedExitPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
 func mapCountryCodeToRegion(loc string) (string, string, bool) {
 	switch strings.ToUpper(strings.TrimSpace(loc)) {
 	case "US":
@@ -264,28 +310,98 @@ func mapCountryCodeToRegion(loc string) (string, string, bool) {
 	}
 }
 
-func checkExitRegion(ctx context.Context, client *http.Client) (string, bool, string) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.cloudflare.com/cdn-cgi/trace", nil)
+func checkNonCFExitIP(ctx context.Context, client *http.Client) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://checkip.amazonaws.com", nil)
 	if err != nil {
-		return "", true, ""
+		return "", err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", false, err.Error()
+		return "", err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	loc := ""
-	for _, line := range strings.Split(string(raw), "\n") {
-		if strings.HasPrefix(line, "loc=") {
-			loc = strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(line, "loc=")))
-			break
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("checkip HTTP %d", resp.StatusCode)
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 128))
+	ip := strings.TrimSpace(string(raw))
+	if _, err := netip.ParseAddr(ip); err != nil {
+		return "", fmt.Errorf("invalid exit ip %q", ip)
+	}
+	return ip, nil
+}
+
+func checkExitRegion(ctx context.Context, client *http.Client) (string, bool, string) {
+	var (
+		cfLoc   string
+		cfIP    string
+		cfWarp  string
+		cfErr   error
+		nonCFIP string
+		awsErr  error
+		wg      sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.cloudflare.com/cdn-cgi/trace", nil)
+		if err != nil {
+			cfErr = err
+			return
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			cfErr = err
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			cfErr = fmt.Errorf("cf trace HTTP %d", resp.StatusCode)
+			return
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		for _, line := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(line, "loc=") {
+				cfLoc = normalizeCountryCode(strings.TrimPrefix(line, "loc="))
+			} else if strings.HasPrefix(line, "ip=") {
+				cfIP = strings.TrimSpace(strings.TrimPrefix(line, "ip="))
+			} else if strings.HasPrefix(line, "warp=") {
+				cfWarp = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "warp=")))
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		nonCFIP, awsErr = checkNonCFExitIP(ctx, client)
+	}()
+	wg.Wait()
+
+	if cfErr != nil {
+		return "", false, cfErr.Error()
+	}
+	if cfLoc == "" {
+		return "", false, "empty exit region (possible CF workers loop)"
+	}
+	if !isAllowedAICountry(cfLoc) {
+		return cfLoc, false, "unsupported exit region " + cfLoc
+	}
+	if cfWarp != "" && cfWarp != "off" {
+		return cfLoc, false, "cloudflare warp exit (" + cfWarp + ")"
+	}
+	if isCloudflareSharedExitIP(cfIP) {
+		return cfLoc, false, "cloudflare shared exit (" + cfIP + ")"
+	}
+	if awsErr == nil && nonCFIP != "" {
+		if isCloudflareSharedExitIP(nonCFIP) {
+			return cfLoc, false, "cloudflare warp/workers shared exit (" + nonCFIP + ")"
+		}
+		if cfAddr, err1 := netip.ParseAddr(cfIP); err1 == nil {
+			if awsAddr, err2 := netip.ParseAddr(nonCFIP); err2 == nil && cfAddr.Is4() && awsAddr.Is4() && cfAddr != awsAddr {
+				return cfLoc, false, fmt.Sprintf("split/rotating exit IP (%s vs %s)", cfIP, nonCFIP)
+			}
 		}
 	}
-	if loc != "" && blockedAICountries[loc] {
-		return loc, false, "unsupported exit region " + loc
-	}
-	return loc, true, ""
+	return cfLoc, true, ""
 }
 
 func classifyNodeRegion(tag string) (string, string) {
@@ -557,6 +673,8 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 
 					if !regOK {
 						res.Reason = "region: " + regReason
+					} else if loc != "" && gemLoc != "" && normalizeCountryCode(loc) != normalizeCountryCode(gemLoc) {
+						res.Reason = fmt.Sprintf("region mismatch (exit=%s google=%s)", loc, gemLoc)
 					} else {
 						effectiveLoc := loc
 						if gemLoc != "" {
@@ -811,17 +929,21 @@ func evaluateGeminiSamples(samples []geminiProbeSample) (bool, string, string) {
 		if !s.ok {
 			return false, s.loc, s.reason
 		}
-		if s.loc == "" {
-			continue
+		loc := normalizeCountryCode(s.loc)
+		if loc == "" {
+			return false, "", "missing google country code"
 		}
-		if s.loc == "ZZ" || blockedAICountries[s.loc] {
-			return false, s.loc, "google geo-blocked (" + s.loc + ")"
+		if !isAllowedAICountry(loc) {
+			return false, loc, "google geo-blocked (" + loc + ")"
 		}
 		if firstLoc == "" {
-			firstLoc = s.loc
-		} else if s.loc != firstLoc {
-			return false, "", fmt.Sprintf("inconsistent google geo (%s/%s)", firstLoc, s.loc)
+			firstLoc = loc
+		} else if loc != firstLoc {
+			return false, "", fmt.Sprintf("inconsistent google geo (%s/%s)", firstLoc, loc)
 		}
+	}
+	if firstLoc == "" {
+		return false, "", "missing google country code"
 	}
 	return true, firstLoc, ""
 }
@@ -865,17 +987,16 @@ func checkGeminiOnce(ctx context.Context, client *http.Client) geminiProbeSample
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests ||
-		resp.StatusCode == http.StatusUnavailableForLegalReasons || resp.StatusCode >= 500 {
+	if resp.StatusCode != http.StatusOK {
+		if loc := strings.ToLower(resp.Header.Get("Location")); loc != "" {
+			if strings.Contains(loc, "/faq") || strings.Contains(loc, "support.google.com/gemini") || strings.Contains(loc, "sorry/index") || strings.Contains(loc, "unavailable") {
+				return geminiProbeSample{reason: "geo-blocked redirect"}
+			}
+		}
 		return geminiProbeSample{reason: fmt.Sprintf("HTTP %d", resp.StatusCode)}
 	}
-	if loc := strings.ToLower(resp.Header.Get("Location")); loc != "" {
-		if strings.Contains(loc, "/faq") || strings.Contains(loc, "support.google.com/gemini") || strings.Contains(loc, "sorry/index") {
-			return geminiProbeSample{reason: "geo-blocked redirect"}
-		}
-	}
 
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 	elapsed := int(time.Since(start).Milliseconds())
 	body := string(raw)
 	lower := strings.ToLower(body)
@@ -890,10 +1011,17 @@ func checkGeminiOnce(ctx context.Context, client *http.Client) geminiProbeSample
 		}
 	}
 
-	// Verify Google's own server-side GeoIP country code embedded in WIZ_global_data.vXmutd.
-	googleLoc := extractGeminiCountryCode(body)
-	if googleLoc == "ZZ" || (googleLoc != "" && blockedAICountries[googleLoc]) {
+	// Verify Google's own server-side GeoIP country code embedded in WIZ_global_data.vXmutd
+	// and require the Gemini-eligible feature flag (45631641).
+	googleLoc := normalizeCountryCode(extractGeminiCountryCode(body))
+	if googleLoc == "" {
+		return geminiProbeSample{elapsedMs: elapsed, reason: "missing google country code"}
+	}
+	if !isAllowedAICountry(googleLoc) {
 		return geminiProbeSample{loc: googleLoc, elapsedMs: elapsed, reason: "google geo-blocked (" + googleLoc + ")"}
+	}
+	if !strings.Contains(body, "45631641") {
+		return geminiProbeSample{loc: googleLoc, elapsedMs: elapsed, reason: "gemini feature flag missing"}
 	}
 	return geminiProbeSample{ok: true, loc: googleLoc, elapsedMs: elapsed}
 }
