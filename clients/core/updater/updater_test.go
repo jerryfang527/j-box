@@ -41,6 +41,7 @@ func TestCheckAndDownloadVerify(t *testing.T) {
 				{"tag_name":"v2.0.15","body":"router release","html_url":"https://example.com/r1","assets":[]},
 				{
 					"tag_name":"client-v0.4.0",
+					"prerelease":true,
 					"body":"Open-Box portrait UI + online update",
 					"html_url":"https://example.com/client-v0.4.0",
 					"published_at":"2026-12-17T03:00:00Z",

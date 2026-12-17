@@ -63,7 +63,7 @@ type ghAsset struct {
 
 // Check queries GitHub Releases for the newest client-v* release.
 func Check(ctx context.Context, currentVersion string) (*CheckResult, error) {
-	return CheckWithBase(ctx, "https://api.github.com/repos/"+DefaultRepo+"/releases?per_page=20", currentVersion)
+	return CheckWithBase(ctx, "https://api.github.com/repos/"+DefaultRepo+"/releases?per_page=30", currentVersion)
 }
 
 // CheckWithBase allows tests to point at an httptest server.
@@ -95,7 +95,9 @@ func CheckWithBase(ctx context.Context, apiURL, currentVersion string) (*CheckRe
 	var bestVer string
 	for i := range releases {
 		r := &releases[i]
-		if r.Draft || r.Prerelease {
+		// client-v* releases are published as prereleases so they don't hijack
+		// the router's /releases/latest endpoint; only skip drafts.
+		if r.Draft {
 			continue
 		}
 		if !strings.HasPrefix(r.TagName, TagPrefix) {
