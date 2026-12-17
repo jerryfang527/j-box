@@ -30,7 +30,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ; Icon source: the same embedded tray icon used by jbox-desktop.exe.
 SetupIconFile=..\cmd\jbox-desktop\jbox.ico
-UninstallDisplayIcon={app}\jbox-desktop.exe
+UninstallDisplayIcon={app}\jbox.ico
 OutputDir={#OutputDir}
 OutputBaseFilename=jbox-windows-{#MyAppVersion}-x64-setup
 Compression=lzma2
@@ -46,12 +46,13 @@ Name: "autostart"; Description: "开机自动启动 J-Box"; GroupDescription: "�
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
+Source: "..\cmd\jbox-desktop\jbox.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\J-Box"; Filename: "{app}\jbox-desktop.exe"; WorkingDir: "{app}"
+Name: "{group}\J-Box"; Filename: "{app}\jbox-desktop.exe"; WorkingDir: "{app}"; IconFilename: "{app}\jbox.ico"
 Name: "{group}\卸载 J-Box"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\J-Box"; Filename: "{app}\jbox-desktop.exe"; WorkingDir: "{app}"; Tasks: desktopicon
-Name: "{userstartup}\J-Box"; Filename: "{app}\jbox-desktop.exe"; Tasks: autostart
+Name: "{autodesktop}\J-Box"; Filename: "{app}\jbox-desktop.exe"; WorkingDir: "{app}"; IconFilename: "{app}\jbox.ico"; Tasks: desktopicon
+Name: "{userstartup}\J-Box"; Filename: "{app}\jbox-desktop.exe"; WorkingDir: "{app}"; IconFilename: "{app}\jbox.ico"; Tasks: autostart
 
 [Run]
 Filename: "{app}\jbox-desktop.exe"; Description: "立即运行 J-Box"; Flags: nowait postinstall

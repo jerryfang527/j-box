@@ -72,6 +72,9 @@ jobs:
           $env:GOOS = "windows"
           $env:GOARCH = "amd64"
 
+          # Embed jbox.ico as the Windows PE executable icon for jbox-desktop.exe
+          go run github.com/akavel/rsrc@v0.10.2 -arch amd64 -ico clients/desktop/cmd/jbox-desktop/jbox.ico -o clients/desktop/cmd/jbox-desktop/rsrc_windows_amd64.syso
+
           go build -ldflags="-s -w -H=windowsgui" -o "$stage/jbox-desktop.exe" ./clients/desktop/cmd/jbox-desktop
           go build -ldflags="-s -w" -o "$stage/jbox-daemon.exe" ./clients/daemon/cmd/jbox-daemon
 

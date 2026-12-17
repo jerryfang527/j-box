@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	appVersion   = "0.4.0"
+	appVersion   = "0.4.1"
 	defaultBind  = "127.0.0.1:17779"
 	wifiInterval = 10 * time.Second
 )
