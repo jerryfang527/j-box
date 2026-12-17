@@ -201,3 +201,58 @@ func TestBuildClientConfigErrors(t *testing.T) {
 		t.Errorf("error should name the kernel, got %v", err)
 	}
 }
+
+func TestBuildSingBoxFailoverLaneFilters(t *testing.T) {
+	b := testBundle()
+	b.Nodes = []storage.Node{
+		{ID: "n1", SubID: "sub-fn", Name: "飞鸟云 | 美国-01", Tag: "飞鸟云 | 美国-01", Protocol: "ss", Server: "1.1.1.1", Port: 443, Extra: map[string]any{"cipher": "aes-256-gcm", "password": "p"}},
+		{ID: "n2", SubID: "sub-fn", Name: "飞鸟云 | 台湾-家宽-01", Tag: "飞鸟云 | 台湾-家宽-01", Protocol: "ss", Server: "1.1.1.2", Port: 443, Extra: map[string]any{"cipher": "aes-256-gcm", "password": "p"}},
+		{ID: "n3", SubID: "sub-other", Name: "其他 | 美国-01", Tag: "其他 | 美国-01", Protocol: "ss", Server: "1.1.1.3", Port: 443, Extra: map[string]any{"cipher": "aes-256-gcm", "password": "p"}},
+	}
+	b.Groups = []storage.Group{
+		{
+			ID:      "g-fn-us",
+			Name:    "飞鸟云美国",
+			Type:    "failover",
+			Enabled: true,
+			Raw: map[string]any{
+				"id":   "g-fn-us",
+				"name": "飞鸟云美国",
+				"type": "failover",
+				"lanes": []any{
+					map[string]any{
+						"id":              "lane-1",
+						"type":            "urltest",
+						"mode":            "dynamic",
+						"subscriptionIds": []any{"sub-fn"},
+						"excludeKeywords": []any{"台湾"},
+					},
+				},
+			},
+		},
+	}
+
+	_, out, err := BuildClientConfig(b, BuildOptions{Kernel: KernelSingBox, ProxyMode: ModeSysProxy})
+	if err != nil {
+		t.Fatalf("BuildClientConfig: %v", err)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(out), &cfg); err != nil {
+		t.Fatalf("unmarshal sing-box json: %v", err)
+	}
+	obs, _ := cfg["outbounds"].([]any)
+	found := false
+	for _, raw := range obs {
+		m, _ := raw.(map[string]any)
+		if m["tag"] == "飞鸟云美国" {
+			found = true
+			members, _ := m["outbounds"].([]any)
+			if len(members) != 1 || members[0] != "飞鸟云 | 美国-01" {
+				t.Fatalf("飞鸟云美国 outbounds = %v, want [飞鸟云 | 美国-01]", members)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("missing outbound group 飞鸟云美国")
+	}
+}

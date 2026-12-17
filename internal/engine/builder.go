@@ -477,32 +477,46 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 						lType = "urltest"
 					}
 					lg := storage.Group{
-						ID:       lid,
-						Name:     lid,
-						Type:     lType,
-						Mode:     strField(lm, "mode"),
-						Enabled:  true,
-						Members:  strSliceField(lm, "members"),
-						Keywords: strSliceField(lm, "keywords"),
+						ID:              lid,
+						Name:            lid,
+						Type:            lType,
+						Mode:            strField(lm, "mode"),
+						Enabled:         true,
+						Members:         strSliceField(lm, "members"),
+						Keywords:        strSliceField(lm, "keywords"),
+						ExcludeKeywords: strSliceField(lm, "excludeKeywords"),
+						SubscriptionIDs: strSliceField(lm, "subscriptionIds"),
+						KeywordMode:     strField(lm, "keywordMode"),
 					}
 					lMembers := resolveGroupMembers(lg, nodes, nodeTags)
 					if len(lMembers) == 1 {
 						laneRefs = append(laneRefs, lMembers[0])
 					} else if len(lMembers) > 1 {
 						subTag := "__fo:" + g.ID + ":" + lid
-						allOutbounds = append(allOutbounds, map[string]any{
+						if lType == "selector" && len(p.Selections) > 0 {
+							lMembers = applySelection(lMembers, p.Selections[subTag])
+						}
+						subEntry := map[string]any{
 							"type":      lType,
 							"tag":       subTag,
 							"outbounds": lMembers,
-						})
+						}
+						if lType == "selector" && len(lMembers) > 0 {
+							subEntry["default"] = lMembers[0]
+						}
+						allOutbounds = append(allOutbounds, subEntry)
 						laneRefs = append(laneRefs, subTag)
 					}
 				}
 				if len(laneRefs) > 0 {
+					if len(p.Selections) > 0 {
+						laneRefs = applySelection(laneRefs, p.Selections[g.Name])
+					}
 					allOutbounds = append(allOutbounds, map[string]any{
 						"type":      "selector",
 						"tag":       g.Name,
 						"outbounds": laneRefs,
+						"default":   laneRefs[0],
 					})
 					continue
 				}

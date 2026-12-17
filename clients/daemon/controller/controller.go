@@ -122,6 +122,19 @@ func (c *Controller) Store() *store.Store { return c.st }
 // WorkDir returns the directory generated configs are written to.
 func (c *Controller) WorkDir() string { return c.workDir }
 
+// ClearKernelCaches removes persisted sing-box/mihomo selector cache databases
+// so newly synced, imported, or activated profile group definitions and router
+// selections take effect immediately instead of being overridden by stale
+// store_selected entries from an earlier config.
+func (c *Controller) ClearKernelCaches() {
+	if c.workDir == "" {
+		return
+	}
+	for _, name := range []string{"sing-box-cache.db", "cache.db"} {
+		_ = os.Remove(filepath.Join(c.workDir, name))
+	}
+}
+
 // Connect generates the kernel config for the active profile, starts the
 // kernel and (in sysproxy mode) points the system proxy at the local
 // mixed port.
@@ -455,6 +468,7 @@ func (c *Controller) PairAndSync(ctx context.Context, linkOrURL, pairingCode, de
 	if err := c.st.SavePrefs(prefs); err != nil {
 		return nil, fmt.Errorf("controller: save prefs: %w", err)
 	}
+	c.ClearKernelCaches()
 	return &profile, nil
 }
 
@@ -494,6 +508,7 @@ func (c *Controller) ImportBackup(data []byte, name string) (*store.ServerProfil
 	if err := c.st.SavePrefs(prefs); err != nil {
 		return nil, fmt.Errorf("controller: save prefs: %w", err)
 	}
+	c.ClearKernelCaches()
 	return &profile, nil
 }
 
@@ -535,6 +550,7 @@ func (c *Controller) SyncProfile(ctx context.Context, profileID string) (*store.
 	if err := c.st.UpsertProfile(profile); err != nil {
 		return nil, fmt.Errorf("controller: save profile: %w", err)
 	}
+	c.ClearKernelCaches()
 	return &profile, nil
 }
 

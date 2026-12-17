@@ -334,6 +334,7 @@ func (s *Server) handleActivateProfile(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	s.ctrl.ClearKernelCaches()
 	writeJSON(w, http.StatusOK, map[string]any{"status": s.ctrl.Status()})
 }
 
