@@ -558,10 +558,38 @@ body {
   flex: 1;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 14px 14px 96px;
+  padding: 16px clamp(14px, 2.6vw, 28px) 96px;
   width: 100%;
-  max-width: 560px;
+}
+
+.ob-page-wide {
+  width: 100%;
+  max-width: 1440px;
   margin: 0 auto;
+}
+
+.ob-page-readable {
+  width: 100%;
+  max-width: 880px;
+  margin: 0 auto;
+}
+
+.ob-home-grid {
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 12px;
+}
+
+@media (min-width: 820px) {
+  .ob-home-grid {
+    grid-template-columns: minmax(280px, 360px) minmax(0, 1fr);
+    align-items: start;
+    gap: 18px;
+    padding-top: 8px;
+  }
 }
 
 .page-head {

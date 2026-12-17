@@ -144,105 +144,111 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div>
-    <!-- Wi-Fi auto-pause or error banners -->
-    <div v-if="status.pausedByWifi" class="banner warn" style="margin-bottom: 10px">
-      <AppIcon name="wifi" :size="15" />
-      <span>当前 Wi-Fi「{{ status.currentSsid || '未知网络' }}」在暂停名单中，代理已暂停。</span>
-    </div>
-
-    <div v-if="status.lastError" class="banner err" style="margin-bottom: 10px">
-      <AppIcon name="alert" :size="15" />
-      <span>{{ status.lastError }}</span>
-    </div>
-
-    <!-- Centered Open-Box style power circle -->
-    <section class="ob-power-section">
-      <button
-        class="ob-power-circle"
-        :class="{ on: isConnected }"
-        :disabled="busy"
-        type="button"
-        @click="toggleConnection"
-      >
-        <AppIcon name="power" :size="32" />
-        <span>{{ stateLabel }}</span>
-      </button>
-      <div class="ob-power-hint">{{ powerHint }}</div>
-    </section>
-
-    <!-- 3-column stats bar: Active Connections | Up | Down -->
-    <div class="ob-stats-bar">
-      <div>
-        <div class="ob-stat-cell-label">活跃连接</div>
-        <div class="ob-stat-cell-val">{{ activeConns === null ? '—' : activeConns }}</div>
-      </div>
-      <div>
-        <div class="ob-stat-cell-label">上行</div>
-        <div class="ob-stat-cell-val">{{ isConnected ? formatRate(upRate) : '—' }}</div>
-      </div>
-      <div>
-        <div class="ob-stat-cell-label">下行</div>
-        <div class="ob-stat-cell-val">{{ isConnected ? formatRate(downRate) : '—' }}</div>
-      </div>
-    </div>
-
-    <!-- Proxy mode card -->
-    <div class="card" style="margin-bottom: 12px">
-      <div class="row" style="justify-content: space-between; margin-bottom: 10px">
-        <span style="font-size: 13px; font-weight: 600">代理模式</span>
-        <span class="hint">端口 {{ status.mixedPort || 7890 }}</span>
-      </div>
-      <SegmentedControl
-        :model-value="status.proxyMode"
-        :options="modeOptions"
-        @update:model-value="onModeChange"
-      />
-    </div>
-
-    <!-- Active profile / router card -->
-    <div class="card">
-      <div class="row" style="justify-content: space-between; margin-bottom: 8px">
-        <span style="font-size: 13px; font-weight: 600">当前配置</span>
-        <span v-if="activeProfile" class="badge" :class="{ ok: !isOfflineProfile }">
-          {{ isOfflineProfile ? '离线导入' : '已配对' }}
-        </span>
+  <div class="ob-home-grid">
+    <!-- Left column on wide screens: banners + power circle + stats bar -->
+    <div>
+      <!-- Wi-Fi auto-pause or error banners -->
+      <div v-if="status.pausedByWifi" class="banner warn" style="margin-bottom: 10px">
+        <AppIcon name="wifi" :size="15" />
+        <span>当前 Wi-Fi「{{ status.currentSsid || '未知网络' }}」在暂停名单中，代理已暂停。</span>
       </div>
 
-      <div style="font-size: 15px; font-weight: 700; margin-bottom: 4px">
-        {{ routerName }}
-      </div>
-      <div class="hint" style="margin-bottom: 12px">
-        <template v-if="activeProfile">
-          {{ activeProfile.serverUrl || '本地离线备份（无需连接局域网）' }}
-          <span v-if="lastSyncAt"> · {{ formatRelative(lastSyncAt) }}</span>
-        </template>
-        <template v-else>
-          前往「设置」配对 J-Box 路由器，或直接导入离线 .json 备份文件。
-        </template>
+      <div v-if="status.lastError" class="banner err" style="margin-bottom: 10px">
+        <AppIcon name="alert" :size="15" />
+        <span>{{ status.lastError }}</span>
       </div>
 
-      <div class="row" style="gap: 8px">
+      <!-- Centered Open-Box style power circle -->
+      <section class="ob-power-section">
         <button
-          v-if="activeProfile && !isOfflineProfile"
-          class="btn"
-          style="flex: 1"
+          class="ob-power-circle"
+          :class="{ on: isConnected }"
+          :disabled="busy"
           type="button"
-          :disabled="isConnected || syncing"
-          @click="syncConfig"
+          @click="toggleConnection"
         >
-          <AppIcon name="sync" :size="14" :class="{ spin: syncing }" />
-          {{ isConnected ? '请先断开再同步' : syncing ? '同步中…' : '同步配置' }}
+          <AppIcon name="power" :size="32" />
+          <span>{{ stateLabel }}</span>
         </button>
-        <button
-          class="btn"
-          :style="activeProfile && !isOfflineProfile ? undefined : { flex: '1' }"
-          type="button"
-          @click="emit('navigate', 'settings')"
-        >
-          <AppIcon name="settings" :size="14" />
-          {{ activeProfile ? '切换 / 管理' : '去添加配置' }}
-        </button>
+        <div class="ob-power-hint">{{ powerHint }}</div>
+      </section>
+
+      <!-- 3-column stats bar: Active Connections | Up | Down -->
+      <div class="ob-stats-bar">
+        <div>
+          <div class="ob-stat-cell-label">活跃连接</div>
+          <div class="ob-stat-cell-val">{{ activeConns === null ? '—' : activeConns }}</div>
+        </div>
+        <div>
+          <div class="ob-stat-cell-label">上行</div>
+          <div class="ob-stat-cell-val">{{ isConnected ? formatRate(upRate) : '—' }}</div>
+        </div>
+        <div>
+          <div class="ob-stat-cell-label">下行</div>
+          <div class="ob-stat-cell-val">{{ isConnected ? formatRate(downRate) : '—' }}</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Right column on wide screens: proxy mode + active profile -->
+    <div style="display: flex; flex-direction: column; gap: 12px">
+      <!-- Proxy mode card -->
+      <div class="card">
+        <div class="row" style="justify-content: space-between; margin-bottom: 10px">
+          <span style="font-size: 13px; font-weight: 600">代理模式</span>
+          <span class="hint">端口 {{ status.mixedPort || 7890 }}</span>
+        </div>
+        <SegmentedControl
+          :model-value="status.proxyMode"
+          :options="modeOptions"
+          @update:model-value="onModeChange"
+        />
+      </div>
+
+      <!-- Active profile / router card -->
+      <div class="card">
+        <div class="row" style="justify-content: space-between; margin-bottom: 8px">
+          <span style="font-size: 13px; font-weight: 600">当前配置</span>
+          <span v-if="activeProfile" class="badge" :class="{ ok: !isOfflineProfile }">
+            {{ isOfflineProfile ? '离线导入' : '已配对' }}
+          </span>
+        </div>
+
+        <div style="font-size: 15px; font-weight: 700; margin-bottom: 4px">
+          {{ routerName }}
+        </div>
+        <div class="hint" style="margin-bottom: 12px">
+          <template v-if="activeProfile">
+            {{ activeProfile.serverUrl || '本地离线备份（无需连接局域网）' }}
+            <span v-if="lastSyncAt"> · {{ formatRelative(lastSyncAt) }}</span>
+          </template>
+          <template v-else>
+            前往「设置」配对 J-Box 路由器，或直接导入离线 .json 备份文件。
+          </template>
+        </div>
+
+        <div class="row" style="gap: 8px">
+          <button
+            v-if="activeProfile && !isOfflineProfile"
+            class="btn"
+            style="flex: 1"
+            type="button"
+            :disabled="isConnected || syncing"
+            @click="syncConfig"
+          >
+            <AppIcon name="sync" :size="14" :class="{ spin: syncing }" />
+            {{ isConnected ? '请先断开再同步' : syncing ? '同步中…' : '同步配置' }}
+          </button>
+          <button
+            class="btn"
+            :style="activeProfile && !isOfflineProfile ? undefined : { flex: '1' }"
+            type="button"
+            @click="emit('navigate', 'settings')"
+          >
+            <AppIcon name="settings" :size="14" />
+            {{ activeProfile ? '切换 / 管理' : '去添加配置' }}
+          </button>
+        </div>
       </div>
     </div>
   </div>

@@ -170,10 +170,18 @@ onBeforeUnmount(() => {
     <!-- ============ main content ============ -->
     <main class="main">
       <HomeView v-if="current === 'home'" @navigate="onNavigate" />
-      <ProxiesView v-else-if="current === 'proxies'" @navigate="onNavigate" />
-      <ConnectionsView v-else-if="current === 'connections'" @navigate="onNavigate" />
-      <DNSView v-else-if="current === 'dns'" @navigate="onNavigate" />
-      <SettingsView v-else @navigate="onNavigate" @quit="openQuitModal" />
+      <div v-else-if="current === 'proxies'" class="ob-page-wide">
+        <ProxiesView @navigate="onNavigate" />
+      </div>
+      <div v-else-if="current === 'connections'" class="ob-page-wide">
+        <ConnectionsView @navigate="onNavigate" />
+      </div>
+      <div v-else-if="current === 'dns'" class="ob-page-readable">
+        <DNSView @navigate="onNavigate" />
+      </div>
+      <div v-else class="ob-page-readable">
+        <SettingsView @navigate="onNavigate" @quit="openQuitModal" />
+      </div>
     </main>
 
     <!-- ============ floating bottom pill navigation ============ -->

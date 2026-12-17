@@ -26,8 +26,9 @@ const (
 
 // DefaultMirrors are tried in order when direct GitHub download fails.
 var DefaultMirrors = []string{
-	"https://ghfast.top/",
 	"https://gh-proxy.com/",
+	"https://gh-proxy.org/",
+	"https://gh.ddlc.top/",
 }
 
 // CheckResult summarizes the latest available client release.
