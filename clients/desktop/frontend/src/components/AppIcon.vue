@@ -24,6 +24,9 @@ const paths: Record<string, string> = {
   globe: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM3 12h18M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18Z',
   refresh: 'M21 12a9 9 0 1 1-3-6.7M21 4v5h-5',
   upload: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12',
+  download: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3',
+  arrowLeft: 'M19 12H5M12 19l-7-7 7-7',
+  activity: 'M22 12h-4l-3 9L9 3l-3 9H2',
 }
 </script>
 

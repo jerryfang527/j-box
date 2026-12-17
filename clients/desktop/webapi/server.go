@@ -13,11 +13,13 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"jbox/clients/core/store"
+	"jbox/clients/core/updater"
 	"jbox/clients/daemon/controller"
 	"jbox/clients/daemon/platform"
 )
@@ -115,6 +117,9 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/traffic", s.handleTraffic)
 	mux.HandleFunc("GET /api/logs", s.handleLogs)
+
+	mux.HandleFunc("GET /api/update/check", s.handleUpdateCheck)
+	mux.HandleFunc("POST /api/update/install", s.handleUpdateInstall)
 
 	mux.HandleFunc("POST /api/quit", s.handleQuit)
 
@@ -625,6 +630,56 @@ func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"logs": s.ctrl.Logs(DefaultLogLines)})
+}
+
+// --- online update ---
+
+func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	res, err := updater.Check(r.Context(), s.appVersion)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleUpdateInstall(w http.ResponseWriter, r *http.Request) {
+	res, err := updater.Check(r.Context(), s.appVersion)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	if !res.HasUpdate {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前已是最新版本 v" + res.CurrentVersion})
+		return
+	}
+	if res.DownloadURL == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "新版本尚未发布 Windows 安装包，请稍后重试或前往 Releases 下载"})
+		return
+	}
+	updateDir := filepath.Join(os.TempDir(), "jbox-updates")
+	installerPath, err := updater.DownloadAndVerify(r.Context(), res.DownloadURL, res.SHA256URL, res.AssetName, updateDir)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	if err := updater.LaunchInstaller(installerPath); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"version":       res.LatestVersion,
+		"installerPath": installerPath,
+	})
+	// Exit cleanly after launching the elevated installer so files are unlocked
+	// and the system proxy is restored before the new version starts.
+	if fn := s.quitCallback(); fn != nil {
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			fn()
+		}()
+	}
 }
 
 // --- static frontend / SPA fallback ---

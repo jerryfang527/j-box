@@ -6,35 +6,39 @@ import ProxiesView from '@/views/ProxiesView.vue'
 import ConnectionsView from '@/views/ConnectionsView.vue'
 import DNSView from '@/views/DNSView.vue'
 import SettingsView from '@/views/SettingsView.vue'
-import { isConnected, isPaused, prefs, pushToast, refreshPrefs, refreshStatus, status, useToasts } from '@/stores/app'
-import { getPrefs, quitApp, updatePrefs } from '@/api/client'
-import type { Preferences } from '@/api/types'
+import { pushToast, refreshPrefs, refreshStatus, status, useToasts } from '@/stores/app'
+import { quitApp, switchKernel } from '@/api/client'
 
 type ViewId = 'home' | 'proxies' | 'connections' | 'dns' | 'settings'
 
-const views: { id: ViewId; label: string; icon: string }[] = [
+const bottomTabs: { id: Exclude<ViewId, 'dns'>; label: string; icon: string }[] = [
   { id: 'home', label: '首页', icon: 'home' },
-  { id: 'proxies', label: '代理 · 策略', icon: 'proxy' },
-  { id: 'connections', label: '连接 · 路由', icon: 'connection' },
-  { id: 'dns', label: 'DNS', icon: 'globe' },
+  { id: 'proxies', label: '代理', icon: 'proxy' },
+  { id: 'connections', label: '连接', icon: 'activity' },
   { id: 'settings', label: '设置', icon: 'settings' },
 ]
 
 const current = ref<ViewId>('home')
 const toasts = useToasts()
+const switchingKernel = ref(false)
 
-const kernelLabel = computed(() => (status.value.kernel === 'mihomo' ? 'Mihomo' : 'Sing-Box'))
+const versionTag = computed(() =>
+  status.value.appVersion ? `v${status.value.appVersion}` : '',
+)
 
-const stateLabel = computed(() => {
-  if (isPaused.value) return '已暂停'
-  if (isConnected.value) return '运行中'
-  return '未连接'
-})
-
-const stateDotClass = computed(() => {
-  if (isPaused.value) return 'dot warn'
-  if (isConnected.value) return 'dot on pulse'
-  return 'dot'
+const pageTitle = computed(() => {
+  switch (current.value) {
+    case 'proxies':
+      return '代理'
+    case 'connections':
+      return '连接'
+    case 'dns':
+      return 'DNS 设置'
+    case 'settings':
+      return '设置'
+    default:
+      return 'J-Box'
+  }
 })
 
 function go(view: ViewId): void {
@@ -42,32 +46,24 @@ function go(view: ViewId): void {
 }
 
 function onNavigate(view: string): void {
-  if (views.some((v) => v.id === view)) go(view as ViewId)
+  if (view === 'home' || view === 'proxies' || view === 'connections' || view === 'dns' || view === 'settings') {
+    go(view)
+  }
 }
 
-/** Cycle the theme: system -> dark -> light -> system. */
-async function cycleTheme(): Promise<void> {
-  const order: Preferences['theme'][] = ['system', 'dark', 'light']
-  const stored = (localStorage.getItem('jbox.theme') || 'system') as Preferences['theme']
-  const next = order[(order.indexOf(stored) + 1) % order.length]
-
-  localStorage.setItem('jbox.theme', next)
-  document.documentElement.dataset.theme =
-    next === 'system'
-      ? window.matchMedia('(prefers-color-scheme: dark)').matches
-        ? 'dark'
-        : 'light'
-      : next
-
-  pushToast(`主题：${next === 'system' ? '跟随系统' : next === 'dark' ? '深色' : '浅色'}`, 'info')
-
-  // Persist the choice so it survives a restart.
+async function onQuickKernel(kernel: 'sing-box' | 'mihomo'): Promise<void> {
+  if (switchingKernel.value || status.value.kernel === kernel) return
+  const prev = status.value.kernel
+  status.value = { ...status.value, kernel }
+  switchingKernel.value = true
   try {
-    const current = await getPrefs()
-    const saved = await updatePrefs({ ...current, theme: next })
-    prefs.value = saved
-  } catch {
-    // The local choice still applies for this session.
+    status.value = await switchKernel(kernel)
+    pushToast(`内核已切换为 ${kernel === 'mihomo' ? 'Mihomo' : 'Sing-Box'}`, 'ok')
+  } catch (err) {
+    status.value = { ...status.value, kernel: prev }
+    pushToast(err instanceof Error ? err.message : '切换内核失败', 'err')
+  } finally {
+    switchingKernel.value = false
   }
 }
 
@@ -87,16 +83,11 @@ function closeQuitModal(): void {
   showQuitModal.value = false
 }
 
-/**
- * Minimise to the notification area: closing the Edge --app window leaves
- * the daemon running in the tray, so the proxy keeps working.
- */
 function minimiseToTray(): void {
   showQuitModal.value = false
   window.close()
 }
 
-/** Full shutdown: the backend clears the system proxy and exits. */
 async function quitAndClear(): Promise<void> {
   if (quitting.value) return
   quitting.value = true
@@ -121,64 +112,86 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app-shell">
-    <!-- ============ sidebar ============ -->
-    <aside class="sidebar">
-      <div class="brand">
-        <div class="brand-mark">J</div>
-        <div>
-          <div class="brand-name">J-Box</div>
-          <div class="brand-sub">Desktop Client</div>
-        </div>
+    <!-- ============ Open-Box style top bar ============ -->
+    <header class="ob-topbar">
+      <div class="ob-topbar-left">
+        <template v-if="current === 'home'">
+          <div class="brand-mark">J</div>
+          <span class="ob-topbar-title">J-Box</span>
+        </template>
+        <template v-else-if="current === 'dns'">
+          <button
+            class="ob-topbar-btn"
+            type="button"
+            title="返回设置"
+            @click="go('settings')"
+          >
+            <AppIcon name="arrowLeft" :size="15" />
+          </button>
+          <span class="ob-topbar-title">{{ pageTitle }}</span>
+        </template>
+        <template v-else>
+          <span class="ob-topbar-title">{{ pageTitle }}</span>
+        </template>
       </div>
 
-      <nav class="nav">
-        <button
-          v-for="view in views"
-          :key="view.id"
-          class="nav-item"
-          :class="{ active: current === view.id }"
-          type="button"
-          @click="go(view.id)"
-        >
-          <AppIcon :name="view.icon" :size="17" />
-          <span>{{ view.label }}</span>
-        </button>
-      </nav>
-
-      <div class="sidebar-foot">
-        <div class="kernel-pill">
-          <AppIcon name="terminal" :size="13" />
-          <span>内核</span>
-          <b class="spacer">{{ kernelLabel }}</b>
-        </div>
-        <div class="status-pill">
-          <span :class="stateDotClass" />
-          <span class="spacer">{{ stateLabel }}</span>
+      <div class="ob-topbar-right">
+        <div v-if="current === 'home'" class="ob-kernel-switch" role="group" aria-label="内核切换">
           <button
-            class="btn icon ghost"
             type="button"
-            title="切换主题"
-            style="width: 22px; height: 22px; padding: 0"
-            @click="cycleTheme"
+            :class="{ active: status.kernel !== 'mihomo' }"
+            :disabled="switchingKernel"
+            @click="onQuickKernel('sing-box')"
           >
-            <AppIcon name="globe" :size="13" />
+            Sing-Box
+          </button>
+          <button
+            type="button"
+            :class="{ active: status.kernel === 'mihomo' }"
+            :disabled="switchingKernel"
+            @click="onQuickKernel('mihomo')"
+          >
+            Mihomo
           </button>
         </div>
-        <button class="btn quit-btn" type="button" @click="openQuitModal">
-          <AppIcon name="power" :size="13" />
-          <span>隐藏 / 退出</span>
+        <span v-else-if="versionTag" class="ob-topbar-version">{{ versionTag }}</span>
+
+        <button
+          class="ob-topbar-btn"
+          type="button"
+          title="隐藏到托盘 / 退出"
+          @click="openQuitModal"
+        >
+          <AppIcon name="power" :size="14" />
         </button>
       </div>
-    </aside>
+    </header>
 
-    <!-- ============ content ============ -->
+    <!-- ============ main content ============ -->
     <main class="main">
       <HomeView v-if="current === 'home'" @navigate="onNavigate" />
       <ProxiesView v-else-if="current === 'proxies'" @navigate="onNavigate" />
       <ConnectionsView v-else-if="current === 'connections'" @navigate="onNavigate" />
       <DNSView v-else-if="current === 'dns'" @navigate="onNavigate" />
-      <SettingsView v-else @navigate="onNavigate" />
+      <SettingsView v-else @navigate="onNavigate" @quit="openQuitModal" />
     </main>
+
+    <!-- ============ floating bottom pill navigation ============ -->
+    <div class="ob-bottom-nav-wrap">
+      <nav class="ob-bottom-nav" aria-label="主导航">
+        <button
+          v-for="tab in bottomTabs"
+          :key="tab.id"
+          class="ob-nav-tab"
+          :class="{ active: current === tab.id || (tab.id === 'settings' && current === 'dns') }"
+          type="button"
+          @click="go(tab.id)"
+        >
+          <AppIcon :name="tab.icon" :size="18" />
+          <span>{{ tab.label }}</span>
+        </button>
+      </nav>
+    </div>
 
     <!-- ============ quit confirmation modal ============ -->
     <Teleport to="body">

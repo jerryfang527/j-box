@@ -26,6 +26,21 @@ export interface Status {
   lastError: string
   mixedPort: number
   controllerAddr: string
+  appVersion?: string
+}
+
+/** Result returned by GET /api/update/check. */
+export interface UpdateCheckResult {
+  currentVersion: string
+  latestVersion: string
+  tagName: string
+  hasUpdate: boolean
+  notes: string
+  releaseUrl: string
+  downloadUrl: string
+  sha256Url: string
+  assetName: string
+  publishedAt: string
 }
 
 /** A paired J-Box router known to this client. */

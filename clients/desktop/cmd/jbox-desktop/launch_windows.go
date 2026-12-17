@@ -151,7 +151,7 @@ func openBrowserWindow(appURL string) error {
 	lastBrowserLaunch = time.Now()
 
 	if edge := edgePath(); edge != "" {
-		if err := startExec(edge, "--app="+appURL); err == nil {
+		if err := startExec(edge, "--app="+appURL, "--window-size=440,820"); err == nil {
 			return nil
 		}
 	}

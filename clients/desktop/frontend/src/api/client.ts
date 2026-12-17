@@ -18,6 +18,7 @@ import type {
   ServerProfile,
   Status,
   TrafficSample,
+  UpdateCheckResult,
 } from './types'
 
 const BASE = '/api'
@@ -162,6 +163,7 @@ export function normalizeStatus(raw: unknown): Status {
     lastError: asString(pick(s, ['lastError', 'error'])),
     mixedPort: asNumber(pick(s, ['mixedPort', 'port']), 7890),
     controllerAddr: asString(pick(s, ['controllerAddr'])),
+    appVersion: asString(pick(outer, ['appVersion']) || pick(s, ['appVersion'])),
   }
 }
 
@@ -191,6 +193,14 @@ export function switchMode(mode: string): Promise<Status> {
  */
 export function quitApp(): Promise<void> {
   return post<unknown>('/quit').then(() => undefined)
+}
+
+export function checkUpdate(): Promise<UpdateCheckResult> {
+  return get<UpdateCheckResult>('/update/check')
+}
+
+export function installUpdate(): Promise<{ ok: boolean; version: string }> {
+  return post<{ ok: boolean; version: string }>('/update/install')
 }
 
 // --- server profiles ---

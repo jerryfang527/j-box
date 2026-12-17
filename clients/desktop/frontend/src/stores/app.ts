@@ -45,6 +45,7 @@ export const status = ref<Status>({
   lastError: '',
   mixedPort: 7890,
   controllerAddr: '127.0.0.1:19090',
+  appVersion: '',
 })
 
 export const prefs = ref<Preferences>({

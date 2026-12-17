@@ -1,50 +1,57 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
+import SegmentedControl from '@/components/SegmentedControl.vue'
 import * as api from '@/api/client'
-import type { Preferences, ServerProfile } from '@/api/types'
+import type { Preferences, ServerProfile, UpdateCheckResult } from '@/api/types'
 import { prefs, profiles, pushToast, refreshPrefs, refreshProfiles, refreshStatus, status } from '@/stores/app'
 import { formatRelative, formatTime } from '@/utils/format'
 
-defineEmits<{ navigate: [view: string] }>()
+const emit = defineEmits<{
+  navigate: [view: string]
+  quit: []
+}>()
 
-// --- pairing form ---
+// --- add profile drawer (pair vs offline import) ---
+
+const showAddPanel = ref(false)
+const addTab = ref<'pair' | 'import'>('pair')
 
 const pairLink = ref('')
 const pairingCode = ref('')
 const deviceName = ref('')
 const pairing = ref(false)
-
 const deviceNameFallback = '我的电脑'
-
-// --- offline backup import ---
 
 const importName = ref('')
 const importing = ref(false)
 const dragOver = ref(false)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 
-// --- local preference draft ---
+// --- update check & install ---
 
-/** Working copy of the preferences; saved explicitly via the save button. */
+const checkingUpdate = ref(false)
+const installingUpdate = ref(false)
+const updateInfo = ref<UpdateCheckResult | null>(null)
+
+const versionDisplay = computed(() =>
+  status.value.appVersion ? `v${status.value.appVersion}` : '未知版本',
+)
+
+// --- local preferences ---
+
 const draft = ref<Preferences>({ ...prefs.value })
-const saving = ref(false)
-
-/** Raw textarea content for the Wi-Fi pause list. */
 const wifiText = ref(prefs.value.pauseWifiSsids.join('\n'))
+const showWifiEditor = ref(false)
+const showAdvanced = ref(false)
+const savingWifi = ref(false)
 
 const themeOptions = [
-  { value: 'system', label: '跟随系统' },
+  { value: 'system', label: '系统' },
+  { value: 'light', label: '亮色' },
   { value: 'dark', label: '深色' },
-  { value: 'light', label: '浅色' },
 ]
 
-const dnsOptions = [
-  { value: 'system', label: '跟随当前网络 (system)' },
-  { value: 'router', label: '使用路由器直连 DNS (router)' },
-]
-
-/** Sync the draft from the global prefs whenever they are (re)loaded. */
 watch(
   prefs,
   (value) => {
@@ -54,7 +61,6 @@ watch(
   { deep: true },
 )
 
-/** Parse the Wi-Fi textarea into a list of SSIDs. */
 function parseWifiList(text: string): string[] {
   return text
     .split(/[,;\n]/)
@@ -62,7 +68,6 @@ function parseWifiList(text: string): string[] {
     .filter(Boolean)
 }
 
-/** Apply the theme choice locally right away, before the backend confirms. */
 function applyTheme(theme: string): void {
   localStorage.setItem('jbox.theme', theme)
   const dark =
@@ -71,7 +76,6 @@ function applyTheme(theme: string): void {
   document.documentElement.dataset.theme = dark ? 'dark' : 'light'
 }
 
-/** Pair with a J-Box server and pull down the config bundle. */
 async function doPair(): Promise<void> {
   const link = pairLink.value.trim()
   const code = pairingCode.value.trim()
@@ -93,6 +97,7 @@ async function doPair(): Promise<void> {
     pushToast('配对成功，配置已同步', 'ok')
     pairLink.value = ''
     pairingCode.value = ''
+    showAddPanel.value = false
     await Promise.all([refreshProfiles(), refreshStatus()])
   } catch (err) {
     pushToast(err instanceof Error ? err.message : '配对失败', 'err')
@@ -101,12 +106,10 @@ async function doPair(): Promise<void> {
   }
 }
 
-/** Open the hidden file chooser for offline backup import. */
 function pickBackupFile(): void {
   fileInputRef.value?.click()
 }
 
-/** Handle a selected or dropped J-Box backup .json file. */
 async function handleBackupFile(file: File | undefined): Promise<void> {
   if (!file) return
   importing.value = true
@@ -119,6 +122,7 @@ async function handleBackupFile(file: File | undefined): Promise<void> {
       'ok',
     )
     importName.value = ''
+    showAddPanel.value = false
     await Promise.all([refreshProfiles(), refreshStatus()])
   } catch (err) {
     pushToast(err instanceof Error ? err.message : '导入失败', 'err')
@@ -138,7 +142,6 @@ function onDropBackup(event: DragEvent): void {
   void handleBackupFile(event.dataTransfer?.files?.[0])
 }
 
-/** Set a profile as the active one. */
 async function activate(profile: ServerProfile): Promise<void> {
   try {
     const s = await api.activateProfile(profile.id)
@@ -150,7 +153,6 @@ async function activate(profile: ServerProfile): Promise<void> {
   }
 }
 
-/** Re-download the bundle for a profile. */
 async function sync(profile: ServerProfile): Promise<void> {
   try {
     await api.syncProfile(profile.id)
@@ -162,7 +164,6 @@ async function sync(profile: ServerProfile): Promise<void> {
   }
 }
 
-/** Remove a paired profile. */
 async function remove(profile: ServerProfile): Promise<void> {
   try {
     await api.deleteProfile(profile.id)
@@ -173,28 +174,25 @@ async function remove(profile: ServerProfile): Promise<void> {
   }
 }
 
-/** Persist the local preference draft. */
-async function savePrefs(): Promise<void> {
-  saving.value = true
+async function saveWifiList(): Promise<void> {
+  savingWifi.value = true
   try {
-    const payload: Preferences = {
+    const saved = await api.updatePrefs({
       ...draft.value,
       pauseWifiSsids: parseWifiList(wifiText.value),
-    }
-    const saved = await api.updatePrefs(payload)
+    })
     prefs.value = saved
     draft.value = { ...saved }
     wifiText.value = saved.pauseWifiSsids.join('\n')
-    applyTheme(saved.theme)
-    pushToast('偏好设置已保存', 'ok')
+    showWifiEditor.value = false
+    pushToast('Wi-Fi 暂停名单已保存', 'ok')
   } catch (err) {
     pushToast(err instanceof Error ? err.message : '保存失败', 'err')
   } finally {
-    saving.value = false
+    savingWifi.value = false
   }
 }
 
-/** Update a single preference field and persist immediately. */
 async function patchPref<K extends keyof Preferences>(key: K, value: Preferences[K]): Promise<void> {
   draft.value = { ...draft.value, [key]: value }
   if (key === 'theme') applyTheme(String(value))
@@ -208,119 +206,152 @@ async function patchPref<K extends keyof Preferences>(key: K, value: Preferences
   }
 }
 
+async function doCheckUpdate(): Promise<void> {
+  checkingUpdate.value = true
+  try {
+    const res = await api.checkUpdate()
+    updateInfo.value = res
+    if (res.hasUpdate) {
+      pushToast(`发现新版本 v${res.latestVersion}`, 'ok')
+    } else {
+      pushToast(`当前已是最新版本 v${res.currentVersion}`, 'ok')
+    }
+  } catch (err) {
+    pushToast(err instanceof Error ? err.message : '检查更新失败', 'err')
+  } finally {
+    checkingUpdate.value = false
+  }
+}
+
+async function doInstallUpdate(): Promise<void> {
+  if (installingUpdate.value) return
+  installingUpdate.value = true
+  try {
+    const res = await api.installUpdate()
+    pushToast(`v${res.version} 安装包已就绪，请在弹出的授权窗口点击「是」完成升级`, 'ok')
+  } catch (err) {
+    pushToast(err instanceof Error ? err.message : '下载升级失败', 'err')
+  } finally {
+    installingUpdate.value = false
+  }
+}
+
 onMounted(async () => {
   await Promise.all([refreshPrefs(), refreshProfiles(), refreshStatus()])
   draft.value = { ...prefs.value }
   wifiText.value = prefs.value.pauseWifiSsids.join('\n')
   applyTheme(prefs.value.theme)
+  if (profiles.value.length === 0) {
+    showAddPanel.value = true
+  }
 })
 </script>
 
 <template>
   <div>
-    <div class="page-head">
-      <h1 class="page-title">设置</h1>
-      <p class="page-desc">服务器配对、配置同步与本机偏好</p>
-    </div>
-
-    <!-- ============ pairing ============ -->
-    <div class="card" style="margin-bottom: 14px">
-      <h3 class="card-title">
-        <AppIcon name="plus" :size="13" />添加 / 配对服务器
-      </h3>
-      <div class="grid cols-2" style="gap: 12px">
-        <div class="field" style="grid-column: 1 / -1">
-          <label class="label" for="pair-link">配对链接或服务器地址</label>
-          <input
-            id="pair-link"
-            v-model="pairLink"
-            type="text"
-            placeholder="jbox://pair?host=172.16.17.247&port=7777  或  http://172.16.17.247:7777"
-          />
-          <span class="hint">粘贴路由器面板提供的配对链接，或直接输入服务器地址。</span>
-        </div>
-        <div class="field">
-          <label class="label" for="pair-code">配对码</label>
-          <input
-            id="pair-code"
-            v-model="pairingCode"
-            type="text"
-            maxlength="4"
-            inputmode="numeric"
-            placeholder="4 位数字"
-            style="max-width: 140px"
-          />
-        </div>
-        <div class="field">
-          <label class="label" for="device-name">本机设备名</label>
-          <input
-            id="device-name"
-            v-model="deviceName"
-            type="text"
-            placeholder="例如：MacBook Pro"
-          />
-        </div>
-      </div>
-      <div class="row" style="margin-top: 12px">
-        <button class="btn primary" type="button" :disabled="pairing" @click="doPair">
-          <AppIcon name="sync" :size="14" :class="{ spin: pairing }" />
-          {{ pairing ? '配对中…' : '立即配对并同步' }}
-        </button>
-      </div>
-    </div>
-
-    <!-- ============ offline backup import ============ -->
+    <!-- ============ 1. Profiles card (Open-Box style) ============ -->
     <div
       class="card"
-      style="margin-bottom: 14px"
+      style="margin-bottom: 12px"
       :style="dragOver ? { borderColor: 'var(--accent)', background: 'var(--accent-soft)' } : undefined"
       @dragover.prevent="dragOver = true"
       @dragleave.prevent="dragOver = false"
       @drop.prevent="onDropBackup"
     >
-      <h3 class="card-title">
-        <AppIcon name="upload" :size="13" />离线导入配置
-      </h3>
-      <p class="hint" style="margin: 0 0 12px">
-        无法连接局域网时，可直接导入 J-Box 面板「后端设置 → 导出与导入」生成的
-        <code>.json</code> 备份文件（导出时请勾选「包含订阅和节点」），或将文件拖到此卡片上。
-      </p>
-      <div class="row" style="gap: 10px; flex-wrap: wrap; align-items: flex-end">
-        <div class="field" style="flex: 1; min-width: 180px">
-          <label class="label" for="import-name">配置名称（可选）</label>
-          <input
-            id="import-name"
-            v-model="importName"
-            type="text"
-            placeholder="留空则使用文件名"
-          />
-        </div>
-        <input
-          ref="fileInputRef"
-          type="file"
-          accept=".json,application/json"
-          style="display: none"
-          @change="onFileInputChange"
-        />
-        <button class="btn primary" type="button" :disabled="importing" @click="pickBackupFile">
-          <AppIcon name="upload" :size="14" />
-          {{ importing ? '导入中…' : '选择 .json 文件导入' }}
+      <div class="row" style="justify-content: space-between; margin-bottom: 10px">
+        <h3 class="card-title" style="margin: 0">配置</h3>
+        <button
+          class="btn icon ghost"
+          type="button"
+          :title="showAddPanel ? '收起添加面板' : '添加或导入配置'"
+          @click="showAddPanel = !showAddPanel"
+        >
+          <AppIcon :name="showAddPanel ? 'close' : 'plus'" :size="16" />
         </button>
       </div>
-    </div>
 
-    <!-- ============ saved profiles ============ -->
-    <div class="card" style="margin-bottom: 14px">
-      <h3 class="card-title">
-        <AppIcon name="globe" :size="13" />已保存的配置
-        <span class="spacer" />
-        <span class="hint">{{ profiles.length }} 个</span>
-      </h3>
+      <!-- Expandable add panel: Pair router OR Offline import .json -->
+      <div
+        v-if="showAddPanel"
+        style="margin-bottom: 12px; padding: 12px; border-radius: var(--radius); background: var(--surface-hover); border: 1px solid var(--border)"
+      >
+        <SegmentedControl
+          v-model="addTab"
+          :options="[
+            { value: 'pair', label: '配对路由器' },
+            { value: 'import', label: '离线导入 .json' },
+          ]"
+          style="margin-bottom: 12px"
+        />
 
-      <div v-if="profiles.length === 0" class="empty" style="padding: 28px 12px">
-        <div class="empty-icon"><AppIcon name="alert" :size="22" /></div>
-        <div class="empty-title">尚未添加任何配置</div>
-        <div class="empty-desc">使用上方表单配对 J-Box 服务器，或直接离线导入备份 .json 文件。</div>
+        <template v-if="addTab === 'pair'">
+          <div class="field" style="margin-bottom: 8px">
+            <label class="label" for="pair-link">配对链接或服务器地址</label>
+            <input
+              id="pair-link"
+              v-model="pairLink"
+              type="text"
+              placeholder="http://172.16.17.247:7777 或 jbox://pair?..."
+            />
+          </div>
+          <div class="grid cols-2" style="gap: 8px; margin-bottom: 10px">
+            <div class="field">
+              <label class="label" for="pair-code">4 位配对码</label>
+              <input
+                id="pair-code"
+                v-model="pairingCode"
+                type="text"
+                maxlength="4"
+                inputmode="numeric"
+                placeholder="4 位数字"
+              />
+            </div>
+            <div class="field">
+              <label class="label" for="device-name">设备名称</label>
+              <input
+                id="device-name"
+                v-model="deviceName"
+                type="text"
+                placeholder="我的电脑"
+              />
+            </div>
+          </div>
+          <button class="btn primary" style="width: 100%" type="button" :disabled="pairing" @click="doPair">
+            <AppIcon name="sync" :size="14" :class="{ spin: pairing }" />
+            {{ pairing ? '配对中…' : '立即配对并同步' }}
+          </button>
+        </template>
+
+        <template v-else>
+          <p class="hint" style="margin: 0 0 10px">
+            导入 J-Box 面板「后端设置 → 导出与导入」生成的 <code>.json</code> 备份文件（需勾选「包含订阅和节点」），也可直接拖到此卡片上。
+          </p>
+          <div class="field" style="margin-bottom: 10px">
+            <label class="label" for="import-name">配置名称（可选）</label>
+            <input
+              id="import-name"
+              v-model="importName"
+              type="text"
+              placeholder="留空则使用文件名"
+            />
+          </div>
+          <input
+            ref="fileInputRef"
+            type="file"
+            accept=".json,application/json"
+            style="display: none"
+            @change="onFileInputChange"
+          />
+          <button class="btn primary" style="width: 100%" type="button" :disabled="importing" @click="pickBackupFile">
+            <AppIcon name="upload" :size="14" />
+            {{ importing ? '导入中…' : '选择 .json 文件导入' }}
+          </button>
+        </template>
+      </div>
+
+      <!-- Saved profile rows -->
+      <div v-if="profiles.length === 0" class="hint" style="padding: 8px 0; text-align: center">
+        暂无已保存的配置，请点击上方配对或离线导入。
       </div>
 
       <div
@@ -328,142 +359,154 @@ onMounted(async () => {
         :key="profile.id"
         class="profile-item"
         :class="{ current: profile.id === status.activeProfileId }"
+        style="cursor: pointer"
+        @click="profile.id !== status.activeProfileId && activate(profile)"
       >
         <div class="profile-meta">
           <div class="profile-name">
             {{ profile.name || profile.serverUrl }}
             <span v-if="profile.id === status.activeProfileId" class="badge ok">当前</span>
             <span v-if="profile.offline || !profile.serverUrl" class="badge">离线</span>
-            <span
-              v-if="profile.syncError"
-              class="badge err"
-              :title="profile.syncError"
-            >
-              !
-            </span>
+            <span v-if="profile.syncError" class="badge err" :title="profile.syncError">!</span>
           </div>
-          <div class="profile-url truncate">
-            {{ profile.serverUrl || '本地离线导入（无须连接局域网）' }}
-          </div>
-          <div class="hint" style="margin-top: 2px">
-            {{ profile.serverUrl ? '上次同步' : '配置导出时间' }}：{{ formatTime(profile.lastSyncAt) }} · {{ formatRelative(profile.lastSyncAt) }}
-          </div>
-          <div v-if="profile.syncError" class="hint" style="color: var(--danger)">
-            {{ profile.syncError }}
+          <div class="hint truncate">
+            {{ profile.serverUrl || '本地离线导入' }}
+            <span v-if="profile.lastSyncAt"> · {{ formatRelative(profile.lastSyncAt) }}</span>
           </div>
         </div>
         <button
-          class="btn sm"
+          v-if="profile.serverUrl && !profile.offline"
+          class="btn icon ghost"
           type="button"
-          :disabled="profile.id === status.activeProfileId"
-          @click="activate(profile)"
+          title="同步配置"
+          @click.stop="sync(profile)"
         >
-          设为当前
+          <AppIcon name="sync" :size="14" />
         </button>
         <button
-          v-if="profile.serverUrl && !profile.offline"
-          class="btn sm"
+          class="btn icon ghost"
           type="button"
-          @click="sync(profile)"
+          title="删除配置"
+          style="color: var(--danger)"
+          @click.stop="remove(profile)"
         >
-          <AppIcon name="sync" :size="12" />同步
-        </button>
-        <button class="btn sm danger" type="button" @click="remove(profile)">
-          <AppIcon name="trash" :size="12" />删除
+          <AppIcon name="trash" :size="14" />
         </button>
       </div>
     </div>
 
-    <!-- ============ local preferences ============ -->
-    <div class="card">
-      <h3 class="card-title">
-        <AppIcon name="settings" :size="13" />本机偏好设置
-        <span class="spacer" />
-        <button class="btn primary sm" type="button" :disabled="saving" @click="savePrefs">
-          {{ saving ? '保存中…' : '保存全部' }}
+    <!-- ============ 2. Wi-Fi & DNS & Autostart ============ -->
+    <div class="card" style="margin-bottom: 12px">
+      <button class="ob-row-link" type="button" @click="showWifiEditor = !showWifiEditor">
+        <span>Wi-Fi 自动暂停名单</span>
+        <span class="row" style="gap: 4px; color: var(--accent-text); font-size: 12.5px">
+          {{ draft.pauseWifiSsids.length }} 个网络
+          <AppIcon name="chevron" :size="14" />
+        </span>
+      </button>
+
+      <div v-if="showWifiEditor" style="padding: 0 0 12px">
+        <div class="hint" style="margin-bottom: 6px">
+          连接到名单中的 Wi-Fi 时自动暂停代理，离开后自动恢复（逗号或换行分隔）。
+        </div>
+        <textarea
+          v-model="wifiText"
+          placeholder="例如：HomeWiFi, Office-5G"
+          spellcheck="false"
+          style="width: 100%; min-height: 68px; margin-bottom: 8px"
+        />
+        <button class="btn primary sm" type="button" :disabled="savingWifi" @click="saveWifiList">
+          {{ savingWifi ? '保存中…' : '保存名单' }}
         </button>
-      </h3>
-
-      <!-- Wi-Fi pause list -->
-      <div class="setting-row">
-        <div class="setting-info">
-          <div class="setting-name">Wi-Fi 自动暂停名单</div>
-          <div class="setting-desc">
-            连接到名单中的 Wi-Fi 时自动暂停客户端，离开后自动恢复。用逗号或换行分隔。
-          </div>
-        </div>
-        <div class="setting-control wide">
-          <textarea
-            v-model="wifiText"
-            placeholder="例如：HomeWiFi, Office-5G"
-            spellcheck="false"
-          />
-        </div>
       </div>
 
-      <!-- Auto start -->
-      <div class="setting-row">
-        <div class="setting-info">
-          <div class="setting-name">开机自启</div>
-          <div class="setting-desc">登录系统后自动启动 J-Box 客户端。</div>
-        </div>
-        <div class="setting-control">
-          <button
-            class="toggle"
-            :class="{ on: draft.autoStart }"
-            type="button"
-            role="switch"
-            :aria-checked="draft.autoStart"
-            @click="patchPref('autoStart', !draft.autoStart)"
-          />
-        </div>
+      <div style="border-top: 1px solid var(--border)">
+        <button class="ob-row-link" type="button" @click="emit('navigate', 'dns')">
+          <span>DNS 设置</span>
+          <span class="row" style="gap: 4px; color: var(--text-dim); font-size: 12.5px">
+            {{ draft.directDnsMode === 'router' ? '路由器直连' : '跟随系统' }}
+            <AppIcon name="chevron" :size="14" />
+          </span>
+        </button>
       </div>
 
-      <!-- DNS mode -->
-      <div class="setting-row">
-        <div class="setting-info">
-          <div class="setting-name">直连 DNS 模式</div>
-          <div class="setting-desc">
-            system 跟随当前网络的 DNS；router 使用路由器下发的直连 DNS，规避污染。
-          </div>
+      <div class="row" style="justify-content: space-between; padding-top: 12px; border-top: 1px solid var(--border)">
+        <div>
+          <div style="font-size: 13.5px; font-weight: 600">开机自启</div>
+          <div class="hint">登录 Windows 后自动在托盘启动</div>
         </div>
-        <div class="setting-control">
-          <select
-            :value="draft.directDnsMode"
-            @change="patchPref('directDnsMode', ($event.target as HTMLSelectElement).value as Preferences['directDnsMode'])"
-          >
-            <option v-for="opt in dnsOptions" :key="opt.value" :value="opt.value">
-              {{ opt.label }}
-            </option>
-          </select>
+        <button
+          class="toggle"
+          :class="{ on: draft.autoStart }"
+          type="button"
+          role="switch"
+          :aria-checked="draft.autoStart"
+          @click="patchPref('autoStart', !draft.autoStart)"
+        />
+      </div>
+    </div>
+
+    <!-- ============ 3. Theme (Open-Box style pill) ============ -->
+    <div class="card" style="margin-bottom: 12px">
+      <div style="font-size: 13.5px; font-weight: 600; margin-bottom: 10px">主题</div>
+      <SegmentedControl
+        :model-value="draft.theme"
+        :options="themeOptions"
+        @update:model-value="patchPref('theme', $event as Preferences['theme'])"
+      />
+    </div>
+
+    <!-- ============ 4. Version & Online Update ============ -->
+    <div class="card" style="margin-bottom: 12px">
+      <div class="row" style="justify-content: space-between; align-items: center">
+        <div>
+          <div style="font-size: 13.5px; font-weight: 600">版本与在线升级</div>
+          <div class="hint">当前版本 {{ versionDisplay }}</div>
         </div>
+        <button
+          class="btn sm"
+          type="button"
+          :disabled="checkingUpdate || installingUpdate"
+          @click="doCheckUpdate"
+        >
+          <AppIcon name="refresh" :size="13" :class="{ spin: checkingUpdate }" />
+          {{ checkingUpdate ? '检查中…' : '检查更新' }}
+        </button>
       </div>
 
-      <!-- Theme -->
-      <div class="setting-row">
-        <div class="setting-info">
-          <div class="setting-name">主题</div>
-          <div class="setting-desc">切换深色 / 浅色界面，或跟随系统外观。</div>
+      <div v-if="updateInfo" class="ob-update-box">
+        <div class="row" style="justify-content: space-between">
+          <strong v-if="updateInfo.hasUpdate" style="color: var(--accent-text)">
+            发现新版本 v{{ updateInfo.latestVersion }}
+          </strong>
+          <strong v-else>已是最新版本 (v{{ updateInfo.currentVersion }})</strong>
+          <span v-if="updateInfo.publishedAt" class="hint">{{ formatTime(updateInfo.publishedAt) }}</span>
         </div>
-        <div class="setting-control">
-          <select
-            :value="draft.theme"
-            @change="patchPref('theme', ($event.target as HTMLSelectElement).value as Preferences['theme'])"
-          >
-            <option v-for="opt in themeOptions" :key="opt.value" :value="opt.value">
-              {{ opt.label }}
-            </option>
-          </select>
-        </div>
+        <div v-if="updateInfo.notes" class="ob-update-notes">{{ updateInfo.notes }}</div>
+        <button
+          v-if="updateInfo.hasUpdate"
+          class="btn primary"
+          style="width: 100%; margin-top: 6px"
+          type="button"
+          :disabled="installingUpdate"
+          @click="doInstallUpdate"
+        >
+          <AppIcon name="download" :size="14" />
+          {{ installingUpdate ? '正在下载并校验安装包…' : `一键升级到 v${updateInfo.latestVersion}` }}
+        </button>
       </div>
+    </div>
 
-      <!-- Mixed port -->
-      <div class="setting-row">
-        <div class="setting-info">
-          <div class="setting-name">本地混合代理端口</div>
-          <div class="setting-desc">内核监听的 HTTP/SOCKS 混合端口。</div>
-        </div>
-        <div class="setting-control">
+    <!-- ============ 5. Advanced & Quit ============ -->
+    <div class="card">
+      <button class="ob-row-link" type="button" @click="showAdvanced = !showAdvanced">
+        <span>高级设置（端口 / 内核路径）</span>
+        <AppIcon name="chevron" :size="14" />
+      </button>
+
+      <div v-if="showAdvanced" style="padding: 4px 0 12px; display: flex; flex-direction: column; gap: 10px">
+        <div class="field">
+          <label class="label">本地混合代理端口</label>
           <input
             :value="draft.mixedPort"
             type="number"
@@ -472,32 +515,31 @@ onMounted(async () => {
             @change="patchPref('mixedPort', Number(($event.target as HTMLInputElement).value))"
           />
         </div>
+        <div class="field">
+          <label class="label">Sing-Box 内核路径（留空使用内置）</label>
+          <input
+            :value="draft.singBoxPath"
+            type="text"
+            placeholder="留空使用内置内核"
+            @change="patchPref('singBoxPath', ($event.target as HTMLInputElement).value)"
+          />
+        </div>
+        <div class="field">
+          <label class="label">Mihomo 内核路径（留空使用内置）</label>
+          <input
+            :value="draft.mihomoPath"
+            type="text"
+            placeholder="留空使用内置内核"
+            @change="patchPref('mihomoPath', ($event.target as HTMLInputElement).value)"
+          />
+        </div>
       </div>
 
-      <!-- Kernel paths -->
-      <div class="setting-row">
-        <div class="setting-info">
-          <div class="setting-name">内核路径覆盖</div>
-          <div class="setting-desc">
-            留空则使用内置内核；可指定本机已安装的 Sing-Box / Mihomo 可执行文件。
-          </div>
-        </div>
-        <div class="setting-control wide">
-          <div style="display: flex; flex-direction: column; gap: 8px">
-            <input
-              :value="draft.singBoxPath"
-              type="text"
-              placeholder="Sing-Box 路径（留空使用内置）"
-              @change="patchPref('singBoxPath', ($event.target as HTMLInputElement).value)"
-            />
-            <input
-              :value="draft.mihomoPath"
-              type="text"
-              placeholder="Mihomo 路径（留空使用内置）"
-              @change="patchPref('mihomoPath', ($event.target as HTMLInputElement).value)"
-            />
-          </div>
-        </div>
+      <div style="border-top: 1px solid var(--border); padding-top: 10px">
+        <button class="btn danger" style="width: 100%" type="button" @click="emit('quit')">
+          <AppIcon name="power" :size="14" />
+          隐藏到托盘 / 退出 J-Box
+        </button>
       </div>
     </div>
   </div>
