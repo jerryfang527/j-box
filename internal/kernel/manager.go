@@ -1,6 +1,8 @@
 package kernel
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +22,17 @@ import (
 	"jbox/internal/storage"
 )
 
+const (
+	// controlTimeout bounds any jbox-ctl / init script invocation.
+	controlTimeout = 30 * time.Second
+	// preflightTimeout bounds `sing-box check` / `mihomo -t` validation.
+	preflightTimeout = 15 * time.Second
+	// maxControlOutput caps captured command output (both stdout and stderr).
+	maxControlOutput = 256 * 1024
+	// reloadDebounceWindow coalesces bursts of ReloadIfRunning triggers.
+	reloadDebounceWindow = 500 * time.Millisecond
+)
+
 // Manager controls sing-box / mihomo config deployment and service lifecycle.
 type Manager struct {
 	rootDir  string
@@ -26,12 +40,21 @@ type Manager struct {
 	store    *storage.Store
 	cfgSvc   *configapi.Service
 
+	// deployMu serializes all config writes and kernel restarts so concurrent
+	// requests cannot interleave file writes / restarts.
+	deployMu sync.Mutex
+
 	mu             sync.RWMutex
 	lastDeploy     string
 	lastError      string
 	deployState    string
 	pendingRestart bool
 	pendingReasons []string
+
+	reloadMu     sync.Mutex
+	reloadTimer  *time.Timer
+	reloadWindow time.Duration
+	reloadFn     func() // test hook; nil uses reloadNow
 }
 
 func (m *Manager) setPendingRestart(reason string) {
@@ -71,11 +94,12 @@ func (m *Manager) getPendingRestart() map[string]any {
 // NewManager creates a kernel Manager.
 func NewManager(rootDir, platform string, store *storage.Store, cfgSvc *configapi.Service) *Manager {
 	return &Manager{
-		rootDir:     rootDir,
-		platform:    platform,
-		store:       store,
-		cfgSvc:      cfgSvc,
-		deployState: "idle",
+		rootDir:      rootDir,
+		platform:     platform,
+		store:        store,
+		cfgSvc:       cfgSvc,
+		deployState:  "idle",
+		reloadWindow: reloadDebounceWindow,
 	}
 }
 
@@ -96,21 +120,267 @@ func (m *Manager) controlScript() (string, bool) {
 	return "", false
 }
 
+// writeFileAtomic writes data to path via a temp file in the same directory,
+// fsyncs it, sets permissions, then renames into place so readers never see a
+// partial config.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Chmod(tmpName, perm); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+// limitedBuffer is a concurrency-safe writer that keeps at most max bytes and
+// records whether output was truncated.
+type limitedBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	max       int
+	truncated bool
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.max <= 0 {
+		return len(p), nil
+	}
+	rem := l.max - l.buf.Len()
+	if rem <= 0 {
+		l.truncated = true
+		return len(p), nil
+	}
+	if len(p) > rem {
+		l.buf.Write(p[:rem])
+		l.truncated = true
+		return len(p), nil
+	}
+	l.buf.Write(p)
+	return len(p), nil
+}
+
+func (l *limitedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := l.buf.String()
+	if l.truncated {
+		s += "\n...[output truncated]"
+	}
+	return s
+}
+
+// runCommandWithTimeout runs name+args bounded by timeout, killing the process
+// on expiry, and captures at most maxOut bytes of combined output.
+func runCommandWithTimeout(timeout time.Duration, maxOut int, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	out := &limitedBuffer{max: maxOut}
+	cmd.Stdout = out
+	cmd.Stderr = out
+	// If the killed child leaves grandchildren holding the pipes, do not wait
+	// forever on them.
+	cmd.WaitDelay = 2 * time.Second
+	err := cmd.Run()
+	if ctx.Err() == context.DeadlineExceeded {
+		if err == nil {
+			err = context.DeadlineExceeded
+		} else {
+			err = fmt.Errorf("timeout after %s: %w", timeout, err)
+		}
+	}
+	return strings.TrimSpace(out.String()), err
+}
+
 func (m *Manager) runControl(action string) (string, error) {
 	script, ok := m.controlScript()
 	if !ok {
 		return fmt.Sprintf("dev-mode(%s): skipped %s", runtime.GOOS, action), nil
 	}
 	if (action == "start" || action == "restart") && runtime.GOOS == "linux" {
-		_ = exec.Command("systemctl", "reset-failed", "jbox.service").Run()
+		_, _ = runCommandWithTimeout(10*time.Second, 4096, "systemctl", "reset-failed", "jbox.service")
 	}
-	cmd := exec.Command(script, action)
-	out, err := cmd.CombinedOutput()
-	return strings.TrimSpace(string(out)), err
+	return runCommandWithTimeout(controlTimeout, maxControlOutput, script, action)
+}
+
+// fileBackup records the previous content of a config file.
+type fileBackup struct {
+	path    string
+	data    []byte
+	existed bool
+}
+
+func backupFiles(paths []string) []fileBackup {
+	out := make([]fileBackup, 0, len(paths))
+	for _, p := range paths {
+		b := fileBackup{path: p}
+		if data, err := os.ReadFile(p); err == nil {
+			b.data = data
+			b.existed = true
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+func restoreFiles(backups []fileBackup) {
+	for _, b := range backups {
+		if b.existed {
+			_ = writeFileAtomic(b.path, b.data, 0o644)
+		} else {
+			_ = os.Remove(b.path)
+		}
+	}
+}
+
+// buildKernelConfigFiles renders the config files for the active kernel,
+// keyed by absolute path. It performs no disk writes.
+func buildKernelConfigFiles(profile engine.Profile, nodes []storage.Node, groups []storage.Group, etcDir string) (map[string][]byte, error) {
+	if profile.Kernel == "mihomo" {
+		yml, err := engine.BuildMihomoYAML(profile, nodes, groups)
+		if err != nil {
+			return nil, err
+		}
+		return map[string][]byte{
+			filepath.Join(etcDir, "mihomo.yaml"):   []byte(yml),
+			filepath.Join(etcDir, "router-kernel"): []byte("mihomo\n"),
+		}, nil
+	}
+	js, err := engine.BuildSingBoxJSON(profile, nodes, groups)
+	if err != nil {
+		return nil, err
+	}
+	return map[string][]byte{
+		filepath.Join(etcDir, "config.json"):   []byte(js),
+		filepath.Join(etcDir, "sing-box.json"): []byte(js),
+		filepath.Join(etcDir, "router-kernel"): []byte("sing-box\n"),
+	}, nil
+}
+
+func primaryConfigName(kernel string) string {
+	if kernel == "mihomo" {
+		return "mihomo.yaml"
+	}
+	return "config.json"
+}
+
+// kernelBinary returns the local kernel binary path if it exists, else "".
+func (m *Manager) kernelBinary(kernel string) string {
+	p := filepath.Join(m.rootDir, "bin", kernel)
+	if info, err := os.Stat(p); err == nil && !info.IsDir() {
+		return p
+	}
+	return ""
+}
+
+// validateKernelConfig runs the local kernel's config check against content.
+// When the kernel binary is absent locally, validation is skipped.
+func (m *Manager) validateKernelConfig(kernel, content string) error {
+	bin := m.kernelBinary(kernel)
+	if bin == "" {
+		return nil
+	}
+	ext := ".json"
+	if kernel == "mihomo" {
+		ext = ".yaml"
+	}
+	dir := filepath.Join(m.rootDir, "etc")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".preflight-*"+ext)
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if _, err := tmp.WriteString(content); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	var out string
+	if kernel == "mihomo" {
+		out, err = runCommandWithTimeout(preflightTimeout, 64*1024, bin, "-t", "-f", tmpPath)
+	} else {
+		out, err = runCommandWithTimeout(preflightTimeout, 64*1024, bin, "check", "-c", tmpPath)
+	}
+	if err != nil {
+		return fmt.Errorf("config preflight failed for %s: %v: %s", kernel, err, out)
+	}
+	return nil
+}
+
+// writeConfigWithPreflight validates the primary config, backs up existing
+// files and writes all files atomically. On preflight failure no live file is
+// touched. Returns backups so the caller can restore on a later failure.
+// Caller must hold deployMu.
+func (m *Manager) writeConfigWithPreflight(kernel string, files map[string][]byte) ([]fileBackup, error) {
+	etcDir := filepath.Join(m.rootDir, "etc")
+	primary := filepath.Join(etcDir, primaryConfigName(kernel))
+	content, ok := files[primary]
+	if !ok {
+		return nil, fmt.Errorf("missing primary config %s for kernel %s", primary, kernel)
+	}
+	if err := m.validateKernelConfig(kernel, string(content)); err != nil {
+		return nil, err
+	}
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	backups := backupFiles(paths)
+	for _, p := range paths {
+		if err := writeFileAtomic(p, files[p], 0o644); err != nil {
+			restoreFiles(backups)
+			return nil, err
+		}
+	}
+	return backups, nil
 }
 
 // HandleDeploy serves POST /api/jbox/deploy.
 func (m *Manager) HandleDeploy(w http.ResponseWriter, r *http.Request) {
+	m.deployMu.Lock()
+	defer m.deployMu.Unlock()
+
 	m.mu.Lock()
 	m.deployState = "deploying"
 	m.mu.Unlock()
@@ -130,55 +400,46 @@ func (m *Manager) HandleDeploy(w http.ResponseWriter, r *http.Request) {
 	_ = os.MkdirAll(dataDir, 0o755)
 	m.ensureEntryBypassNFT(profile, etcDir, dataDir)
 
+	files, err := buildKernelConfigFiles(profile, nodes, groups, etcDir)
+	if err != nil {
+		m.setDeployError(err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
 	if profile.Kernel == "mihomo" {
-		yml, err := engine.BuildMihomoYAML(profile, nodes, groups)
-		if err != nil {
-			m.setDeployError(err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
 		_ = os.MkdirAll(filepath.Join(dataDir, "mihomo"), 0o755)
-		if err := os.WriteFile(filepath.Join(etcDir, "mihomo.yaml"), []byte(yml), 0o644); err != nil {
-			m.setDeployError(err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		_ = os.WriteFile(filepath.Join(etcDir, "router-kernel"), []byte("mihomo\n"), 0o644)
-	} else {
-		js, err := engine.BuildSingBoxJSON(profile, nodes, groups)
-		if err != nil {
-			m.setDeployError(err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		if err := os.WriteFile(filepath.Join(etcDir, "config.json"), []byte(js), 0o644); err != nil {
-			m.setDeployError(err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		_ = os.WriteFile(filepath.Join(etcDir, "sing-box.json"), []byte(js), 0o644)
-		_ = os.WriteFile(filepath.Join(etcDir, "router-kernel"), []byte("sing-box\n"), 0o644)
+	}
+	backups, err := m.writeConfigWithPreflight(profile.Kernel, files)
+	if err != nil {
+		m.setDeployError(err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
 	}
 
 	out, err := m.runControl("restart")
-	m.mu.Lock()
 	if err != nil {
-		m.deployState = "error"
-		m.lastError = fmt.Sprintf("%v: %s", err, out)
-		m.mu.Unlock()
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": m.lastError})
+		restoreFiles(backups)
+		// Best-effort bring the previous config back up.
+		_, _ = m.runControl("restart")
+		m.setDeployError(fmt.Errorf("%v: %s", err, out))
+		m.mu.RLock()
+		msg := m.lastError
+		m.mu.RUnlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": msg})
 		return
 	}
+	m.mu.Lock()
 	m.deployState = "ready"
 	m.lastError = ""
 	m.lastDeploy = time.Now().UTC().Format(time.RFC3339)
+	deployedAt := m.lastDeploy
 	m.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"kernel":     profile.Kernel,
 		"nodeCount":  len(nodes),
-		"deployedAt": m.lastDeploy,
+		"deployedAt": deployedAt,
 		"output":     out,
 	})
 }
@@ -287,8 +548,11 @@ func (m *Manager) HandleServiceCoreAction(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unsupported action: " + action})
 		return
 	}
+	m.deployMu.Lock()
+	defer m.deployMu.Unlock()
+
 	if action == "start" || action == "restart" {
-		if err := m.writeKernelConfig(m.cfgSvc.GetProfile()); err != nil {
+		if err := m.writeKernelConfigLocked(m.cfgSvc.GetProfile()); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
@@ -318,6 +582,14 @@ func (m *Manager) EnsureConfig() error {
 }
 
 func (m *Manager) writeKernelConfig(profile engine.Profile) error {
+	m.deployMu.Lock()
+	defer m.deployMu.Unlock()
+	return m.writeKernelConfigLocked(profile)
+}
+
+// writeKernelConfigLocked writes the config files atomically. Caller must hold
+// deployMu.
+func (m *Manager) writeKernelConfigLocked(profile engine.Profile) error {
 	nodes, err := m.store.ListNodes(true)
 	if err != nil {
 		return err
@@ -330,28 +602,24 @@ func (m *Manager) writeKernelConfig(profile engine.Profile) error {
 	_ = os.MkdirAll(dataDir, 0o755)
 	m.ensureEntryBypassNFT(profile, etcDir, dataDir)
 
-	if profile.Kernel == "mihomo" {
-		yml, err := engine.BuildMihomoYAML(profile, nodes, groups)
-		if err != nil {
-			return err
-		}
-		_ = os.MkdirAll(filepath.Join(dataDir, "mihomo"), 0o755)
-		if err := os.WriteFile(filepath.Join(etcDir, "mihomo.yaml"), []byte(yml), 0o644); err != nil {
-			return err
-		}
-		return os.WriteFile(filepath.Join(etcDir, "router-kernel"), []byte("mihomo\n"), 0o644)
-	}
-
-	js, err := engine.BuildSingBoxJSON(profile, nodes, groups)
+	files, err := buildKernelConfigFiles(profile, nodes, groups, etcDir)
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(etcDir, "config.json"), []byte(js), 0o644); err != nil {
-		return err
+	if profile.Kernel == "mihomo" {
+		_ = os.MkdirAll(filepath.Join(dataDir, "mihomo"), 0o755)
 	}
-	_ = os.WriteFile(filepath.Join(etcDir, "sing-box.json"), []byte(js), 0o644)
-	return os.WriteFile(filepath.Join(etcDir, "router-kernel"), []byte("sing-box\n"), 0o644)
+	for p, data := range files {
+		if err := writeFileAtomic(p, data, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
 }
+
+// entryBypassAlwaysAllow are local/private destinations that must never be
+// captured by the entry proxy.
+const entryBypassAlwaysAllow = "127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16"
 
 func (m *Manager) ensureEntryBypassNFT(profile engine.Profile, etcDir, dataDir string) {
 	sbPath := filepath.Join(etcDir, "entry-bypass.nft")
@@ -371,7 +639,7 @@ func (m *Manager) ensureEntryBypassNFT(profile engine.Profile, etcDir, dataDir s
 		if err == nil {
 			if resp.StatusCode == http.StatusOK {
 				if b, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20)); err == nil && len(b) > 1024 {
-					_ = os.WriteFile(listPath, b, 0o644)
+					_ = writeFileAtomic(listPath, b, 0o644)
 				}
 			}
 			_ = resp.Body.Close()
@@ -392,15 +660,39 @@ func (m *Manager) ensureEntryBypassNFT(profile engine.Profile, etcDir, dataDir s
 	if len(cidrs) == 0 {
 		return
 	}
-	nftBody := fmt.Sprintf("\tset cn_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\telements = { %s }\n\t}\n\tchain entry_bypass_in {\n\t\ttype filter hook prerouting priority -150; policy accept;\n\t\tip daddr @cn_v4 meta mark set 0x02000000 accept\n\t}\n\tchain entry_bypass_out {\n\t\ttype filter hook output priority -150; policy accept;\n\t\tip daddr @cn_v4 meta mark set 0x02000000 accept\n\t}\n", strings.Join(cidrs, ", "))
-	_ = os.WriteFile(sbPath, []byte(nftBody), 0o644)
-	_ = os.WriteFile(mhPath, []byte(nftBody), 0o644)
+	nftBody := fmt.Sprintf("\tset cn_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\telements = { %s }\n\t}\n\tchain entry_bypass_in {\n\t\ttype filter hook prerouting priority -150; policy accept;\n\t\tip daddr { %s } meta mark set 0x02000000 accept\n\t\tip daddr @cn_v4 meta mark set 0x02000000 accept\n\t}\n\tchain entry_bypass_out {\n\t\ttype filter hook output priority -150; policy accept;\n\t\tip daddr { %s } meta mark set 0x02000000 accept\n\t\tip daddr @cn_v4 meta mark set 0x02000000 accept\n\t}\n",
+		strings.Join(cidrs, ", "), entryBypassAlwaysAllow, entryBypassAlwaysAllow)
+
+	// Syntax-check before replacing live rulesets; if nft is available and the
+	// candidate fails to parse, keep the existing files untouched.
+	if nftBin, lookErr := exec.LookPath("nft"); lookErr == nil {
+		if tmp, terr := os.CreateTemp(etcDir, ".entry-bypass-*.nft"); terr == nil {
+			tmpPath := tmp.Name()
+			_, werr := tmp.WriteString(nftBody)
+			if werr == nil {
+				werr = tmp.Sync()
+			}
+			_ = tmp.Close()
+			if werr == nil {
+				if _, cerr := runCommandWithTimeout(10*time.Second, 64*1024, nftBin, "-c", "-f", tmpPath); cerr != nil {
+					_ = os.Remove(tmpPath)
+					return
+				}
+			}
+			_ = os.Remove(tmpPath)
+		}
+	}
+
+	_ = writeFileAtomic(sbPath, []byte(nftBody), 0o644)
+	_ = writeFileAtomic(mhPath, []byte(nftBody), 0o644)
 }
 
 // RestartCore regenerates the active kernel config and restarts the core service.
 func (m *Manager) RestartCore() error {
+	m.deployMu.Lock()
+	defer m.deployMu.Unlock()
 	profile := m.cfgSvc.GetProfile()
-	if err := m.writeKernelConfig(profile); err != nil {
+	if err := m.writeKernelConfigLocked(profile); err != nil {
 		return err
 	}
 	_, err := m.runControl("restart")
@@ -410,9 +702,36 @@ func (m *Manager) RestartCore() error {
 	return err
 }
 
-// ReloadIfRunning regenerates kernel config and marks pendingRestart when the core is running
-// so the user is prompted to restart manually without interrupting active connections.
+// ReloadIfRunning regenerates kernel config and marks pendingRestart when the
+// core is running so the user is prompted to restart manually without
+// interrupting active connections. Calls are debounced (500ms trailing window)
+// so bursts of config edits collapse into a single write/status check.
 func (m *Manager) ReloadIfRunning() {
+	m.reloadMu.Lock()
+	window := m.reloadWindow
+	if window <= 0 {
+		window = reloadDebounceWindow
+	}
+	if m.reloadTimer != nil {
+		m.reloadTimer.Stop()
+	}
+	m.reloadTimer = time.AfterFunc(window, m.runDebouncedReload)
+	m.reloadMu.Unlock()
+}
+
+func (m *Manager) runDebouncedReload() {
+	m.reloadMu.Lock()
+	m.reloadTimer = nil
+	fn := m.reloadFn
+	m.reloadMu.Unlock()
+	if fn != nil {
+		fn()
+		return
+	}
+	m.reloadNow()
+}
+
+func (m *Manager) reloadNow() {
 	profile := m.cfgSvc.GetProfile()
 	if err := m.writeKernelConfig(profile); err != nil {
 		return
@@ -545,17 +864,65 @@ func (m *Manager) HandleKernelSwitch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid kernel"})
 		return
 	}
-	p := m.cfgSvc.GetProfile()
+
+	m.deployMu.Lock()
+	defer m.deployMu.Unlock()
+
+	oldProfile := m.cfgSvc.GetProfile()
+	oldRaw, hadOld, _ := m.store.GetKV("__internal_profile_json")
+	if !hadOld {
+		if b, err := json.Marshal(oldProfile); err == nil {
+			oldRaw = string(b)
+		}
+	}
+	restoreProfile := func() {
+		if oldRaw != "" {
+			_ = m.store.SetKV("__internal_profile_json", oldRaw)
+		}
+	}
+
+	p := oldProfile
 	p.Kernel = req.Kernel
 	b, _ := json.Marshal(p)
-	_ = m.store.SetKV("__internal_profile_json", string(b))
+	if err := m.store.SetKV("__internal_profile_json", string(b)); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
 
-	if err := m.writeKernelConfig(p); err != nil {
+	nodes, err := m.store.ListNodes(true)
+	if err != nil {
+		restoreProfile()
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	groups, _ := m.store.ListGroups()
+
+	etcDir := filepath.Join(m.rootDir, "etc")
+	dataDir := filepath.Join(m.rootDir, "data")
+	_ = os.MkdirAll(etcDir, 0o755)
+	_ = os.MkdirAll(dataDir, 0o755)
+	m.ensureEntryBypassNFT(p, etcDir, dataDir)
+	if p.Kernel == "mihomo" {
+		_ = os.MkdirAll(filepath.Join(dataDir, "mihomo"), 0o755)
+	}
+
+	files, err := buildKernelConfigFiles(p, nodes, groups, etcDir)
+	if err != nil {
+		restoreProfile()
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	backups, err := m.writeConfigWithPreflight(p.Kernel, files)
+	if err != nil {
+		restoreProfile()
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
 	out, err := m.runControl("restart")
 	if err != nil {
+		restoreFiles(backups)
+		restoreProfile()
+		_, _ = m.runControl("restart")
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "output": out})
 		return
 	}

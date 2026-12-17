@@ -210,7 +210,39 @@ func (s *Store) PruneTrafficDetails(keepDays int) {
 	_, _ = s.db.Exec(`DELETE FROM traffic_hourly_detail WHERE day < ?`, cutoff)
 }
 
-// RecordLatencySample appends a node latency/score sample and trims old history (>5000 rows).
+const (
+	// trafficDetailRetentionDays is how long hourly traffic detail rows are kept.
+	trafficDetailRetentionDays = 7
+	// trafficDailyRetentionDays is how long aggregated daily traffic rows are kept.
+	trafficDailyRetentionDays = 90
+)
+
+// Sample retention knobs are variables so tests can shrink the window.
+var (
+	// latencySampleRetention is the number of newest latency samples kept.
+	latencySampleRetention = 5000
+	// latencyTrimInterval is how often (in inserts) stale latency samples are trimmed.
+	latencyTrimInterval = 100
+)
+
+// PruneTrafficDaily removes aggregated daily traffic rows older than keepDays.
+func (s *Store) PruneTrafficDaily(keepDays int) {
+	if keepDays < 1 {
+		keepDays = trafficDailyRetentionDays
+	}
+	cutoff := time.Now().AddDate(0, 0, -keepDays).Format("2006-01-02")
+	_, _ = s.db.Exec(`DELETE FROM traffic_daily WHERE day < ?`, cutoff)
+}
+
+// PruneOldTraffic removes expired traffic details (7 days) and daily aggregates (90 days).
+func (s *Store) PruneOldTraffic() {
+	s.PruneTrafficDetails(trafficDetailRetentionDays)
+	s.PruneTrafficDaily(trafficDailyRetentionDays)
+}
+
+// RecordLatencySample appends a node latency/score sample. Retention trimming
+// (>5000 rows) runs every latencyTrimInterval inserts via a bounded id-range
+// delete instead of a full-table NOT IN scan on every write.
 func (s *Store) RecordLatencySample(tag string, latencyMs int, score float64) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 	if _, err := s.db.Exec(
@@ -219,8 +251,24 @@ func (s *Store) RecordLatencySample(tag string, latencyMs int, score float64) er
 	); err != nil {
 		return err
 	}
-	_, _ = s.db.Exec(`DELETE FROM latency_samples WHERE id NOT IN (SELECT id FROM latency_samples ORDER BY id DESC LIMIT 5000)`)
+	every := int64(latencyTrimInterval)
+	if every <= 0 {
+		every = 1
+	}
+	if s.latencyWrites.Add(1)%every == 0 {
+		s.trimLatencySamples()
+	}
 	return nil
+}
+
+// trimLatencySamples deletes everything older than the newest latencySampleRetention rows.
+func (s *Store) trimLatencySamples() {
+	_, _ = s.db.Exec(
+		`DELETE FROM latency_samples WHERE id <= (
+			SELECT id FROM latency_samples ORDER BY id DESC LIMIT 1 OFFSET ?
+		)`,
+		latencySampleRetention,
+	)
 }
 
 // ListLatencySamples returns recent latency samples (optionally filtered by tag).

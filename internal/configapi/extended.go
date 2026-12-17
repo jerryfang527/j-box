@@ -252,7 +252,11 @@ func (s *Service) HandleRulesets(w http.ResponseWriter, r *http.Request) {
 		}
 		content := req.Content
 		if content == "" && req.URL != "" {
-			if resp, err := s.client.Get(req.URL); err == nil {
+			if err := s.validateSubURL(req.URL); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			if resp, err := s.subFetchClient().Get(req.URL); err == nil {
 				b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 				_ = resp.Body.Close()
 				content = string(b)
@@ -307,7 +311,10 @@ func (s *Service) HandleRulesets(w http.ResponseWriter, r *http.Request) {
 			if rs.URL == "" {
 				continue
 			}
-			if resp, err := s.client.Get(rs.URL); err == nil {
+			if err := s.validateSubURL(rs.URL); err != nil {
+				continue
+			}
+			if resp, err := s.subFetchClient().Get(rs.URL); err == nil {
 				b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 				_ = resp.Body.Close()
 				rs.Content = string(b)
@@ -415,13 +422,17 @@ func (s *Service) HandleSubscriptionsPreview(w http.ResponseWriter, r *http.Requ
 			}
 			nodes = parsed
 		} else if subURL != "" {
+			if err := s.validateSubURL(subURL); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
 			httpReq, err := http.NewRequest(http.MethodGet, subURL, nil)
 			if err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 				return
 			}
 			httpReq.Header.Set("User-Agent", "clash-verge/v1.7.7")
-			resp, err := s.client.Do(httpReq)
+			resp, err := s.subFetchClient().Do(httpReq)
 			if err != nil {
 				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 				return
@@ -518,8 +529,121 @@ func (s *Service) HandleSubscriptionsPreview(w http.ResponseWriter, r *http.Requ
 }
 
 // HandleSubscriptionsOrder serves PUT /api/jbox/subscriptions/order.
+// It persists the caller-provided subscription ID order so later list calls
+// return subscriptions in that order instead of updated_at DESC.
 func (s *Service) HandleSubscriptionsOrder(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	if r.Method != http.MethodPut && r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		IDs           []string `json:"ids"`
+		Order         []string `json:"order"`
+		Subscriptions []struct {
+			ID string `json:"id"`
+		} `json:"subscriptions"`
+	}
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if len(strings.TrimSpace(string(body))) > 0 {
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+	}
+	ids := req.IDs
+	if len(ids) == 0 {
+		ids = req.Order
+	}
+	if len(ids) == 0 {
+		for _, item := range req.Subscriptions {
+			ids = append(ids, item.ID)
+		}
+	}
+
+	existing, err := s.store.ListSubscriptions()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	known := make(map[string]bool, len(existing))
+	for _, sub := range existing {
+		known[sub.ID] = true
+	}
+
+	ordered := make([]string, 0, len(existing))
+	seen := map[string]bool{}
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] || !known[id] {
+			continue
+		}
+		seen[id] = true
+		ordered = append(ordered, id)
+	}
+	changed := len(ordered) > 0
+	// Append subscriptions the client did not mention so the persisted order
+	// stays complete (avoids silently hiding newly created subscriptions).
+	for _, sub := range existing {
+		if !seen[sub.ID] {
+			ordered = append(ordered, sub.ID)
+		}
+	}
+
+	if changed {
+		if b, mErr := json.Marshal(ordered); mErr == nil {
+			if err := s.store.SetKV(kvSubOrderKey, string(b)); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+		}
+	}
+
+	list, _ := s.listSubscriptionsOrdered()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"applied":       changed,
+		"changed":       changed,
+		"order":         ordered,
+		"subscriptions": list,
+	})
+}
+
+// kvSubOrderKey stores the persisted subscription display order (JSON array of IDs).
+const kvSubOrderKey = "__internal_sub_order"
+
+// listSubscriptionsOrdered returns subscriptions sorted by the persisted order,
+// falling back to the store's default ordering for unlisted entries.
+func (s *Service) listSubscriptionsOrdered() ([]storage.Subscription, error) {
+	subs, err := s.store.ListSubscriptions()
+	if err != nil {
+		return nil, err
+	}
+	raw, ok, kerr := s.store.GetKV(kvSubOrderKey)
+	if kerr != nil || !ok || raw == "" {
+		return subs, nil
+	}
+	var ids []string
+	if json.Unmarshal([]byte(raw), &ids) != nil || len(ids) == 0 {
+		return subs, nil
+	}
+	rank := make(map[string]int, len(ids))
+	for i, id := range ids {
+		rank[id] = i
+	}
+	sort.SliceStable(subs, func(i, j int) bool {
+		ri, iOK := rank[subs[i].ID]
+		rj, jOK := rank[subs[j].ID]
+		switch {
+		case iOK && jOK:
+			return ri < rj
+		case iOK:
+			return true
+		case jOK:
+			return false
+		}
+		return false
+	})
+	return subs, nil
 }
 
 // HandleSubscriptionsUpdates serves GET /api/jbox/subscriptions/updates.

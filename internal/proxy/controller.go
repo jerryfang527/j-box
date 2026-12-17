@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -15,6 +16,14 @@ import (
 	"github.com/coder/websocket"
 
 	"jbox/internal/configapi"
+)
+
+const (
+	// wsReadLimit caps a single WebSocket message read from either side (4 MB).
+	wsReadLimit int64 = 4 << 20
+	// wsWriteTimeout bounds a single WebSocket frame write so a slow consumer
+	// cannot block the pump goroutine forever.
+	wsWriteTimeout = 15 * time.Second
 )
 
 // Controller proxies Clash API HTTP and WebSocket requests to the active kernel.
@@ -159,13 +168,18 @@ func isInternalHiddenGroup(name string) bool {
 
 // HandleWS proxies /api/controller-ws/{path...} to the kernel Clash WebSocket endpoint.
 func (c *Controller) HandleWS(w http.ResponseWriter, r *http.Request) {
+	if !allowedWSOrigin(r) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
 	clientConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
+		OriginPatterns: wsOriginPatterns(r),
 	})
 	if err != nil {
 		return
 	}
 	defer clientConn.CloseNow()
+	clientConn.SetReadLimit(wsReadLimit)
 
 	wsTarget := strings.Replace(c.targetBase(), "http://", "ws://", 1)
 	subPath := strings.TrimPrefix(r.URL.Path, "/api/controller-ws")
@@ -189,11 +203,74 @@ func (c *Controller) HandleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer upstreamConn.CloseNow()
+	upstreamConn.SetReadLimit(wsReadLimit)
 
 	errCh := make(chan error, 2)
 	go pumpWS(r.Context(), clientConn, upstreamConn, errCh)
 	go pumpWS(r.Context(), upstreamConn, clientConn, errCh)
 	<-errCh
+}
+
+// allowedWSOrigin validates the Origin header against r.Host. Requests without an
+// Origin header come from non-browser clients and are allowed; browser requests
+// must either match the request hostname or originate from a loopback page.
+func allowedWSOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	originHost := strings.ToLower(u.Hostname())
+	if originHost == "" {
+		return false
+	}
+	if isLoopbackHost(originHost) {
+		return true
+	}
+	reqHost := strings.ToLower(requestHostname(r.Host))
+	return reqHost != "" && originHost == reqHost
+}
+
+func requestHostname(hostport string) string {
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		return strings.Trim(h, "[]")
+	}
+	return strings.Trim(hostport, "[]")
+}
+
+func isLoopbackHost(host string) bool {
+	switch strings.ToLower(host) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
+// wsOriginPatterns mirrors the hosts accepted by allowedWSOrigin so the
+// websocket library's own origin check (which accepts only an exact r.Host
+// match) agrees with it. allowedWSOrigin remains the authoritative gate.
+func wsOriginPatterns(r *http.Request) []string {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return nil
+	}
+	if u, err := url.Parse(origin); err == nil && strings.ContainsAny(u.Host, "[]*?\\") {
+		// IPv6 literals contain characters that are special in path.Match.
+		return []string{"*"}
+	}
+	candidates := []string{strings.ToLower(requestHostname(r.Host)), "localhost", "127.0.0.1", "::1"}
+	patterns := make([]string, 0, len(candidates)*2)
+	for _, h := range candidates {
+		if h == "" {
+			continue
+		}
+		patterns = append(patterns, h, h+":*")
+	}
+	return patterns
 }
 
 func pumpWS(ctx context.Context, dst, src *websocket.Conn, errCh chan<- error) {
@@ -203,7 +280,10 @@ func pumpWS(ctx context.Context, dst, src *websocket.Conn, errCh chan<- error) {
 			errCh <- err
 			return
 		}
-		if err := dst.Write(ctx, typ, data); err != nil {
+		writeCtx, cancel := context.WithTimeout(ctx, wsWriteTimeout)
+		err = dst.Write(writeCtx, typ, data)
+		cancel()
+		if err != nil {
 			errCh <- err
 			return
 		}

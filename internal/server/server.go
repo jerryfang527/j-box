@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"jbox/internal/apikey"
 	"jbox/internal/assets"
 	"jbox/internal/auth"
 	"jbox/internal/collector"
@@ -16,7 +17,9 @@ import (
 	"jbox/internal/mosdns"
 	"jbox/internal/probe"
 	"jbox/internal/proxy"
+	"jbox/internal/secretseal"
 	"jbox/internal/storage"
+	"jbox/internal/wanexit"
 )
 
 // Dependencies holds all initialized backend services.
@@ -27,9 +30,50 @@ type Dependencies struct {
 	Auth     *auth.Manager
 }
 
+// Server wraps the panel HTTP handler together with the lifecycle context that
+// every background goroutine (auto-update, traffic collection, probing, CPU
+// sampling, ...) is bound to.
+type Server struct {
+	Handler http.Handler
+	cancel  context.CancelFunc
+	done    <-chan struct{}
+	ctx     context.Context
+}
+
+// Done is closed once Shutdown has cancelled all background loops.
+func (s *Server) Done() <-chan struct{} { return s.done }
+
+// Context exposes the panel lifecycle context (cancelled by Shutdown).
+func (s *Server) Context() context.Context { return s.ctx }
+
+// ServeHTTP delegates to the wrapped handler.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.Handler.ServeHTTP(w, r)
+}
+
+// Shutdown cancels all background goroutines started by New. ctx is honoured
+// for future teardown steps that may need a deadline; cancellation itself is
+// immediate.
+func (s *Server) Shutdown(ctx context.Context) error {
+	if s.cancel != nil {
+		s.cancel()
+	}
+	if s.done != nil {
+		select {
+		case <-s.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
 // New builds the main HTTP handler matching the Jbox panel API surface.
-func New(deps Dependencies) http.Handler {
+func New(deps Dependencies) *Server {
 	cfgSvc := configapi.NewService(deps.Store)
+	if deps.RootDir != "" {
+		cfgSvc.Sealer = secretseal.NewSealer(filepath.Join(deps.RootDir, "secret.key"))
+	}
 	ctrlCfg := func() (string, string) {
 		p := cfgSvc.GetProfile()
 		return p.ControllerAddr, p.ControllerSec
@@ -71,18 +115,28 @@ func New(deps Dependencies) http.Handler {
 		return recs, sum.Total, sum.Blocked, sum.Total - sum.Blocked
 	}
 	cfSvc := contentfilter.NewService(deps.Store)
+	wanMgr := wanexit.NewManager(deps.Store)
+	apiKeyMgr, _ := apikey.NewManager(deps.Store)
 	colSvc := collector.NewService(deps.RootDir, deps.Store)
 	colSvc.ProfileProvider = cfgSvc.GetProfile
 	cfgSvc.OnConfigChanged = kernelMgr.ReloadIfRunning
 	cfgSvc.OnSubRefreshed = probeMgr.TriggerAIFilterAsync
 	colSvc.OnBackupImported = kernelMgr.ReloadIfRunning
 
-	bgCtx := context.Background()
+	bgCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		<-bgCtx.Done()
+		close(done)
+	}()
 	go cfgSvc.StartAutoUpdateLoop(bgCtx)
 	go probeMgr.StartFailoverLoop(bgCtx)
 	go probeMgr.StartAIFilterLoop(bgCtx)
 	go colSvc.StartTrafficLoop(bgCtx, ctrlCfg)
 	go mosdnsMgr.StartMaintenanceLoop(bgCtx)
+	go wanMgr.Start(bgCtx)
+	colSvc.StartCPUSampler(bgCtx)
+	colSvc.StartAutoUpdater(bgCtx)
 
 	root := http.NewServeMux()
 
@@ -232,12 +286,28 @@ func New(deps Dependencies) http.Handler {
 		_, _ = w.Write([]byte(`{"icons":[],"items":[]}`))
 	})
 
+	// Multi-WAN exits & API Keys management
+	wanMgr.RegisterRoutes(api)
+	if apiKeyMgr != nil {
+		apiKeyMgr.RegisterRoutes(api)
+	}
+
 	// Clash API reverse proxy (HTTP + WebSocket)
 	api.HandleFunc("/api/controller", ctrlProxy.HandleHTTP)
 	api.HandleFunc("/api/controller/", ctrlProxy.HandleHTTP)
 	api.HandleFunc("/api/controller-ws/", ctrlProxy.HandleWS)
 
-	protected := deps.Auth.Middleware(api)
+	sessionProtected := deps.Auth.Middleware(api)
+	var protected http.Handler = sessionProtected
+	if apiKeyMgr != nil {
+		protected = apiKeyMgr.GuardMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if apikey.IsAPIKeyContext(r.Context()) {
+				api.ServeHTTP(w, r)
+				return
+			}
+			sessionProtected.ServeHTTP(w, r)
+		}))
+	}
 	root.Handle("/api/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/openbox/") || r.URL.Path == "/api/openbox" {
 			r2 := r.Clone(r.Context())
@@ -252,5 +322,5 @@ func New(deps Dependencies) http.Handler {
 	distDir := filepath.Join(deps.RootDir, "panel", "dist")
 	root.Handle("/", assets.Handler(distDir))
 
-	return root
+	return &Server{Handler: root, cancel: cancel, done: done, ctx: bgCtx}
 }

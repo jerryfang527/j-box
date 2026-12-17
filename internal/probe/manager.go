@@ -35,18 +35,49 @@ type Manager struct {
 	aiFilter        aiFilterState
 	onGroupsUpdated func()
 	onAutoRestart   func()
-	siteClientOnce  sync.Once
+	siteClientMu    sync.Mutex
 	siteClient      *http.Client
+	siteClientPort  int
+}
+
+// probeHTTPTransport is shared by all probe HTTP clients so connections are
+// pooled and closed instead of leaking a fresh Transport per request.
+var probeHTTPTransport = &http.Transport{
+	MaxIdleConns:        100,
+	MaxIdleConnsPerHost: 16,
+	IdleConnTimeout:     90 * time.Second,
+}
+
+func newProbeClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, Transport: probeHTTPTransport}
 }
 
 // SetOnGroupsUpdated registers a callback invoked after AI-filtered groups are persisted.
 func (m *Manager) SetOnGroupsUpdated(fn func()) {
+	m.mu.Lock()
 	m.onGroupsUpdated = fn
+	m.mu.Unlock()
 }
 
 // SetOnAutoRestart registers a callback to restart the core after AI-filtered groups update.
 func (m *Manager) SetOnAutoRestart(fn func()) {
+	m.mu.Lock()
 	m.onAutoRestart = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) getOnGroupsUpdated() func() {
+	m.mu.RLock()
+	fn := m.onGroupsUpdated
+	m.mu.RUnlock()
+	return fn
+}
+
+func (m *Manager) getOnAutoRestart() func() {
+	m.mu.RLock()
+	fn := m.onAutoRestart
+	m.mu.RUnlock()
+	return fn
 }
 
 // NewManager creates a probe Manager.
@@ -54,7 +85,7 @@ func NewManager(store *storage.Store, ctrlConfig ControllerConfigFunc) *Manager 
 	m := &Manager{
 		store:      store,
 		ctrlConfig: ctrlConfig,
-		client:     &http.Client{Timeout: 8 * time.Second},
+		client:     newProbeClient(8 * time.Second),
 		failCounts: make(map[string]int),
 	}
 	m.latencyVer.Store(1)
@@ -133,7 +164,7 @@ func (m *Manager) probeGroupDelays(addr, secret string) (map[string]int, bool) {
 	if secret != "" {
 		req.Header.Set("Authorization", "Bearer "+secret)
 	}
-	resp, err := (&http.Client{Timeout: 45 * time.Second}).Do(req)
+	resp, err := newProbeClient(45 * time.Second).Do(req)
 	if err != nil {
 		return nil, false
 	}
@@ -188,17 +219,16 @@ func (m *Manager) probeNodes(nodes []storage.Node, forceTCPFallback bool) []map[
 				ms, method = m.measureNode(node, forceTCPFallback)
 			}
 
+			failCount := 0
 			m.mu.Lock()
 			if ms > 0 {
 				m.failCounts[node.Tag] = 0
 			} else {
 				m.failCounts[node.Tag]++
-				fails := m.failCounts[node.Tag]
-				if node.LatencyMs > 0 && fails < 2 {
-					ms = node.LatencyMs
-				} else {
-					ms = 0
-				}
+				failCount = m.failCounts[node.Tag]
+				// A failed probe must never reuse the previous latency as if
+				// this probe had succeeded; record the failure instead.
+				ms = 0
 			}
 			m.mu.Unlock()
 
@@ -210,6 +240,8 @@ func (m *Manager) probeNodes(nodes []storage.Node, forceTCPFallback bool) []map[
 				"latencyMs": ms,
 				"score":     score,
 				"method":    method,
+				"ok":        ms > 0,
+				"failCount": failCount,
 			}
 		}(i, n)
 	}
@@ -532,6 +564,15 @@ func (m *Manager) HandleNodesLatency(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"results": out})
 }
 
+func nodeRegionLabel(n storage.Node) string {
+	for _, k := range []string{"region", "country", "countryCode"} {
+		if v, ok := n.Extra[k].(string); ok && strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 // HandleNodeQuality serves GET /api/jbox/node-quality and /api/jbox/node-quality/scores.
 func (m *Manager) HandleNodeQuality(w http.ResponseWriter, r *http.Request) {
 	nodes, err := m.store.ListNodes(true)
@@ -547,11 +588,18 @@ func (m *Manager) HandleNodeQuality(w http.ResponseWriter, r *http.Request) {
 	last := m.last
 	m.mu.RUnlock()
 
+	sampleSummaries := make(map[string]nodeSampleSummary, len(nodes))
+	for _, n := range nodes {
+		if _, ok := sampleSummaries[n.Tag]; !ok {
+			sampleSummaries[n.Tag] = m.summarizeNodeSamples(n.Tag, 50)
+		}
+	}
+
 	detailsID := r.URL.Query().Get("details")
 	subSummaries := make([]map[string]any, 0, len(subs))
 	for _, s := range subs {
 		var total, up, down, unknown int
-		var sumLat, sumScore float64
+		var sumLat, sumScore, sumJitter float64
 		var subNodes []map[string]any
 		nowMs := time.Now().UnixMilli()
 		for _, n := range nodes {
@@ -559,14 +607,20 @@ func (m *Manager) HandleNodeQuality(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			total++
+			sum := sampleSummaries[n.Tag]
 			state := "unknown"
 			availNode := 0.0
 			if n.LatencyMs > 0 {
 				up++
 				sumLat += float64(n.LatencyMs)
 				sumScore += n.QualityScore
+				sumJitter += sum.JitterMs
 				state = "healthy"
-				availNode = 100.0
+				if sum.Checks > 0 {
+					availNode = float64(sum.Up) * 100 / float64(sum.Checks)
+				} else {
+					availNode = 100.0
+				}
 			} else if n.LatencyMs < 0 {
 				down++
 				state = "down"
@@ -574,30 +628,26 @@ func (m *Manager) HandleNodeQuality(w http.ResponseWriter, r *http.Request) {
 				unknown++
 			}
 			if detailsID == s.ID {
-				dl := 0.0
-				if n.LatencyMs > 0 {
-					dl = float64(int(40000.0/(float64(n.LatencyMs)+100.0)*10)) / 10
-				}
 				subNodes = append(subNodes, map[string]any{
 					"activeMs":       0,
 					"availability":   availNode,
-					"checks":         10,
+					"checks":         sum.Checks,
 					"down":           0,
-					"download":       dl,
-					"downloadAt":     nowMs,
+					"download":       0.0,
+					"downloadAt":     0,
 					"downloadFailed": false,
 					"downloadStale":  false,
-					"firstAt":        nowMs - 3600000,
+					"firstAt":        sum.FirstAt,
 					"inactive":       false,
-					"jitter":         12,
-					"lastAt":         nowMs,
+					"jitter":         math.Round(sum.JitterMs*100) / 100,
+					"lastAt":         sum.LastAt,
 					"latency":        n.LatencyMs,
-					"lowerBound":     true,
+					"lowerBound":     false,
 					"protocol":       n.Protocol,
-					"provisional":    true,
-					"region":         "US",
+					"provisional":    sum.Checks == 0,
+					"region":         nodeRegionLabel(n),
 					"score":          math.Round(n.QualityScore),
-					"scoreAt":        nowMs,
+					"scoreAt":        sum.LastAt,
 					"scoreStale":     false,
 					"state":          state,
 					"tag":            n.Tag,
@@ -608,9 +658,11 @@ func (m *Manager) HandleNodeQuality(w http.ResponseWriter, r *http.Request) {
 		}
 		avgLat := 0.0
 		avgScore := 0.0
+		avgJitter := 0.0
 		if up > 0 {
 			avgLat = math.Round(sumLat / float64(up))
 			avgScore = math.Round(sumScore / float64(up))
+			avgJitter = math.Round(sumJitter/float64(up)*100) / 100
 		}
 		avail := 0.0
 		cov := 0.0
@@ -621,13 +673,6 @@ func (m *Manager) HandleNodeQuality(w http.ResponseWriter, r *http.Request) {
 		grade := "good"
 		if avgScore < 60 {
 			grade = "fair"
-		}
-		dlMbps := 0.0
-		if avgLat > 0 {
-			dlMbps = math.Round(40000.0 / (avgLat + 100.0))
-			if dlMbps > 500 {
-				dlMbps = 500
-			}
 		}
 		entry := map[string]any{
 			"id":             s.ID,
@@ -647,14 +692,14 @@ func (m *Manager) HandleNodeQuality(w http.ResponseWriter, r *http.Request) {
 			"scoreStale":     false,
 			"grade":          grade,
 			"latency":        avgLat,
-			"jitter":         12,
+			"jitter":         avgJitter,
 			"checks":         up,
 			"failed":         down,
-			"download":       dlMbps,
+			"download":       0.0,
 			"upload":         nil,
-			"activeMs":       158000,
-			"bandwidthCheck": true,
-			"bandwidthCount": up,
+			"activeMs":       0,
+			"bandwidthCheck": false,
+			"bandwidthCount": 0,
 			"provisional":    false,
 		}
 		if detailsID == s.ID {
@@ -785,15 +830,124 @@ func tcpPing(host string, port int, timeout time.Duration) int {
 	return ms
 }
 
-func computeScore(latencyMs int) float64 {
+// latencyTierScore maps a positive latency to a nonlinear 0..100 quality score.
+// Tiers are piecewise linear and continuous:
+//   - <80ms:   95..100
+//   - 80-200ms: 95..75
+//   - 200-500ms: 75..40
+//   - >500ms: decays linearly from 40 to 0 at 2000ms
+func latencyTierScore(latencyMs int) float64 {
 	if latencyMs <= 0 {
 		return 0
 	}
-	score := 100.0 - float64(latencyMs)/10.0
-	if score < 1 {
-		score = 1
+	ms := float64(latencyMs)
+	switch {
+	case ms < 80:
+		return 95 + 5*(1-ms/80)
+	case ms <= 200:
+		return 95 - 20*(ms-80)/120
+	case ms <= 500:
+		return 75 - 35*(ms-200)/300
+	case ms < 2000:
+		return 40 * (1 - (ms-500)/1500)
+	default:
+		return 0
+	}
+}
+
+// computeScore scores a probe using a nonlinear latency curve, optional
+// availability (successRate 0..1, default 1) and jitter penalty in ms
+// (default 0). Score is clamped to 0..100.
+func computeScore(latencyMs int, metrics ...float64) float64 {
+	if latencyMs <= 0 {
+		return 0
+	}
+	successRate := 1.0
+	jitterMs := 0.0
+	if len(metrics) > 0 {
+		successRate = metrics[0]
+	}
+	if len(metrics) > 1 {
+		jitterMs = metrics[1]
+	}
+	if successRate > 1 {
+		successRate /= 100
+	}
+	if successRate < 0 {
+		successRate = 0
+	}
+	if jitterMs < 0 {
+		jitterMs = 0
+	}
+	score := latencyTierScore(latencyMs)
+	score -= jitterMs * 0.05
+	score *= successRate
+	if score < 0 {
+		score = 0
+	}
+	if score > 100 {
+		score = 100
 	}
 	return score
+}
+
+type nodeSampleSummary struct {
+	Checks   int
+	Up       int
+	JitterMs float64
+	FirstAt  int64
+	LastAt   int64
+}
+
+func parseSampleTime(raw string) int64 {
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UnixMilli()
+	}
+	if t, err := time.Parse("2006-01-02 15:04:05", raw); err == nil {
+		return t.UnixMilli()
+	}
+	return 0
+}
+
+// summarizeNodeSamples derives checks, success and jitter from real stored samples.
+func (m *Manager) summarizeNodeSamples(tag string, limit int) nodeSampleSummary {
+	var sum nodeSampleSummary
+	if m == nil || m.store == nil || tag == "" {
+		return sum
+	}
+	samples, err := m.store.ListLatencySamples(tag, limit)
+	if err != nil || len(samples) == 0 {
+		return sum
+	}
+	sum.Checks = len(samples)
+	lats := make([]int, 0, len(samples))
+	for _, s := range samples {
+		at := parseSampleTime(s.SampledAt)
+		if at > 0 {
+			if sum.FirstAt == 0 || at < sum.FirstAt {
+				sum.FirstAt = at
+			}
+			if at > sum.LastAt {
+				sum.LastAt = at
+			}
+		}
+		if s.LatencyMs > 0 {
+			sum.Up++
+			lats = append(lats, s.LatencyMs)
+		}
+	}
+	if len(lats) >= 2 {
+		var total float64
+		for i := 1; i < len(lats); i++ {
+			d := lats[i] - lats[i-1]
+			if d < 0 {
+				d = -d
+			}
+			total += float64(d)
+		}
+		sum.JitterMs = total / float64(len(lats)-1)
+	}
+	return sum
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

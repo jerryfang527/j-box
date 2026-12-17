@@ -28,10 +28,74 @@ type geoInfo struct {
 	ASNOwner string
 }
 
-var (
-	geoCacheMu sync.Mutex
-	geoCache   = map[string]geoInfo{}
+type geoCacheEntry struct {
+	info      geoInfo
+	expiresAt time.Time
+	seq       uint64
+}
+
+const (
+	geoCacheTTL        = time.Hour
+	geoCacheMaxEntries = 5000
 )
+
+var (
+	geoCacheMu  sync.Mutex
+	geoCache    = map[string]geoCacheEntry{}
+	geoCacheSeq uint64
+	// geoLookupBaseURL is overridable in tests.
+	geoLookupBaseURL = "http://ip-api.com/json/"
+)
+
+func geoCacheGet(ip string, now time.Time) (geoInfo, bool) {
+	geoCacheMu.Lock()
+	defer geoCacheMu.Unlock()
+	entry, ok := geoCache[ip]
+	if !ok {
+		return geoInfo{}, false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(geoCache, ip)
+		return geoInfo{}, false
+	}
+	return entry.info, true
+}
+
+func geoCachePut(ip string, info geoInfo, now time.Time) {
+	geoCacheMu.Lock()
+	defer geoCacheMu.Unlock()
+	if _, exists := geoCache[ip]; !exists && len(geoCache) >= geoCacheMaxEntries {
+		for k, e := range geoCache {
+			if !now.Before(e.expiresAt) {
+				delete(geoCache, k)
+			}
+		}
+	}
+	for {
+		if _, exists := geoCache[ip]; exists || len(geoCache) < geoCacheMaxEntries {
+			break
+		}
+		oldestKey := ""
+		var oldestExpiry time.Time
+		var oldestSeq uint64
+		first := true
+		for k, e := range geoCache {
+			if first || e.expiresAt.Before(oldestExpiry) ||
+				(e.expiresAt.Equal(oldestExpiry) && e.seq < oldestSeq) {
+				oldestKey = k
+				oldestExpiry = e.expiresAt
+				oldestSeq = e.seq
+				first = false
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(geoCache, oldestKey)
+	}
+	geoCacheSeq++
+	geoCache[ip] = geoCacheEntry{info: info, expiresAt: now.Add(geoCacheTTL), seq: geoCacheSeq}
+}
 
 func inferCountryFromTag(tag string) string {
 	upper := strings.ToUpper(tag)
@@ -94,56 +158,134 @@ func resolveHostIPs(host string) (v4 []string, v6 []string, errMsg string) {
 }
 
 func lookupGeoInfo(ip, fallbackTag string) geoInfo {
-	if ip != "" {
-		geoCacheMu.Lock()
-		if cached, ok := geoCache[ip]; ok {
-			geoCacheMu.Unlock()
-			return cached
-		}
-		geoCacheMu.Unlock()
+	_ = fallbackTag
+	info, _ := lookupGeoInfoE(ip)
+	return info
+}
 
-		client := &http.Client{Timeout: 2 * time.Second}
-		resp, err := client.Get("http://ip-api.com/json/" + ip + "?fields=status,countryCode,regionName,city,as,isp")
-		if err == nil {
-			defer resp.Body.Close()
-			var data struct {
-				Status      string `json:"status"`
-				CountryCode string `json:"countryCode"`
-				RegionName  string `json:"regionName"`
-				City        string `json:"city"`
-				AS          string `json:"as"`
-				ISP         string `json:"isp"`
-			}
-			if json.NewDecoder(resp.Body).Decode(&data) == nil && data.Status == "success" {
-				asn := ""
-				owner := data.ISP
-				if parts := strings.SplitN(data.AS, " ", 2); len(parts) > 0 {
-					asn = parts[0]
-					if len(parts) > 1 && owner == "" {
-						owner = parts[1]
-					}
-				}
-				info := geoInfo{
-					Country:  data.CountryCode,
-					Region:   data.RegionName,
-					City:     data.City,
-					ASN:      asn,
-					ASNOwner: owner,
-				}
-				geoCacheMu.Lock()
-				geoCache[ip] = info
-				geoCacheMu.Unlock()
-				return info
-			}
+// lookupGeoInfoE performs a real geo lookup. On failure it returns an empty
+// info value plus the error; it never fabricates an ASN/owner fallback.
+func lookupGeoInfoE(ip string) (geoInfo, error) {
+	if strings.TrimSpace(ip) == "" {
+		return geoInfo{}, fmt.Errorf("missing ip")
+	}
+	now := time.Now()
+	if cached, ok := geoCacheGet(ip, now); ok {
+		return cached, nil
+	}
+	resp, err := newProbeClient(2 * time.Second).Get(
+		geoLookupBaseURL + url.PathEscape(ip) +
+			"?fields=status,countryCode,regionName,city,as,isp",
+	)
+	if err != nil {
+		return geoInfo{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return geoInfo{}, fmt.Errorf("geo lookup http %d", resp.StatusCode)
+	}
+	var data struct {
+		Status      string `json:"status"`
+		CountryCode string `json:"countryCode"`
+		RegionName  string `json:"regionName"`
+		City        string `json:"city"`
+		AS          string `json:"as"`
+		ISP         string `json:"isp"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		return geoInfo{}, err
+	}
+	if data.Status != "success" {
+		return geoInfo{}, fmt.Errorf("geo lookup status %q", data.Status)
+	}
+	asn := ""
+	owner := data.ISP
+	if parts := strings.SplitN(data.AS, " ", 2); len(parts) > 0 {
+		asn = parts[0]
+		if len(parts) > 1 && owner == "" {
+			owner = parts[1]
 		}
 	}
-	cc := inferCountryFromTag(fallbackTag)
-	return geoInfo{
-		Country:  cc,
-		City:     cc,
-		ASN:      "AS13335",
-		ASNOwner: "Cloudflare, Inc.",
+	info := geoInfo{
+		Country:  data.CountryCode,
+		Region:   data.RegionName,
+		City:     data.City,
+		ASN:      asn,
+		ASNOwner: owner,
 	}
+	geoCachePut(ip, info, now)
+	return info, nil
+}
+
+// exitProbeURL is the proxied endpoint used to discover real exit IP info.
+var exitProbeURL = "http://ip-api.com/json/?fields=status,query,countryCode,regionName,city,as,isp"
+
+type exitProbeResult struct {
+	IP  string
+	Geo geoInfo
+}
+
+// probeExitViaProxy performs a real HTTP probe through the local mixed proxy
+// port to discover the actual exit IP. It never falls back to entry IP data.
+func probeExitViaProxy(ctx context.Context, mixedPort int) (exitProbeResult, error) {
+	if mixedPort <= 0 {
+		mixedPort = 7890
+	}
+	pxURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", mixedPort))
+	if err != nil {
+		return exitProbeResult{}, err
+	}
+	tr := &http.Transport{
+		Proxy:             http.ProxyURL(pxURL),
+		DisableKeepAlives: true,
+	}
+	defer tr.CloseIdleConnections()
+	cli := &http.Client{Timeout: 6 * time.Second, Transport: tr}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, exitProbeURL, nil)
+	if err != nil {
+		return exitProbeResult{}, err
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return exitProbeResult{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return exitProbeResult{}, fmt.Errorf("exit probe http %d", resp.StatusCode)
+	}
+	var data struct {
+		Status      string `json:"status"`
+		Query       string `json:"query"`
+		CountryCode string `json:"countryCode"`
+		RegionName  string `json:"regionName"`
+		City        string `json:"city"`
+		AS          string `json:"as"`
+		ISP         string `json:"isp"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&data); err != nil {
+		return exitProbeResult{}, err
+	}
+	if data.Status != "success" || data.Query == "" {
+		return exitProbeResult{}, fmt.Errorf("exit probe status %q", data.Status)
+	}
+	asn := ""
+	owner := data.ISP
+	if parts := strings.SplitN(data.AS, " ", 2); len(parts) > 0 {
+		asn = parts[0]
+		if len(parts) > 1 && owner == "" {
+			owner = parts[1]
+		}
+	}
+	return exitProbeResult{
+		IP: data.Query,
+		Geo: geoInfo{
+			Country:  data.CountryCode,
+			Region:   data.RegionName,
+			City:     data.City,
+			ASN:      asn,
+			ASNOwner: owner,
+		},
+	}, nil
 }
 
 // HandleNodeInfo serves /api/jbox/node-info/{tag}, /exit, /entry-country, and /sharing/{ip}.
@@ -226,55 +368,62 @@ func (m *Manager) HandleNodeInfo(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if strings.HasSuffix(path, "/entry-country") {
-		geo := lookupGeoInfo(primaryIP, tag)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"country": geo.Country,
-		})
+		geo, err := lookupGeoInfoE(primaryIP)
+		payload := map[string]any{"country": geo.Country}
+		if err != nil {
+			payload["error"] = err.Error()
+		}
+		writeJSON(w, http.StatusOK, payload)
 		return
 	}
 
 	if strings.HasSuffix(path, "/exit") {
-		geo := lookupGeoInfo(primaryIP, tag)
-		loc := geo.Country
-		if geo.City != "" && geo.City != geo.Country {
-			loc = geo.Country + " · " + geo.City
+		mixedPort, _ := m.loadProfileChainConfig()
+		res, err := probeExitViaProxy(r.Context(), mixedPort)
+		nowMs := time.Now().UnixMilli()
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":       false,
+				"ip":       "",
+				"ipv6":     primaryV6,
+				"country":  "",
+				"location": "",
+				"asn":      "",
+				"asnOwner": "",
+				"source":   "ip-api.com",
+				"at":       nowMs,
+				"error":    err.Error(),
+			})
+			return
 		}
-		if geo.ASN != "" {
-			loc += " — " + geo.ASN
+		loc := res.Geo.Country
+		if res.Geo.City != "" && res.Geo.City != res.Geo.Country {
+			loc += " · " + res.Geo.City
+		}
+		if res.Geo.ASN != "" {
+			loc += " — " + res.Geo.ASN
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ip":                primaryIP,
+			"ok":                true,
+			"ip":                res.IP,
 			"ipv6":              primaryV6,
-			"country":           geo.Country,
+			"country":           res.Geo.Country,
 			"location":          loc,
-			"asn":               geo.ASN,
-			"asnOwner":          geo.ASNOwner,
-			"ipType":            "hosting",
-			"proxyType":         "datacenter",
-			"native":            false,
-			"registeredCountry": geo.Country,
-			"source":            "ip.net.coffee",
-			"trustScore":        88,
-			"at":                time.Now().UnixMilli(),
-			"riskAssessment": map[string]any{
-				"abuseScore":    0.002,
-				"abuseLevel":    "low",
-				"httpBlacklist": 0,
-				"rpki":          "valid",
-				"threats":       []any{},
-				"vpn":           false,
-				"proxy":         false,
-				"tor":           false,
-				"crawler":       false,
-				"traffic":       map[string]any{"human": 98.5, "bot": 1.5},
-			},
+			"asn":               res.Geo.ASN,
+			"asnOwner":          res.Geo.ASNOwner,
+			"registeredCountry": res.Geo.Country,
+			"source":            "ip-api.com",
+			"at":                nowMs,
+			"error":             "",
 		})
 		return
 	}
 
-	entryCountry := inferCountryFromTag(tag)
+	entryCountry := ""
 	if primaryIP != "" {
-		entryCountry = lookupGeoInfo(primaryIP, tag).Country
+		if geo, err := lookupGeoInfoE(primaryIP); err == nil {
+			entryCountry = geo.Country
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"tag":      tag,
@@ -397,15 +546,18 @@ func (m *Manager) HandleSiteLatency(w http.ResponseWriter, r *http.Request) {
 
 		results := make([]siteResult, len(inputs))
 		var wg sync.WaitGroup
+		sem := make(chan struct{}, 8)
 		for i, in := range inputs {
 			wg.Add(1)
 			go func(idx int, item siteInput) {
 				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
 				u := item.URL
 				if u == "" {
 					u = "https://www.gstatic.com/generate_204"
 				}
-				req, err := http.NewRequest(http.MethodGet, u, nil)
+				req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, u, nil)
 				if err != nil {
 					results[idx] = siteResult{ID: item.ID, URL: u, MS: nil, LatencyMs: -1, OK: false, Error: err.Error()}
 					return
@@ -465,28 +617,39 @@ func (m *Manager) HandleSiteLatency(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Manager) getSiteLatencyClient() *http.Client {
-	m.siteClientOnce.Do(func() {
-		proxyURL, _ := url.Parse("http://127.0.0.1:7890")
-		tr := &http.Transport{
-			MaxIdleConns:        32,
-			MaxIdleConnsPerHost: 8,
-			IdleConnTimeout:     90 * time.Second,
-			Proxy: func(req *http.Request) (*url.URL, error) {
-				if conn, err := net.DialTimeout("tcp", "127.0.0.1:7890", 150*time.Millisecond); err == nil {
-					_ = conn.Close()
-					return proxyURL, nil
-				}
-				return nil, nil
-			},
-		}
-		m.siteClient = &http.Client{
-			Timeout:   6 * time.Second,
-			Transport: tr,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
-	})
+	mixedPort, _ := m.loadProfileChainConfig()
+	if mixedPort <= 0 {
+		mixedPort = 7890
+	}
+	m.siteClientMu.Lock()
+	defer m.siteClientMu.Unlock()
+	if m.siteClient != nil && m.siteClientPort == mixedPort {
+		return m.siteClient
+	}
+	if old, ok := m.siteClient.Transport.(*http.Transport); ok && old != nil {
+		old.CloseIdleConnections()
+	}
+	proxyURL, _ := url.Parse("http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(mixedPort)))
+	tr := &http.Transport{
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     90 * time.Second,
+		Proxy: func(req *http.Request) (*url.URL, error) {
+			if conn, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(mixedPort), 150*time.Millisecond); err == nil {
+				_ = conn.Close()
+				return proxyURL, nil
+			}
+			return nil, nil
+		},
+	}
+	m.siteClient = &http.Client{
+		Timeout:   6 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	m.siteClientPort = mixedPort
 	return m.siteClient
 }
 
@@ -534,7 +697,7 @@ func (m *Manager) HandleLatencyHistory(w http.ResponseWriter, r *http.Request) {
 				if sec != "" {
 					req.Header.Set("Authorization", "Bearer "+sec)
 				}
-				if resp, err := (&http.Client{Timeout: 1200 * time.Millisecond}).Do(req); err == nil {
+				if resp, err := newProbeClient(1200 * time.Millisecond).Do(req); err == nil {
 					var pxResp struct {
 						Proxies map[string]struct {
 							All     []string `json:"all"`
@@ -689,7 +852,7 @@ func (m *Manager) resolveUpstreamVia(upstream string) string {
 	if secret != "" {
 		req.Header.Set("Authorization", "Bearer "+secret)
 	}
-	resp, err := (&http.Client{Timeout: 1500 * time.Millisecond}).Do(req)
+	resp, err := newProbeClient(1500 * time.Millisecond).Do(req)
 	if err != nil {
 		return upstream
 	}
@@ -886,9 +1049,11 @@ func fetchChainExitIPBody(ctx context.Context, mixedPort int, landingHost string
 		return map[string]any{"ok": false, "error": "unresolvable landing host"}
 	}
 	pxURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", mixedPort))
+	tr := &http.Transport{Proxy: http.ProxyURL(pxURL), DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
 	cli := &http.Client{
 		Timeout:   4 * time.Second,
-		Transport: &http.Transport{Proxy: http.ProxyURL(pxURL)},
+		Transport: tr,
 	}
 	// Primary: Net.Coffee JSON
 	lookupURL := "https://ip.net.coffee/api/ipv2/lookup/" + url.PathEscape(ip.String())

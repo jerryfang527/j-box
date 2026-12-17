@@ -4,8 +4,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -13,7 +16,8 @@ import (
 
 // Store wraps the SQLite database used by jbox-panel.
 type Store struct {
-	db *sql.DB
+	db            *sql.DB
+	latencyWrites atomic.Int64
 }
 
 // AutoUpdateConfig represents a subscription's periodic update schedule.
@@ -111,12 +115,59 @@ func Open(dbPath string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
+	// SQLite allows a single writer at a time. Serializing all access through one
+	// pooled connection avoids SQLITE_BUSY races between concurrent requests.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(0)
+
+	var busyTimeout int
+	if err := db.QueryRow(`PRAGMA busy_timeout=5000;`).Scan(&busyTimeout); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("set busy_timeout: %w", err)
+	}
+	var journalMode string
+	if err := db.QueryRow(`PRAGMA journal_mode=WAL;`).Scan(&journalMode); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("set journal_mode: %w", err)
+	}
+	if err := checkIntegrity(db); err != nil {
+		log.Printf("storage: sqlite integrity check failed for %s: %v", dbPath, err)
+	}
+
 	s := &Store{db: db}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return s, nil
+}
+
+// checkIntegrity runs PRAGMA quick_check and reports any non-"ok" result rows.
+func checkIntegrity(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA quick_check;`)
+	if err != nil {
+		return fmt.Errorf("quick_check query: %w", err)
+	}
+	defer rows.Close()
+	var problems []string
+	for rows.Next() {
+		var res string
+		if scanErr := rows.Scan(&res); scanErr != nil {
+			problems = append(problems, scanErr.Error())
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(res), "ok") {
+			problems = append(problems, strings.TrimSpace(res))
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("quick_check rows: %w", err)
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("%d problem(s) reported by quick_check: %s", len(problems), strings.Join(problems, "; "))
+	}
+	return nil
 }
 
 // Close closes the underlying database connection.
@@ -216,6 +267,7 @@ func (s *Store) migrate() error {
 			content TEXT NOT NULL DEFAULT '',
 			updated_at TEXT NOT NULL
 		);`,
+		authSessionsSchema,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {

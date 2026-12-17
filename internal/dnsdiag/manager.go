@@ -3,7 +3,6 @@ package dnsdiag
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"net/http"
 	"strconv"
 	"time"
@@ -16,6 +15,8 @@ type Manager struct {
 	store           *storage.Store
 	OnFlushCache    func() error
 	LiveLogProvider func(search, result string, limit int) ([]storage.DNSFilterRecord, int, int, int)
+	// HTTPClient overrides the client used for DoH upstream probes (tests).
+	HTTPClient *http.Client
 }
 
 // NewManager creates a dnsdiag Manager.
@@ -80,12 +81,21 @@ func (m *Manager) HandleSummary(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	records, total, _ := m.store.ListDNSFilterRecords("", "", 1, 200)
-	blocked := 0
-	for _, rec := range records {
-		if rec.Result == "block" {
-			blocked++
-		}
+	// Aggregate over the full table, not a 200-row page: total from an
+	// unfiltered count and blocked from a result-filtered count so that
+	// total == allowed + blocked always holds.
+	_, total, err := m.store.ListDNSFilterRecords("", "", 1, 1)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	_, blocked, err := m.store.ListDNSFilterRecords("", "block", 1, 1)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if blocked > total {
+		blocked = total
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"total":   total,
@@ -95,6 +105,8 @@ func (m *Manager) HandleSummary(w http.ResponseWriter, r *http.Request) {
 }
 
 // HandleUpstreamTest serves POST /api/jbox/dns/upstream-test.
+// It supports plain UDP (with automatic TCP fallback on truncation), DoH
+// (https://) and DoT (tls://host[:port], default 853).
 func (m *Manager) HandleUpstreamTest(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Server string `json:"server"`
@@ -108,31 +120,29 @@ func (m *Manager) HandleUpstreamTest(w http.ResponseWriter, r *http.Request) {
 		req.Domain = "www.baidu.com"
 	}
 
-	resolver := &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			d := net.Dialer{Timeout: 3 * time.Second}
-			return d.DialContext(ctx, "udp", req.Server)
-		},
-	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
-	ips, err := resolver.LookupHost(ctx, req.Domain)
-	cancel()
+	ips, protocol, err := m.probeUpstream(ctx, req.Server, req.Domain)
 	latencyMs := int(time.Since(start).Milliseconds())
 
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        false,
 			"server":    req.Server,
+			"protocol":  protocol,
 			"latencyMs": latencyMs,
 			"error":     err.Error(),
 		})
 		return
 	}
+	if ips == nil {
+		ips = []string{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
 		"server":    req.Server,
+		"protocol":  protocol,
 		"latencyMs": latencyMs,
 		"ips":       ips,
 	})

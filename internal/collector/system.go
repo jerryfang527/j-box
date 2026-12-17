@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -10,14 +11,15 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"jbox/internal/engine"
@@ -48,6 +50,14 @@ type Service struct {
 	OnBackupImported func()
 	ProfileProvider  func() engine.Profile
 	clientMu         sync.Mutex
+	cpuSnap          atomic.Pointer[cpuSnapshot]
+}
+
+// cpuSnapshot caches the latest background CPU sample so request handlers
+// never block on a sleep-based sampling window.
+type cpuSnapshot struct {
+	total float64
+	cores []map[string]any
 }
 
 // NewService creates a collector Service.
@@ -57,7 +67,6 @@ func NewService(rootDir string, store *storage.Store) *Service {
 		store:          store,
 		bwMeasurements: make(map[string]*bandwidthEntry),
 	}
-	s.startAutoUpdater()
 	return s
 }
 
@@ -67,7 +76,7 @@ func (s *Service) HandleSystemResources(w http.ResponseWriter, r *http.Request) 
 	runtime.ReadMemStats(&ms)
 
 	memTotal, memAvail, memUsed, obMem := readLinuxMemory(int64(ms.Alloc))
-	cpuTotal, cores := readLinuxCPU(runtime.NumCPU())
+	cpuTotal, cores := s.currentCPUUsage(runtime.NumCPU())
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":              true,
@@ -115,50 +124,134 @@ func readLinuxMemory(fallbackPanel int64) (total, available, used, jbox int64) {
 	if total > 0 && available <= total {
 		used = total - available
 	}
-	// Sum RSS of jbox-panel, sing-box, mihomo in bytes
-	out, err := exec.Command("ps", "-o", "rss=", "-C", "jbox-panel,sing-box,mihomo").Output()
-	if err == nil {
-		for _, f := range strings.Fields(string(out)) {
-			if kb, perr := strconv.ParseInt(f, 10, 64); perr == nil {
-				jbox += kb * 1024
-			}
-		}
-	}
+	// Sum RSS of jbox-panel, sing-box, mihomo in bytes. Read /proc/<pid>/status
+	// directly — BusyBox on OpenWrt does not support `ps -o rss= -C ...`.
+	jbox = sumProcRSS("jbox-panel", "sing-box", "mihomo")
 	if jbox == 0 {
 		jbox = fallbackPanel
 	}
 	return total, available, used, jbox
 }
 
-func readLinuxCPU(numCPU int) (float64, []map[string]any) {
-	cores := make([]map[string]any, 0, numCPU)
+// sumProcRSS walks /proc and sums VmRSS of every process whose Name matches.
+func sumProcRSS(names ...string) int64 {
+	want := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		want[n] = struct{}{}
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0
+	}
+	var sum int64
+	for _, e := range entries {
+		if !isNumericName(e.Name()) {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "status"))
+		if err != nil {
+			continue
+		}
+		var (
+			name   string
+			rssKB  int64
+			hasRSS bool
+		)
+		for _, line := range strings.Split(string(b), "\n") {
+			switch {
+			case strings.HasPrefix(line, "Name:"):
+				name = strings.TrimSpace(strings.TrimPrefix(line, "Name:"))
+			case strings.HasPrefix(line, "VmRSS:"):
+				fields := strings.Fields(strings.TrimPrefix(line, "VmRSS:"))
+				if len(fields) >= 1 {
+					rssKB, _ = strconv.ParseInt(fields[0], 10, 64)
+					hasRSS = true
+				}
+			}
+		}
+		if hasRSS {
+			if _, ok := want[name]; ok {
+				sum += rssKB * 1024
+			}
+		}
+	}
+	return sum
+}
+
+func isNumericName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// StartCPUSampler samples /proc/stat every 2s in the background and caches the
+// latest CPU usage so HandleSystemResources can answer without a 120ms sleep.
+// On non-Linux hosts it is a no-op (static usage is reported instead).
+func (s *Service) StartCPUSampler(ctx context.Context) {
 	if runtime.GOOS != "linux" {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		var prev map[string]cpuSample
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			cur := sampleProcStat()
+			if prev != nil {
+				numCPU := runtime.NumCPU()
+				total := 0.0
+				if t1, ok := prev["cpu"]; ok {
+					if t2, ok2 := cur["cpu"]; ok2 {
+						total = cpuDeltaPct(t1, t2)
+					}
+				}
+				cores := make([]map[string]any, 0, numCPU)
+				for i := 0; i < numCPU; i++ {
+					k := "cpu" + strconv.Itoa(i)
+					u := total
+					if c1, ok1 := prev[k]; ok1 {
+						if c2, ok2 := cur[k]; ok2 {
+							u = cpuDeltaPct(c1, c2)
+						}
+					}
+					cores = append(cores, map[string]any{"id": "CPU" + strconv.Itoa(i), "usage": u})
+				}
+				s.cpuSnap.Store(&cpuSnapshot{total: total, cores: cores})
+			}
+			prev = cur
+		}
+	}()
+}
+
+// currentCPUUsage returns the cached background sample when available and
+// falls back to a zero-usage placeholder until the first 2s tick completes.
+func (s *Service) currentCPUUsage(numCPU int) (float64, []map[string]any) {
+	if runtime.GOOS != "linux" {
+		cores := make([]map[string]any, 0, numCPU)
 		for i := 0; i < numCPU; i++ {
 			cores = append(cores, map[string]any{"id": "CPU" + strconv.Itoa(i), "usage": 1.0})
 		}
 		return 1.0, cores
 	}
-	s1 := sampleProcStat()
-	time.Sleep(120 * time.Millisecond)
-	s2 := sampleProcStat()
-
-	totalUsage := 0.0
-	if t1, ok1 := s1["cpu"]; ok1 {
-		if t2, ok2 := s2["cpu"]; ok2 {
-			totalUsage = cpuDeltaPct(t1, t2)
-		}
+	if snap := s.cpuSnap.Load(); snap != nil {
+		return snap.total, snap.cores
 	}
+	cores := make([]map[string]any, 0, numCPU)
 	for i := 0; i < numCPU; i++ {
-		k := "cpu" + strconv.Itoa(i)
-		u := totalUsage
-		if c1, ok1 := s1[k]; ok1 {
-			if c2, ok2 := s2[k]; ok2 {
-				u = cpuDeltaPct(c1, c2)
-			}
-		}
-		cores = append(cores, map[string]any{"id": "CPU" + strconv.Itoa(i), "usage": u})
+		cores = append(cores, map[string]any{"id": "CPU" + strconv.Itoa(i), "usage": 0.0})
 	}
-	return totalUsage, cores
+	return 0.0, cores
 }
 
 type cpuSample struct{ total, idle uint64 }
@@ -221,7 +314,20 @@ func (s *Service) HandleTimezone(w http.ResponseWriter, r *http.Request) {
 		if tz == "" {
 			tz = "Asia/Shanghai"
 		}
+		loc, lerr := time.LoadLocation(tz)
+		if lerr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": "invalid timezone: " + tz,
+				"zone":  tz,
+				"ok":    false,
+			})
+			return
+		}
 		_ = s.store.SetKV("__internal_timezone", tz)
+		// Keep the running process consistent with the stored zone so all
+		// subsequently formatted timestamps use the new timezone.
+		_ = os.Setenv("TZ", tz)
+		time.Local = loc
 		writeJSON(w, http.StatusOK, buildTimezonePayload(tz))
 		return
 	}
@@ -386,11 +492,34 @@ func (s *Service) HandleTraffic(w http.ResponseWriter, r *http.Request) {
 		conns    int64
 	}
 
+	// Resolve the live kernel Clash API endpoint from the current profile
+	// instead of hard-coding 127.0.0.1:9090, and always send the secret.
+	ctrlAddr, ctrlSec := "127.0.0.1:9090", ""
+	if s.ProfileProvider != nil {
+		p := s.ProfileProvider()
+		if a := strings.TrimSpace(p.ControllerAddr); a != "" {
+			ctrlAddr = a
+		}
+		ctrlSec = p.ControllerSec
+	}
+	ctrlURL := ctrlAddr
+	if !strings.Contains(ctrlURL, "://") {
+		ctrlURL = "http://" + ctrlURL
+	}
+	ctrlURL = strings.TrimSuffix(ctrlURL, "/") + "/connections"
+
 	// Helper to snapshot live Clash /connections as a fallback when no SQLite detail rows exist yet.
 	fetchLive := func() ([]connEntry, int64, int64, int64) {
 		var out []connEntry
 		var lUp, lDown, lConns int64
-		resp, err := (&http.Client{Timeout: 1500 * time.Millisecond}).Get("http://127.0.0.1:9090/connections")
+		req, err := http.NewRequest(http.MethodGet, ctrlURL, nil)
+		if err != nil {
+			return out, 0, 0, 0
+		}
+		if ctrlSec != "" {
+			req.Header.Set("Authorization", "Bearer "+ctrlSec)
+		}
+		resp, err := (&http.Client{Timeout: 1500 * time.Millisecond}).Do(req)
 		if err != nil {
 			return out, 0, 0, 0
 		}
@@ -483,6 +612,11 @@ func (s *Service) HandleTraffic(w http.ResponseWriter, r *http.Request) {
 			rows = rows[:limit]
 		}
 		return rows, totalCount
+	}
+
+	if strings.HasSuffix(r.URL.Path, "/usage") {
+		writeJSON(w, http.StatusOK, s.trafficUsageStats())
+		return
 	}
 
 	if strings.HasSuffix(r.URL.Path, "/drill") {
@@ -763,39 +897,35 @@ func (s *Service) HandleBandwidth(w http.ResponseWriter, r *http.Request) {
 		}
 
 		now := time.Now().UnixMilli()
+		// Real throughput measurement through the local proxy mixed port,
+		// bounded by a small worker pool and a per-attempt timeout.
+		sem := make(chan struct{}, bandwidthMeasureConcurrency)
+		var wg sync.WaitGroup
 		for _, tag := range targets {
-			var host string
-			var port int
-			var latMs int
-			for _, n := range nodes {
-				if n.Tag == tag || n.Name == tag {
-					host = n.Server
-					port = n.Port
-					latMs = n.LatencyMs
-					break
+			wg.Add(1)
+			go func(tag string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				mbps, failed := s.measureThroughProxy(r.Context())
+				s.bwMu.Lock()
+				entry, ok := s.bwMeasurements[tag]
+				if !ok {
+					entry = &bandwidthEntry{}
+					s.bwMeasurements[tag] = entry
 				}
-			}
-			mbps, failed := measureNodeBandwidth(host, port, latMs)
-			s.bwMu.Lock()
-			entry, ok := s.bwMeasurements[tag]
-			if !ok {
-				entry = &bandwidthEntry{}
-				s.bwMeasurements[tag] = entry
-			}
-			entry.Mbps = mbps
-			entry.Failed = failed
-			entry.Pending = false
-			entry.At = now
-			entry.History = append(entry.History, bandwidthSample{
-				Mbps:   mbps,
-				Failed: failed,
-				At:     now,
-			})
-			if len(entry.History) > 20 {
-				entry.History = entry.History[len(entry.History)-20:]
-			}
-			s.bwMu.Unlock()
+				entry.Mbps = mbps
+				entry.Failed = failed
+				entry.Pending = false
+				entry.At = now
+				entry.History = append(entry.History, bandwidthSample{Mbps: mbps, Failed: failed, At: now})
+				if len(entry.History) > 20 {
+					entry.History = entry.History[len(entry.History)-20:]
+				}
+				s.bwMu.Unlock()
+			}(tag)
 		}
+		wg.Wait()
 
 		writeJSON(w, http.StatusOK, map[string]any{
 			"queued":                len(targets),
@@ -806,23 +936,8 @@ func (s *Service) HandleBandwidth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	nodes, _ := s.store.ListNodes(true)
-	now := time.Now().UnixMilli()
+	// GET: report only genuinely measured entries. No fabricated estimates.
 	s.bwMu.Lock()
-	for _, n := range nodes {
-		if n.LatencyMs > 0 {
-			if _, ok := s.bwMeasurements[n.Tag]; !ok {
-				mbps := estimateBandwidthFromLatency(n.LatencyMs)
-				s.bwMeasurements[n.Tag] = &bandwidthEntry{
-					Mbps:    mbps,
-					Failed:  false,
-					Pending: false,
-					At:      now,
-					History: []bandwidthSample{{Mbps: mbps, Failed: false, At: now}},
-				}
-			}
-		}
-	}
 	snapshot := make(map[string]*bandwidthEntry, len(s.bwMeasurements))
 	for k, v := range s.bwMeasurements {
 		histCopy := make([]bandwidthSample, len(v.History))
@@ -844,42 +959,71 @@ func (s *Service) HandleBandwidth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func estimateBandwidthFromLatency(latMs int) float64 {
-	if latMs <= 0 {
-		return 0
+// bandwidthMeasureConcurrency caps concurrent real throughput measurements.
+const bandwidthMeasureConcurrency = 2
+
+const (
+	bandwidthMeasureTimeout    = 15 * time.Second
+	bandwidthMeasureMaxPayload = 16 << 20
+)
+
+// speedTestURL is the payload downloaded through the local proxy mixed port to
+// measure real throughput. Override with JBOX_SPEEDTEST_URL (tests).
+func speedTestURL() string {
+	if u := os.Getenv("JBOX_SPEEDTEST_URL"); u != "" {
+		return u
 	}
-	// Realistic baseline estimate (Mbps) inversely scaled with RTT
-	mbps := 40000.0 / float64(latMs+100)
-	if mbps < 12 {
-		mbps = 12
-	}
-	if mbps > 500 {
-		mbps = 500
-	}
-	return float64(int(mbps*10)) / 10
+	return "https://speed.cloudflare.com/__down?bytes=8000000"
 }
 
-func measureNodeBandwidth(host string, port int, fallbackLatMs int) (float64, bool) {
-	if host != "" && port > 0 {
-		start := time.Now()
-		conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 3*time.Second)
-		if err != nil {
-			if fallbackLatMs > 0 {
-				return estimateBandwidthFromLatency(fallbackLatMs), false
-			}
-			return 0, true
-		}
-		_ = conn.Close()
-		ms := int(time.Since(start).Milliseconds())
-		if ms < 1 {
-			ms = 1
-		}
-		return estimateBandwidthFromLatency(ms), false
+// measureThroughProxy downloads a small payload through the local proxy mixed
+// port and computes real Mbps from bytes transferred / elapsed time. It returns
+// (0, true) when the measurement fails (proxy unreachable, timeout, ...).
+func (s *Service) measureThroughProxy(ctx context.Context) (float64, bool) {
+	mixedPort := 0
+	if s.ProfileProvider != nil {
+		mixedPort = s.ProfileProvider().MixedPort
 	}
-	if fallbackLatMs > 0 {
-		return estimateBandwidthFromLatency(fallbackLatMs), false
+	if mixedPort <= 0 {
+		return 0, true
 	}
-	return 0, true
+	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", mixedPort))
+	if err != nil {
+		return 0, true
+	}
+	ctx, cancel := context.WithTimeout(ctx, bandwidthMeasureTimeout)
+	defer cancel()
+	transport := &http.Transport{
+		Proxy:                 http.ProxyURL(proxyURL),
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+		ResponseHeaderTimeout: 8 * time.Second,
+	}
+	client := &http.Client{Transport: transport}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, speedTestURL(), nil)
+	if err != nil {
+		return 0, true
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, true
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, true
+	}
+	start := time.Now()
+	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, bandwidthMeasureMaxPayload))
+	elapsed := time.Since(start).Seconds()
+	if err != nil && n == 0 {
+		return 0, true
+	}
+	if elapsed <= 0 || n < 64*1024 {
+		// Too little data to produce a meaningful figure — report failure
+		// instead of an inflated number.
+		return 0, true
+	}
+	mbps := float64(n) * 8 / 1e6 / elapsed
+	return float64(int(mbps*10)) / 10, false
 }
 
 // HandleBackupExport serves GET /api/jbox/backup.
@@ -1334,7 +1478,9 @@ func (s *Service) HandleClientConfig(w http.ResponseWriter, r *http.Request) {
 	token, code := s.ensureClientTokenAndCode(strings.HasSuffix(r.URL.Path, "/rotate"))
 	enRaw, _, _ := s.store.GetKV("__internal_client_enabled")
 	enabled := enRaw != "false"
-	if strings.HasSuffix(r.URL.Path, "/enabled") && r.Method == http.MethodPatch {
+	// The Open-Box frontend sends PUT for the enable toggle; PATCH kept for
+	// backwards compatibility.
+	if strings.HasSuffix(r.URL.Path, "/enabled") && (r.Method == http.MethodPut || r.Method == http.MethodPatch) {
 		var req struct {
 			Enabled bool `json:"enabled"`
 		}

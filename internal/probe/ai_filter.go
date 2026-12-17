@@ -246,10 +246,10 @@ var allowedAICountries = map[string]bool{
 }
 
 var cloudflareSharedExitPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("104.28.0.0/16"),   // Cloudflare WARP / Workers shared IPv4 egress
-	netip.MustParsePrefix("172.64.0.0/13"),   // Cloudflare edge/WARP IPv4
-	netip.MustParsePrefix("2a09:bac0::/29"),  // Cloudflare WARP IPv6
-	netip.MustParsePrefix("2606:4700::/32"),  // Cloudflare Workers/WARP IPv6
+	netip.MustParsePrefix("104.28.0.0/16"),  // Cloudflare WARP / Workers shared IPv4 egress
+	netip.MustParsePrefix("172.64.0.0/13"),  // Cloudflare edge/WARP IPv4
+	netip.MustParsePrefix("2a09:bac0::/29"), // Cloudflare WARP IPv6
+	netip.MustParsePrefix("2606:4700::/32"), // Cloudflare Workers/WARP IPv6
 }
 
 func normalizeCountryCode(loc string) string {
@@ -609,9 +609,9 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 
 	// If any subscription nodes are not yet loaded in the running kernel (e.g. just added),
 	// restart the core first so all subscriptions participate in AI filtering.
-	if m.onAutoRestart != nil && m.hasUnloadedNodes(ctrlAddr, secret, candidates) {
+	if fn := m.getOnAutoRestart(); fn != nil && m.hasUnloadedNodes(ctrlAddr, secret, candidates) {
 		m.setAIFilterStatus("正在重启内核以加载新订阅节点...")
-		m.onAutoRestart()
+		fn()
 		m.waitControllerReady(ctx, ctrlAddr, secret, 12*time.Second)
 	}
 
@@ -652,6 +652,7 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 				Proxy:             http.ProxyURL(proxyURL),
 				DisableKeepAlives: true,
 			}
+			defer probeTransport.CloseIdleConnections()
 			probeClient := &http.Client{
 				Timeout:   6 * time.Second,
 				Transport: probeTransport,
@@ -840,10 +841,10 @@ func (m *Manager) runAIFilterWorker(ctx context.Context, ctrlAddr, secret string
 		if m.store != nil {
 			_ = m.store.SetKV(aiFilterLastKVKey, strconv.FormatInt(time.Now().Unix(), 10))
 		}
-		if m.getAIFilterConfig().AutoRestart && m.onAutoRestart != nil {
-			m.onAutoRestart()
-		} else if m.onGroupsUpdated != nil {
-			m.onGroupsUpdated()
+		if autoRestart := m.getOnAutoRestart(); m.getAIFilterConfig().AutoRestart && autoRestart != nil {
+			autoRestart()
+		} else if fn := m.getOnGroupsUpdated(); fn != nil {
+			fn()
 		}
 	}
 }

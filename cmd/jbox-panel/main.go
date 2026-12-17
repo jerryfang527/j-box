@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"jbox/internal/auth"
@@ -77,12 +80,13 @@ func main() {
 		log.Fatalf("unknown subcommand %q (usage: jbox-panel [serve|password|reset-password])", subcmd)
 	}
 
-	handler := server.New(server.Dependencies{
+	panel := server.New(server.Dependencies{
 		RootDir:  rootDir,
 		Platform: platform,
 		Store:    store,
 		Auth:     authMgr,
 	})
+	handler := panel
 
 	addr := net.JoinHostPort(host, port)
 	ln, err := net.Listen("tcp", addr)
@@ -107,8 +111,30 @@ func main() {
 
 	log.Printf("jbox panel listening on http://%s (root=%s, db=%s, platform=%s)",
 		addr, rootDir, dbPath, platform)
-	if err := srv.Serve(ln); err != nil {
-		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
+
+	// Graceful shutdown: SIGINT/SIGTERM cancel all background loops (panel
+	// lifecycle ctx) and drain in-flight HTTP requests before exiting.
+	shutdownDone := make(chan struct{})
+	go func() {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+		received := <-sig
+		log.Printf("received %s, shutting down...", received)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := panel.Shutdown(ctx); err != nil {
+			log.Printf("panel shutdown: %v", err)
+		}
+		if err := srv.Shutdown(ctx); err != nil {
+			log.Printf("http shutdown: %v", err)
+		}
+		close(shutdownDone)
+	}()
+
+	serveErr := srv.Serve(ln)
+	<-shutdownDone
+	if serveErr != nil && serveErr != http.ErrServerClosed {
+		fmt.Fprintf(os.Stderr, "server error: %v\n", serveErr)
 		os.Exit(1)
 	}
 }

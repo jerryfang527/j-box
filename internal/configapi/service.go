@@ -7,11 +7,14 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
 
 	"jbox/internal/engine"
+	"jbox/internal/netguard"
+	"jbox/internal/secretseal"
 	"jbox/internal/storage"
 )
 
@@ -65,6 +68,19 @@ type Service struct {
 	client          *http.Client
 	OnConfigChanged func()
 	OnSubRefreshed  func()
+
+	// guard enforces SSRF protection on every outbound subscription fetch.
+	guard *netguard.Guard
+	// AllowPrivateSubURLs disables private/loopback blocking. Intended for
+	// unit tests that serve subscriptions from httptest servers only.
+	AllowPrivateSubURLs bool
+	// HTTPClient overrides the fetch client (tests inject httptest transports).
+	HTTPClient *http.Client
+	// Sealer optionally seals sensitive profile secrets (e.g. controllerSecret) at rest.
+	Sealer *secretseal.Sealer
+
+	subMu    sync.Mutex
+	subEpoch map[string]uint64
 }
 
 func (s *Service) notifyConfigChanged() {
@@ -76,11 +92,70 @@ func (s *Service) notifyConfigChanged() {
 // NewService creates a configapi Service.
 func NewService(store *storage.Store) *Service {
 	return &Service{
-		store: store,
-		client: &http.Client{
-			Timeout: 60 * time.Second,
-		},
+		store:    store,
+		guard:    netguard.NewGuard(),
+		client:   newSafeHTTPClient(60 * time.Second),
+		subEpoch: map[string]uint64{},
 	}
+}
+
+// newSafeHTTPClient returns an http.Client whose dialer re-validates every
+// resolved address through netguard, closing the DNS-rebinding window.
+func newSafeHTTPClient(timeout time.Duration) *http.Client {
+	tr := &http.Transport{
+		DialContext:         netguard.SafeDialContext,
+		MaxIdleConns:        100,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 15 * time.Second,
+	}
+	return &http.Client{Timeout: timeout, Transport: tr}
+}
+
+// subGuard returns the SSRF guard, honoring AllowPrivateSubURLs for tests.
+func (s *Service) subGuard() *netguard.Guard {
+	if s.guard == nil {
+		s.guard = netguard.NewGuard()
+	}
+	if s.AllowPrivateSubURLs {
+		s.guard.AllowPrivateForTest()
+	}
+	return s.guard
+}
+
+// subFetchClient returns the client used for remote subscription fetches.
+func (s *Service) subFetchClient() *http.Client {
+	if s.HTTPClient != nil {
+		return s.HTTPClient
+	}
+	if s.client == nil {
+		s.client = newSafeHTTPClient(60 * time.Second)
+	}
+	return s.client
+}
+
+// validateSubURL rejects SSRF-unsafe subscription URLs before any dial happens.
+func (s *Service) validateSubURL(rawURL string) error {
+	return s.subGuard().ValidateURL(rawURL)
+}
+
+// beginSubRefresh allocates a monotonically increasing epoch for a
+// subscription refresh attempt. The returned epoch is compared again at commit
+// time so a slow, stale fetch cannot overwrite a newer result.
+func (s *Service) beginSubRefresh(subID string) uint64 {
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	if s.subEpoch == nil {
+		s.subEpoch = map[string]uint64{}
+	}
+	s.subEpoch[subID]++
+	return s.subEpoch[subID]
+}
+
+// isCurrentSubRefresh reports whether epoch is still the newest for subID.
+func (s *Service) isCurrentSubRefresh(subID string, epoch uint64) bool {
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	return s.subEpoch[subID] == epoch
 }
 
 // HandleStorage handles GET/PUT/PATCH /api/storage for frontend settings persistence.
@@ -149,6 +224,11 @@ func (s *Service) GetProfile() engine.Profile {
 	if err == nil && ok && raw != "" {
 		_ = json.Unmarshal([]byte(raw), &p)
 	}
+	if s.Sealer != nil && p.ControllerSec != "" {
+		if opened, oerr := s.Sealer.Open(p.ControllerSec); oerr == nil {
+			p.ControllerSec = opened
+		}
+	}
 	if len(p.Routing.Policies) == 0 {
 		p.Routing.Policies = def.Routing.Policies
 	} else if m, ok := p.Routing.Policies[0].(map[string]any); ok {
@@ -156,6 +236,25 @@ func (s *Service) GetProfile() engine.Profile {
 			p.Routing.Policies = def.Routing.Policies
 		} else {
 			p.Routing.Policies = mergeDefaultPolicies(p.Routing.Policies, def.Routing.Policies)
+		}
+	}
+	// Restore persisted node selections so both config builders and the
+	// profile response see the user's manual choices.
+	if p.Selections == nil {
+		p.Selections = map[string]string{}
+	}
+	if selRaw, selOK, selErr := s.store.GetKV(kvSelectionsKey); selErr == nil && selOK && selRaw != "" {
+		saved := map[string]string{}
+		if json.Unmarshal([]byte(selRaw), &saved) == nil {
+			for k, v := range saved {
+				if k = strings.TrimSpace(k); k == "" {
+					continue
+				}
+				if v = strings.TrimSpace(v); v == "" {
+					continue
+				}
+				p.Selections[k] = v
+			}
 		}
 	}
 	return p
@@ -172,6 +271,13 @@ func (s *Service) getProfileMap() map[string]any {
 		var saved map[string]any
 		if json.Unmarshal([]byte(raw), &saved) == nil {
 			deepMergeMap(merged, saved)
+		}
+	}
+	if s.Sealer != nil {
+		if sec, ok := merged["controllerSecret"].(string); ok && sec != "" {
+			if opened, oerr := s.Sealer.Open(sec); oerr == nil {
+				merged["controllerSecret"] = opened
+			}
 		}
 	}
 	if routing, ok := merged["routing"].(map[string]any); ok {
@@ -244,6 +350,13 @@ func (s *Service) HandleProfile(w http.ResponseWriter, r *http.Request) {
 		}
 		merged := s.getProfileMap()
 		deepMergeMap(merged, incoming)
+		if s.Sealer != nil {
+			if sec, ok := merged["controllerSecret"].(string); ok && sec != "" {
+				if sealed, serr := s.Sealer.Seal(sec); serr == nil {
+					merged["controllerSecret"] = sealed
+				}
+			}
+		}
 		b, _ := json.Marshal(merged)
 		if err := s.store.SetKV(kvProfileKey, string(b)); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -292,7 +405,7 @@ func pickSubscriptionURL(urlStr string, urls []string, entries []subURLEntry) st
 func (s *Service) HandleSubscriptions(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		list, err := s.store.ListSubscriptions()
+		list, err := s.listSubscriptionsOrdered()
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
@@ -487,6 +600,9 @@ func (s *Service) HandleSubscriptionByID(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Service) doFetchSub(rawURL string, client *http.Client) ([]byte, error) {
+	if err := s.validateSubURL(rawURL); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
@@ -504,7 +620,8 @@ func (s *Service) doFetchSub(rawURL string, client *http.Client) ([]byte, error)
 }
 
 func (s *Service) fetchAndSaveSub(sub storage.Subscription) error {
-	body, err := s.doFetchSub(sub.URL, s.client)
+	epoch := s.beginSubRefresh(sub.ID)
+	body, err := s.doFetchSub(sub.URL, s.subFetchClient())
 	if err != nil {
 		// Fallback to local kernel mixed proxy when direct fetch is blocked/reset (e.g. EOF from GFW/CF).
 		mixedPort := s.GetProfile().MixedPort
@@ -517,6 +634,7 @@ func (s *Service) fetchAndSaveSub(sub storage.Subscription) error {
 				Transport: &http.Transport{
 					Proxy:             http.ProxyURL(proxyURL),
 					DisableKeepAlives: true,
+					DialContext:       s.subGuard().SafeDialContext,
 				},
 			}
 			if pBody, perr2 := s.doFetchSub(sub.URL, proxyClient); perr2 == nil {
@@ -525,17 +643,26 @@ func (s *Service) fetchAndSaveSub(sub storage.Subscription) error {
 		}
 	}
 	if err != nil {
-		sub.LastError = err.Error()
-		_ = s.store.UpsertSubscription(sub)
+		if s.isCurrentSubRefresh(sub.ID, epoch) {
+			sub.LastError = err.Error()
+			_ = s.store.UpsertSubscription(sub)
+		}
 		return err
 	}
 	nodes, err := ParseSubscriptionContent(sub.ID, string(body))
 	if err != nil {
-		sub.LastError = err.Error()
-		_ = s.store.UpsertSubscription(sub)
+		if s.isCurrentSubRefresh(sub.ID, epoch) {
+			sub.LastError = err.Error()
+			_ = s.store.UpsertSubscription(sub)
+		}
 		return err
 	}
 	kept, _, _ := ApplyRenameOptions(sub.Name, nodes, sub.RenameOptions)
+	// Commit under the epoch check: a newer refresh may have started while this
+	// fetch was in flight, in which case the stale result must be discarded.
+	if !s.isCurrentSubRefresh(sub.ID, epoch) {
+		return errStaleSubRefresh
+	}
 	sub.LastError = ""
 	sub.NodeCount = len(kept)
 	_ = s.store.UpsertSubscription(sub)
@@ -545,6 +672,10 @@ func (s *Service) fetchAndSaveSub(sub storage.Subscription) error {
 	}
 	return err
 }
+
+// errStaleSubRefresh is returned when a refresh result is discarded because a
+// newer refresh for the same subscription already started.
+var errStaleSubRefresh = fmt.Errorf("subscription refresh superseded by a newer attempt")
 
 // HandleGroups handles GET/PUT /api/jbox/groups.
 func (s *Service) HandleGroups(w http.ResponseWriter, r *http.Request) {
