@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	appVersion   = "0.3.4"
+	appVersion   = "0.3.5"
 	defaultBind  = "127.0.0.1:17779"
 	wifiInterval = 10 * time.Second
 )
@@ -87,6 +87,11 @@ func main() {
 
 	httpServer := newHTTPServer(*listen, srv.Handler())
 	if err := httpServer.start(); err != nil {
+		// Another jbox-desktop instance is likely already running in the tray:
+		// focus its existing window (or reopen one) before exiting.
+		if !*noOpen {
+			_ = openBrowserWindow("http://" + *listen)
+		}
 		logger.Fatalf("start web server on %s: %v", *listen, err)
 	}
 	logger.Printf("listening on http://%s (data dir %s, version %s)", *listen, *dataDir, appVersion)

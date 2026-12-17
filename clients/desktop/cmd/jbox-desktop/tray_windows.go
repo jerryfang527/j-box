@@ -268,7 +268,7 @@ func trayWndProc(hwnd syscall.Handle, message uint32, wParam, lParam uintptr) ui
 	case trayCallbackMsg:
 		// The low word of lParam carries the mouse message.
 		switch uint32(lParam) & 0xffff {
-		case wmLButtonUp, wmLButtonDblClk:
+		case wmLButtonUp:
 			openTrayWindow()
 			return 0
 		case wmRButtonUp:
