@@ -57,6 +57,12 @@ type Guard struct {
 	mu           sync.RWMutex
 	panelPort    int
 	allowPrivate bool
+	// allowLAN lets an operator explicitly opt into LAN targets (all private
+	// ranges), e.g. when self-hosted subscription relays live on the LAN.
+	allowLAN bool
+	// allowedHosts is an explicit allowlist of LAN hostnames/IPs that bypass
+	// the private-address block; everything else stays strictly blocked.
+	allowedHosts map[string]struct{}
 	lookupIP     func(ctx context.Context, host string) ([]net.IP, error)
 
 	localOnce sync.Once
@@ -91,7 +97,77 @@ func (g *Guard) SetPanelPort(port int) {
 func (g *Guard) allowsPrivate() bool {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	return g.allowPrivate
+	return g.allowPrivate || g.allowLAN
+}
+
+// SetAllowLAN enables or disables allowing every private/loopback LAN target.
+// Default is false: strict blocking stays in effect unless an operator opts in.
+func (g *Guard) SetAllowLAN(allow bool) {
+	g.mu.Lock()
+	g.allowLAN = allow
+	g.mu.Unlock()
+}
+
+// SetAllowPrivateHosts replaces the explicit allowlist of LAN hosts (hostnames
+// or IP literals, optionally with a port or scheme) that may resolve to and
+// dial private addresses. All other private targets remain blocked. Passing an
+// empty slice clears the allowlist.
+func (g *Guard) SetAllowPrivateHosts(hosts []string) {
+	next := make(map[string]struct{}, len(hosts))
+	for _, h := range hosts {
+		if norm := normalizeAllowedHost(h); norm != "" {
+			next[norm] = struct{}{}
+		}
+	}
+	g.mu.Lock()
+	g.allowedHosts = next
+	g.mu.Unlock()
+}
+
+// normalizeAllowedHost lowercases and strips scheme/path/port/brackets so
+// "http://172.16.17.246:5000/sub" and "172.16.17.246" match the same entry.
+func normalizeAllowedHost(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
+			s = u.Hostname()
+		}
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
+	}
+	s = strings.Trim(s, "[]")
+	s = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+	return s
+}
+
+// hostAllowed reports whether host (hostname or IP literal) is on the explicit
+// LAN allowlist. A "*.suffix" entry matches any subdomain of suffix.
+func (g *Guard) hostAllowed(host string) bool {
+	h := normalizeAllowedHost(host)
+	if h == "" {
+		return false
+	}
+	g.mu.RLock()
+	if len(g.allowedHosts) == 0 {
+		g.mu.RUnlock()
+		return false
+	}
+	_, exact := g.allowedHosts[h]
+	matched := exact
+	if !matched {
+		for entry := range g.allowedHosts {
+			if strings.HasPrefix(entry, "*.") && strings.HasSuffix(h, entry[1:]) {
+				matched = true
+				break
+			}
+		}
+	}
+	g.mu.RUnlock()
+	return matched
 }
 
 func (g *Guard) effectivePanelPort() int {
@@ -130,6 +206,14 @@ func (g *Guard) ValidateURL(rawURL string) error {
 		return nil
 	}
 	port := effectivePort(u)
+	if g.hostAllowed(u.Hostname()) {
+		// Explicitly allowlisted LAN host: private resolution is expected, but
+		// the panel's own port stays forbidden as defense-in-depth.
+		if p := g.effectivePanelPort(); p > 0 && port == p {
+			return fmt.Errorf("%w: panel port %d not allowed", ErrInvalidURL, port)
+		}
+		return nil
+	}
 	ips, rerr := g.resolveHost(context.Background(), u.Hostname())
 	if rerr != nil {
 		return fmt.Errorf("%w: resolve %q: %v", ErrInvalidURL, u.Hostname(), rerr)
@@ -153,7 +237,7 @@ func (g *Guard) SafeDialContext(ctx context.Context, network, addr string) (net.
 	if err != nil {
 		host, port = addr, ""
 	}
-	if g.allowsPrivate() {
+	if g.allowsPrivate() || g.hostAllowed(host) {
 		return (&net.Dialer{}).DialContext(ctx, network, addr)
 	}
 	ips, rerr := g.resolveHost(ctx, host)

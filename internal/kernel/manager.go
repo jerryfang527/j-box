@@ -54,7 +54,17 @@ type Manager struct {
 	reloadMu     sync.Mutex
 	reloadTimer  *time.Timer
 	reloadWindow time.Duration
-	reloadFn     func() // test hook; nil uses reloadNow
+	reloadFn     func() // test hook; nil uses hot reload
+
+	// watchdog state (see watchdog.go).
+	wdMu         sync.RWMutex
+	wd           watchdogState
+	wdProbeFn    func() (bool, string) // test hook
+	wdRestartFn  func() error          // test hook
+	wdRollbackFn func(string) error    // test hook
+
+	// hotRestartFn is the test hook for the HotReload fallback restart.
+	hotRestartFn func() error
 }
 
 func (m *Manager) setPendingRestart(reason string) {
@@ -434,6 +444,7 @@ func (m *Manager) HandleDeploy(w http.ResponseWriter, r *http.Request) {
 	m.lastDeploy = time.Now().UTC().Format(time.RFC3339)
 	deployedAt := m.lastDeploy
 	m.mu.Unlock()
+	m.snapshotGoodConfig(profile.Kernel)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
@@ -454,11 +465,15 @@ func (m *Manager) setDeployError(err error) {
 // HandleDeployState serves GET /api/jbox/deploy/state.
 func (m *Manager) HandleDeployState(w http.ResponseWriter, r *http.Request) {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
+	state := m.deployState
+	lastDeploy := m.lastDeploy
+	lastError := m.lastError
+	m.mu.RUnlock()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"state":      m.deployState,
-		"lastDeploy": m.lastDeploy,
-		"lastError":  m.lastError,
+		"state":      state,
+		"lastDeploy": lastDeploy,
+		"lastError":  lastError,
+		"watchdog":   m.watchdogStatus(),
 	})
 }
 
@@ -519,6 +534,7 @@ func (m *Manager) HandleServiceStatus(w http.ResponseWriter, r *http.Request) {
 		"panel": map[string]any{
 			"running": true,
 		},
+		"watchdog": m.watchdogStatus(),
 	})
 }
 
@@ -691,13 +707,20 @@ func (m *Manager) ensureEntryBypassNFT(profile engine.Profile, etcDir, dataDir s
 func (m *Manager) RestartCore() error {
 	m.deployMu.Lock()
 	defer m.deployMu.Unlock()
-	profile := m.cfgSvc.GetProfile()
+	return m.restartCoreLocked()
+}
+
+// restartCoreLocked regenerates the config and restarts the core. Caller must
+// hold deployMu.
+func (m *Manager) restartCoreLocked() error {
+	profile := m.profileOrDefault()
 	if err := m.writeKernelConfigLocked(profile); err != nil {
 		return err
 	}
 	_, err := m.runControl("restart")
 	if err == nil {
 		m.clearPendingRestart()
+		m.snapshotGoodConfig(profile.Kernel)
 	}
 	return err
 }
@@ -728,19 +751,20 @@ func (m *Manager) runDebouncedReload() {
 		fn()
 		return
 	}
-	m.reloadNow()
+	m.hotReloadNow()
 }
 
-func (m *Manager) reloadNow() {
-	profile := m.cfgSvc.GetProfile()
-	if err := m.writeKernelConfig(profile); err != nil {
-		return
+// hotReloadNow applies the debounced reload via HotReload (zero-downtime when
+// supported); if both hot reload and restart fail, mark a pending restart so
+// the UI can prompt the user.
+func (m *Manager) hotReloadNow() {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := m.HotReload(ctx); err != nil {
+		if m.coreRunning() {
+			m.setPendingRestart("nodes")
+		}
 	}
-	out, err := m.runControl("status")
-	if err != nil || (!strings.Contains(out, "active") && !strings.Contains(out, "running")) {
-		return
-	}
-	m.setPendingRestart("nodes")
 }
 
 // HandleKernelVersion serves GET /api/jbox/kernel/version.
@@ -795,59 +819,6 @@ func (m *Manager) HandleKernelVersion(w http.ResponseWriter, r *http.Request) {
 			"geosite": 2026,
 			"geoip":   260,
 		},
-	})
-}
-
-// HandleKernelSwitchPreflight serves GET /api/jbox/kernel/switch/preflight.
-func (m *Manager) HandleKernelSwitchPreflight(w http.ResponseWriter, r *http.Request) {
-	target := r.URL.Query().Get("kernel")
-	if target == "" {
-		target = r.URL.Query().Get("target")
-	}
-	if target == "" {
-		target = "mihomo"
-	}
-
-	targetStatus := "passed"
-	if target != "sing-box" && target != "mihomo" {
-		targetStatus = "failed"
-	} else if _, err := os.Stat(filepath.Join(m.rootDir, "bin", target)); err != nil && runtime.GOOS == "linux" {
-		targetStatus = "failed"
-	}
-
-	checks := []map[string]any{
-		{"id": "target", "status": targetStatus},
-		{"id": "system", "status": "passed"},
-		{"id": "conflicts", "status": "passed"},
-		{"id": "compatibility", "status": "passed"},
-		{"id": "rulesets", "status": "passed"},
-		{"id": "config", "status": "passed"},
-		{"id": "firewall", "status": "passed"},
-		{"id": "dnsGuard", "status": "passed"},
-	}
-
-	if strings.Contains(r.Header.Get("Accept"), "application/x-ndjson") {
-		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		flusher, _ := w.(http.Flusher)
-		for _, chk := range checks {
-			b, _ := json.Marshal(map[string]any{"check": chk})
-			_, _ = w.Write(append(b, '\n'))
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-		doneLine, _ := json.Marshal(map[string]any{"done": true, "kernel": target})
-		_, _ = w.Write(append(doneLine, '\n'))
-		if flusher != nil {
-			flusher.Flush()
-		}
-		return
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"kernel": target,
-		"checks": checks,
 	})
 }
 

@@ -81,6 +81,9 @@ type Service struct {
 
 	subMu    sync.Mutex
 	subEpoch map[string]uint64
+
+	// serversMu guards read-modify-write of __internal_custom_servers.
+	serversMu sync.Mutex
 }
 
 func (s *Service) notifyConfigChanged() {

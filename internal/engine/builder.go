@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -15,6 +18,57 @@ import (
 
 // DNSModeSystem is the DirectDNS sentinel meaning "use the OS resolver".
 const DNSModeSystem = "system"
+
+// RulesetCacheDir is the default directory holding locally cached sing-box
+// binary rule-sets (<tag>.srs). BuildSingBoxJSON prefers a non-empty local
+// file over a remote download so a cold start / weak network never blocks
+// sing-box startup on an unreachable CDN. Override via Profile.RulesetCacheDir
+// or by setting this package variable (e.g. in tests).
+var RulesetCacheDir = "/opt/jbox/data/rulesets"
+
+// localRulesetPath returns the cached local rule-set path for tag when a
+// non-empty <tag>.srs file exists in dir, otherwise "".
+func localRulesetPath(dir, tag string) string {
+	if dir == "" || tag == "" {
+		return ""
+	}
+	p := filepath.Join(dir, tag+".srs")
+	info, err := os.Stat(p)
+	if err != nil || info.IsDir() || info.Size() == 0 {
+		return ""
+	}
+	return p
+}
+
+// CollectDirectHosts extracts unique, sorted, non-IP server hostnames from
+// nodes. These are injected into sing-box DNS rules so proxy node domains are
+// always resolved via direct-dns, preventing a cold-start DNS deadlock where
+// resolving the node domain itself requires the proxy that is not yet up.
+func CollectDirectHosts(nodes []storage.Node) []string {
+	seen := make(map[string]struct{}, len(nodes))
+	out := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		srv := strings.TrimSpace(n.Server)
+		if srv == "" {
+			continue
+		}
+		host := strings.Trim(srv, "[]")
+		if net.ParseIP(host) != nil {
+			continue
+		}
+		host = strings.ToLower(host)
+		if host == "" {
+			continue
+		}
+		if _, ok := seen[host]; ok {
+			continue
+		}
+		seen[host] = struct{}{}
+		out = append(out, host)
+	}
+	sort.Strings(out)
+	return out
+}
 
 // ProfileDNS defines the nested DNS settings expected by the frontend Routing/DNS pages.
 type ProfileDNS struct {
@@ -85,6 +139,9 @@ type Profile struct {
 	Updates        ProfileUpdates    `json:"updates"`
 	ChainProxies   []ChainProxy      `json:"chainProxies,omitempty"`
 	Selections     map[string]string `json:"selections,omitempty"`
+	// RulesetCacheDir optionally overrides the local .srs cache directory used
+	// by BuildSingBoxJSON; empty falls back to the package RulesetCacheDir.
+	RulesetCacheDir string `json:"rulesetCacheDir,omitempty"`
 }
 
 func parseChainProxyLink(raw string) (proto, server string, port int, user, pass string, useTLS bool, ok bool) {
@@ -760,12 +817,25 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 
 	rsSeen := map[string]bool{}
 	var ruleSets []map[string]any
+	cacheDir := p.RulesetCacheDir
+	if cacheDir == "" {
+		cacheDir = RulesetCacheDir
+	}
 	addRuleSet := func(tag string) {
 		if tag == "" || rsSeen[tag] {
 			return
 		}
 		if u := singBoxRulesetURL(tag); u != "" {
 			rsSeen[tag] = true
+			if lp := localRulesetPath(cacheDir, tag); lp != "" {
+				ruleSets = append(ruleSets, map[string]any{
+					"tag":    tag,
+					"type":   "local",
+					"format": "binary",
+					"path":   lp,
+				})
+				return
+			}
 			ruleSets = append(ruleSets, map[string]any{
 				"tag":             tag,
 				"type":            "remote",
@@ -853,6 +923,20 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 		dnsFinal = "direct-dns"
 	}
 
+	// Resolve proxy node server domains via direct-dns first so a cold start
+	// never deadlocks resolving the node hostname through the proxy itself.
+	dnsRules := []map[string]any{}
+	if directHosts := CollectDirectHosts(supportedNodes); len(directHosts) > 0 {
+		dnsRules = append(dnsRules, map[string]any{
+			"domain": directHosts,
+			"server": "direct-dns",
+		})
+	}
+	dnsRules = append(dnsRules, map[string]any{
+		"rule_set": []string{"geosite-cn"},
+		"server":   "direct-dns",
+	})
+
 	cfg := map[string]any{
 		"log": map[string]any{"level": "info", "timestamp": true},
 		"dns": map[string]any{
@@ -860,9 +944,7 @@ func BuildSingBoxJSON(p Profile, nodes []storage.Node, groups []storage.Group) (
 				buildSingBoxDNSServer("proxy-dns", p.ProxyDNS, "proxy"),
 				buildSingBoxDNSServer("direct-dns", p.DirectDNS, ""),
 			},
-			"rules": []map[string]any{
-				{"rule_set": []string{"geosite-cn"}, "server": "direct-dns"},
-			},
+			"rules": dnsRules,
 			"final": dnsFinal,
 		},
 		"inbounds":  inbounds,
@@ -1826,4 +1908,11 @@ func buildMihomoRulesAndProviders(p Profile, seenGroup, enabledGroup map[string]
 	}
 	rules = append(rules, "MATCH,"+finalTarget)
 	return providers, rules
+}
+
+// MihomoRulesetSupported reports whether tag can be mapped to a Mihomo
+// rule-provider by BuildMihomoYAML (geosite-* / geoip-*).
+func MihomoRulesetSupported(tag string) bool {
+	_, ok := mihomoRulesetProvider(tag)
+	return ok
 }

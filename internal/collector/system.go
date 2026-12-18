@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -51,6 +52,17 @@ type Service struct {
 	ProfileProvider  func() engine.Profile
 	clientMu         sync.Mutex
 	cpuSnap          atomic.Pointer[cpuSnapshot]
+
+	// rollbackBinDir overrides rootDir/bin for rollback tests.
+	rollbackBinDir string
+	// restartPanel triggers a graceful panel restart; nil-safe and overridable
+	// so rollback tests never touch systemd.
+	restartPanel func()
+
+	// terminalsMu guards the short-lived active terminal count cache.
+	terminalsMu    sync.Mutex
+	terminalsAt    time.Time
+	terminalsCount int
 }
 
 // cpuSnapshot caches the latest background CPU sample so request handlers
@@ -66,8 +78,19 @@ func NewService(rootDir string, store *storage.Store) *Service {
 		rootDir:        rootDir,
 		store:          store,
 		bwMeasurements: make(map[string]*bandwidthEntry),
+		restartPanel:   defaultPanelRestart,
 	}
 	return s
+}
+
+// defaultPanelRestart asks systemd to restart the panel after a short delay so
+// the HTTP response of the triggering request can flush first.
+func defaultPanelRestart() {
+	if runtime.GOOS != "linux" {
+		return
+	}
+	time.Sleep(800 * time.Millisecond)
+	_ = exec.Command("systemctl", "restart", "jbox-panel").Run()
 }
 
 // HandleSystemResources serves GET /api/jbox/system/resources.
@@ -87,7 +110,7 @@ func (s *Service) HandleSystemResources(w http.ResponseWriter, r *http.Request) 
 		"goroutines":      runtime.NumGoroutine(),
 		"timestamp":       time.Now().UTC().Format(time.RFC3339),
 		"at":              time.Now().UnixMilli(),
-		"activeTerminals": 0,
+		"activeTerminals": s.activeTerminals(),
 		"cpu": map[string]any{
 			"usage": cpuTotal,
 			"cores": cores,
@@ -394,22 +417,7 @@ func pad2(n int) string {
 	return strconv.Itoa(n)
 }
 
-// HandleDiagnostics serves GET /api/jbox/diagnostics.
-func (s *Service) HandleDiagnostics(w http.ResponseWriter, r *http.Request) {
-	subs, _ := s.store.ListSubscriptions()
-	nodes, _ := s.store.ListNodes(true)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                true,
-		"os":                runtime.GOOS,
-		"arch":              runtime.GOARCH,
-		"subscriptionCount": len(subs),
-		"nodeCount":         len(nodes),
-		"checks": []map[string]any{
-			{"name": "sqlite", "ok": true},
-			{"name": "panel", "ok": true},
-		},
-	})
-}
+// HandleDiagnostics lives in diagnostics.go (scrubbed diagnostics bundle).
 
 // HandleOverviewLinks serves GET /api/jbox/overview-links and /api/jbox/display-links.
 func (s *Service) HandleOverviewLinks(w http.ResponseWriter, r *http.Request) {
@@ -490,6 +498,35 @@ func (s *Service) HandleTraffic(w http.ResponseWriter, r *http.Request) {
 		up       int64
 		down     int64
 		conns    int64
+	}
+
+	// foldAggMap collapses a host aggregation map to the top keepN hosts by
+	// traffic plus a single "__other__" bucket, keeping totals intact. It
+	// returns the folded upload/download bytes (0/0 when nothing was folded).
+	foldAggMap := func(m map[string]*aggItem, keepN int) (int64, int64) {
+		if keepN <= 0 || len(m) <= keepN {
+			return 0, 0
+		}
+		totals := make(map[string]int64, len(m))
+		for k, v := range m {
+			totals[k] = v.Up + v.Down
+		}
+		keep := topHostsByTraffic(totals, keepN)
+		other := &aggItem{Key: collapseOtherHostKey}
+		for k, v := range m {
+			if keep[k] {
+				continue
+			}
+			other.Up += v.Up
+			other.Down += v.Down
+			other.Conns += v.Conns
+			delete(m, k)
+		}
+		if other.Up == 0 && other.Down == 0 && other.Conns == 0 {
+			return 0, 0
+		}
+		m[collapseOtherHostKey] = other
+		return other.Up, other.Down
 	}
 
 	// Resolve the live kernel Clash API endpoint from the current profile
@@ -681,7 +718,15 @@ func (s *Service) HandleTraffic(w http.ResponseWriter, r *http.Request) {
 			sumUp += e.up
 			sumDown += e.down
 		}
-		rows, totalCount := sortAgg(drillMap, limit)
+		drillCount := len(drillMap)
+		if by == "host" {
+			foldAggMap(drillMap, usageCollapseMaxHosts)
+		}
+		rows, _ := sortAgg(drillMap, limit)
+		totalCount := drillCount
+		if by != "host" {
+			totalCount = len(drillMap)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"by":     by,
 			"count":  totalCount,
@@ -853,7 +898,9 @@ func (s *Service) HandleTraffic(w http.ResponseWriter, r *http.Request) {
 	}
 	clients, clientsCount := sortAgg(clientMap, limit)
 	nodes, _ := sortAgg(nodeMap, limit)
-	hosts, hostsCount := sortAgg(hostMap, limit)
+	hostsCount := len(hostMap)
+	otherUp, otherDown := foldAggMap(hostMap, usageCollapseMaxHosts)
+	hosts, _ := sortAgg(hostMap, limit)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"day":                day,
@@ -867,7 +914,7 @@ func (s *Service) HandleTraffic(w http.ResponseWriter, r *http.Request) {
 		"hosts":              hosts,
 		"hostsCount":         hostsCount,
 		"direct":             map[string]any{"excluded": excludeDirect, "tag": "直连"},
-		"other":              map[string]int64{"up": 0, "down": 0},
+		"other":              map[string]int64{"up": otherUp, "down": otherDown},
 		"total":              map[string]int64{"up": totalUp, "down": totalDown, "conns": totalConns},
 	})
 }
@@ -1303,8 +1350,134 @@ func (s *Service) HandleFactoryReset(w http.ResponseWriter, r *http.Request) {
 }
 
 // HandleRollback serves POST /api/jbox/rollback.
+// It locates the newest valid bin/jbox-panel.bak* backup, keeps the currently
+// installed binary as bin/jbox-panel.pre-rollback and atomically swaps the
+// backup back into place, then triggers a graceful panel restart.
 func (s *Service) HandleRollback(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	binDir := strings.TrimSpace(s.rollbackBinDir)
+	if binDir == "" {
+		binDir = filepath.Join(s.rootDir, "bin")
+	}
+	backupPath, ok := findLatestPanelBackup(binDir)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"ok":    false,
+			"error": "未找到可用的面板回滚备份 (bin/jbox-panel.bak*)，无法执行回滚",
+		})
+		return
+	}
+
+	data, err := os.ReadFile(backupPath)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+
+	live := filepath.Join(binDir, "jbox-panel")
+	if current, rerr := os.ReadFile(live); rerr == nil && len(current) > 0 {
+		prev := filepath.Join(binDir, "jbox-panel.pre-rollback")
+		if werr := atomicWriteFile(prev, current, 0o755); werr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": werr.Error()})
+			return
+		}
+	}
+	if werr := atomicWriteFile(live, data, 0o755); werr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": werr.Error()})
+		return
+	}
+
+	if s.restartPanel != nil {
+		go s.restartPanel()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"target":     filepath.Base(backupPath),
+		"restarting": true,
+	})
+}
+
+// findLatestPanelBackup returns the newest non-empty ELF backup named
+// jbox-panel.bak* inside binDir, preferring the most recently modified file.
+func findLatestPanelBackup(binDir string) (string, bool) {
+	entries, err := os.ReadDir(binDir)
+	if err != nil {
+		return "", false
+	}
+	type candidate struct {
+		path string
+		mod  time.Time
+	}
+	var cands []candidate
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasPrefix(name, "jbox-panel.bak") {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		cands = append(cands, candidate{path: filepath.Join(binDir, name), mod: fi.ModTime()})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if !cands[i].mod.Equal(cands[j].mod) {
+			return cands[i].mod.After(cands[j].mod)
+		}
+		return cands[i].path > cands[j].path
+	})
+	for _, c := range cands {
+		if err := validateRollbackBinary(c.path); err == nil {
+			return c.path, true
+		}
+	}
+	return "", false
+}
+
+// validateRollbackBinary requires a non-empty file carrying the ELF magic
+// (and a matching architecture on Linux hosts, via validateELFBinary).
+func validateRollbackBinary(path string) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if fi.IsDir() || fi.Size() == 0 {
+		return fmt.Errorf("%s: 备份为空", filepath.Base(path))
+	}
+	return validateELFBinary(path)
+}
+
+// atomicWriteFile writes data to a temp file in the destination directory and
+// renames it over path so readers never observe a half-written binary.
+func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".jbox-write-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }
 
 // HandleBackgroundImage serves GET/POST/DELETE /api/background-image.

@@ -132,6 +132,8 @@ func New(deps Dependencies) *Server {
 	go cfgSvc.StartAutoUpdateLoop(bgCtx)
 	go probeMgr.StartFailoverLoop(bgCtx)
 	go probeMgr.StartAIFilterLoop(bgCtx)
+	go probeMgr.StartUnlockScheduler(bgCtx)
+	go kernelMgr.StartWatchdog(bgCtx)
 	go colSvc.StartTrafficLoop(bgCtx, ctrlCfg)
 	go mosdnsMgr.StartMaintenanceLoop(bgCtx)
 	go wanMgr.Start(bgCtx)
@@ -169,6 +171,8 @@ func New(deps Dependencies) *Server {
 	api.HandleFunc("GET /api/jbox/policies/entries", cfgSvc.HandlePoliciesEntries)
 	api.HandleFunc("/api/jbox/rulesets/", cfgSvc.HandleRulesets)
 	api.HandleFunc("/api/jbox/servers/port-check", cfgSvc.HandleServersPortCheck)
+	api.HandleFunc("/api/jbox/servers", cfgSvc.HandleServers)
+	api.HandleFunc("/api/jbox/servers/{id}", cfgSvc.HandleServerByID)
 
 	api.HandleFunc("/api/jbox/subscriptions", cfgSvc.HandleSubscriptions)
 	api.HandleFunc("POST /api/jbox/subscriptions/preview", cfgSvc.HandleSubscriptionsPreview)
@@ -220,6 +224,8 @@ func New(deps Dependencies) *Server {
 	api.HandleFunc("POST /api/jbox/terminal-test", probeMgr.HandleRouteTest)
 	api.HandleFunc("GET /api/jbox/terminal-test/capability", probeMgr.HandleRouteTest)
 	api.HandleFunc("POST /api/jbox/penetration", probeMgr.HandleRouteTest)
+	api.HandleFunc("/api/jbox/unlock-schedule/status", probeMgr.HandleUnlockScheduleStatus)
+	api.HandleFunc("POST /api/jbox/unlock-schedule/run", probeMgr.HandleUnlockScheduleRun)
 
 	// DNS diagnostics & filtering
 	api.HandleFunc("/api/jbox/dns-filter", dnsMgr.HandleDNSFilter)
@@ -286,11 +292,21 @@ func New(deps Dependencies) *Server {
 		_, _ = w.Write([]byte(`{"icons":[],"items":[]}`))
 	})
 
-	// Multi-WAN exits & API Keys management
+	// Multi-WAN exits, API Keys & Open API compatibility endpoints
 	wanMgr.RegisterRoutes(api)
 	if apiKeyMgr != nil {
 		apiKeyMgr.RegisterRoutes(api)
+		api.HandleFunc("GET /api/open/whoami", func(w http.ResponseWriter, r *http.Request) {
+			r2 := r.Clone(r.Context())
+			r2.URL.Path = "/api/jbox/api-keys/whoami"
+			api.ServeHTTP(w, r2)
+		})
 	}
+	api.HandleFunc("GET /api/open/logs/recent", colSvc.HandleRecentLogs)
+	api.HandleFunc("GET /api/open/manifest", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"service":"jbox-panel","modules":["overview","proxies","routes","connections","logs","subscriptions","groups","routing","clients","chain","share","client_apps","dns","panel","kernel","backup","wan_exits","unlock","api_keys"]}`))
+	})
 
 	// Clash API reverse proxy (HTTP + WebSocket)
 	api.HandleFunc("/api/controller", ctrlProxy.HandleHTTP)

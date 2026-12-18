@@ -26,6 +26,9 @@ type geoInfo struct {
 	City     string
 	ASN      string
 	ASNOwner string
+	Proxy    bool
+	Hosting  bool
+	Mobile   bool
 }
 
 type geoCacheEntry struct {
@@ -175,7 +178,7 @@ func lookupGeoInfoE(ip string) (geoInfo, error) {
 	}
 	resp, err := newProbeClient(2 * time.Second).Get(
 		geoLookupBaseURL + url.PathEscape(ip) +
-			"?fields=status,countryCode,regionName,city,as,isp",
+			"?fields=status,countryCode,regionName,city,as,isp,proxy,hosting,mobile",
 	)
 	if err != nil {
 		return geoInfo{}, err
@@ -191,6 +194,9 @@ func lookupGeoInfoE(ip string) (geoInfo, error) {
 		City        string `json:"city"`
 		AS          string `json:"as"`
 		ISP         string `json:"isp"`
+		Proxy       bool   `json:"proxy"`
+		Hosting     bool   `json:"hosting"`
+		Mobile      bool   `json:"mobile"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
 		return geoInfo{}, err
@@ -212,6 +218,9 @@ func lookupGeoInfoE(ip string) (geoInfo, error) {
 		City:     data.City,
 		ASN:      asn,
 		ASNOwner: owner,
+		Proxy:    data.Proxy,
+		Hosting:  data.Hosting,
+		Mobile:   data.Mobile,
 	}
 	geoCachePut(ip, info, now)
 	return info, nil
@@ -295,17 +304,11 @@ func (m *Manager) HandleNodeInfo(w http.ResponseWriter, r *http.Request) {
 
 	if strings.HasPrefix(rest, "sharing/") {
 		ip := strings.TrimPrefix(rest, "sharing/")
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ip":      ip,
-			"range":   "10-100",
-			"risk":    map[string]any{"tier": "clean", "percent": 15},
-			"ipTypes": []string{"IDC"},
-			"error":   "",
-		})
+		writeJSON(w, http.StatusOK, assessIPSharing(ip))
 		return
 	}
 
-	tag := strings.TrimSuffix(strings.TrimSuffix(rest, "/exit"), "/entry-country")
+	tag := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(rest, "/exit"), "/entry-country"), "/unlock")
 
 	nodes, _ := m.store.ListNodes(false)
 	var server string
@@ -359,10 +362,72 @@ func (m *Manager) HandleNodeInfo(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if strings.HasSuffix(path, "/unlock") {
+		ledger := m.unlockLedger()
+		if r.Method == http.MethodPost {
+			// Real-time check for this node, persisted into the ledger.
+			var node storage.Node
+			node.Tag = tag
+			node.Name = tag
+			for _, n := range nodes {
+				if n.Tag == tag || n.Name == tag {
+					node = n
+					break
+				}
+			}
+			var platforms []string
+			if r.Body != nil {
+				var req struct {
+					Platforms []string `json:"platforms"`
+				}
+				if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req) == nil {
+					platforms = req.Platforms
+				}
+			}
+			rec := m.runNodeUnlockCheck(r.Context(), node, platforms)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"tag":       tag,
+				"nodeId":    rec.NodeID,
+				"nodeTag":   rec.NodeTag,
+				"results":   rec.Results,
+				"unlock":    rec.Results,
+				"items":     rec.Results,
+				"updatedAt": rec.UpdatedAt,
+			})
+			return
+		}
+
+		rec, ok := ledger.FindByTag(tag)
+		if !ok {
+			// No stored record yet: report every platform as untested instead of
+			// pretending the node is clean.
+			results := make([]UnlockResult, 0, len(UnlockPlatforms))
+			now := time.Now().UTC().Format(time.RFC3339)
+			for _, p := range UnlockPlatforms {
+				results = append(results, UnlockResult{
+					Platform:  p,
+					Status:    UnlockStatusUntested,
+					Detail:    "not checked yet",
+					CheckedAt: now,
+				})
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"tag":     tag,
+				"checked": false,
+				"results": results,
+				"unlock":  results,
+				"items":   results,
+			})
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"tag":    tag,
-			"unlock": []any{},
-			"items":  []any{},
+			"tag":       tag,
+			"nodeId":    rec.NodeID,
+			"nodeTag":   rec.NodeTag,
+			"checked":   true,
+			"results":   rec.Results,
+			"unlock":    rec.Results,
+			"items":     rec.Results,
+			"updatedAt": rec.UpdatedAt,
 		})
 		return
 	}
@@ -473,11 +538,21 @@ func (m *Manager) HandleNodeQualityHistory(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-// HandleLatencyQueue serves GET /api/jbox/nodes/latency/queue.
+// HandleLatencyQueue serves GET /api/jbox/nodes/latency/queue and reports the
+// real concurrency gate state of the latency prober.
 func (m *Manager) HandleLatencyQueue(w http.ResponseWriter, r *http.Request) {
+	active, queued, max := m.latencyGate().snapshot()
+	m.mu.RLock()
+	last := m.last
+	m.mu.RUnlock()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"running": false,
-		"pending": 0,
+		"running":        active > 0,
+		"active":         active,
+		"queued":         queued,
+		"pending":        queued,
+		"maxConcurrency": max,
+		"limit":          max,
+		"checkedAt":      last,
 	})
 }
 
@@ -655,11 +730,7 @@ func (m *Manager) getSiteLatencyClient() *http.Client {
 
 // HandleBusinessPreferenceStatus serves GET /api/jbox/business-preference/status.
 func (m *Manager) HandleBusinessPreferenceStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"groups":        []any{},
-		"windowMinutes": 15,
-		"updatedAt":     time.Now().UTC().Format(time.RFC3339),
-	})
+	writeJSON(w, http.StatusOK, m.BuildBusinessPreferenceStatus())
 }
 
 // HandleLatencyHistory serves /api/jbox/latency-history*.
@@ -1255,11 +1326,121 @@ func (m *Manager) HandleChainProxiesLatency(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-// HandleRouteTest serves POST /api/jbox/route-test, /terminal-test, /penetration.
+// HandleRouteTest serves POST /api/jbox/route-test, /terminal-test, /penetration
+// and GET /api/jbox/terminal-test/capability. It matches the requested domain or
+// target against the active profile's routing policies/rulesets and returns the
+// hit rule plus its outbound action.
 func (m *Manager) HandleRouteTest(w http.ResponseWriter, r *http.Request) {
+	if strings.HasSuffix(r.URL.Path, "/capability") {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":         true,
+			"supported":  true,
+			"domain":     true,
+			"target":     true,
+			"ruleEngine": "profile-routing",
+		})
+		return
+	}
+
+	var req struct {
+		Domain string `json:"domain"`
+		Target string `json:"target"`
+		Host   string `json:"host"`
+		URL    string `json:"url"`
+		Items  []struct {
+			Domain string `json:"domain"`
+			Target string `json:"target"`
+			Host   string `json:"host"`
+			URL    string `json:"url"`
+		} `json:"items"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
+	}
+
+	type simResult struct {
+		Domain         string   `json:"domain"`
+		Target         string   `json:"target,omitempty"`
+		MatchedRule    string   `json:"matchedRule"`
+		Outbound       string   `json:"outbound"`
+		PolicyOutbound string   `json:"policyOutbound,omitempty"`
+		Action         string   `json:"action"`
+		Policy         string   `json:"policy,omitempty"`
+		Rules          int      `json:"rules"`
+		Notes          []string `json:"notes,omitempty"`
+		TestedAt       string   `json:"testedAt"`
+	}
+	toResult := func(s RouteSimulation) simResult {
+		return simResult{
+			Domain:         s.Domain,
+			Target:         s.Target,
+			MatchedRule:    s.MatchedRule,
+			Outbound:       s.Outbound,
+			PolicyOutbound: s.PolicyOutbound,
+			Action:         s.Action,
+			Policy:         s.Policy,
+			Rules:          s.Rules,
+			Notes:          s.Notes,
+			TestedAt:       s.TestedAt,
+		}
+	}
+
+	primaryDomain := firstNonEmptyString(req.Domain, req.Host, req.URL)
+	primaryTarget := firstNonEmptyString(req.Target, req.Host, req.URL)
+
+	if len(req.Items) > 0 {
+		results := make([]simResult, 0, len(req.Items))
+		for _, it := range req.Items {
+			d := firstNonEmptyString(it.Domain, it.Host, it.URL)
+			t := firstNonEmptyString(it.Target, it.Host, it.URL)
+			results = append(results, toResult(m.simulateRoute(d, t)))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"supported": true,
+			"results":   results,
+		})
+		return
+	}
+
+	sim := m.simulateRoute(primaryDomain, primaryTarget)
+	if sim.Domain == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":          false,
+			"supported":   true,
+			"domain":      "",
+			"matchedRule": "",
+			"outbound":    "",
+			"action":      "unknown",
+			"error":       "missing domain or target",
+			"results":     []simResult{},
+			"testedAt":    sim.TestedAt,
+		})
+		return
+	}
+	res := toResult(sim)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"supported": true,
-		"results":   []any{},
+		"ok":             true,
+		"supported":      true,
+		"domain":         res.Domain,
+		"target":         res.Target,
+		"matchedRule":    res.MatchedRule,
+		"outbound":       res.Outbound,
+		"policyOutbound": res.PolicyOutbound,
+		"action":         res.Action,
+		"policy":         res.Policy,
+		"rules":          res.Rules,
+		"notes":          res.Notes,
+		"testedAt":       res.TestedAt,
+		"results":        []simResult{res},
 	})
+}
+
+func firstNonEmptyString(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }

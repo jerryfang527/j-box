@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -13,6 +16,254 @@ import (
 
 // ControllerConfigFunc returns the active Clash API address and secret.
 type ControllerConfigFunc func() (addr, secret string)
+
+// CollapseDayHosts folds high-cardinality host rows in a day's traffic detail
+// set: only the top keepTopN hosts by total traffic survive, every remaining
+// host is aggregated into a single "__other__" row per (day, hour, client,
+// node, isDirect) tuple. keepTopN <= 0 falls back to usageCollapseMaxHosts.
+func CollapseDayHosts(records []storage.TrafficDetailRow, keepTopN int) []storage.TrafficDetailRow {
+	if keepTopN <= 0 {
+		keepTopN = usageCollapseMaxHosts
+	}
+	if len(records) == 0 {
+		return []storage.TrafficDetailRow{}
+	}
+	totals := make(map[string]int64, len(records))
+	for _, r := range records {
+		totals[r.Host] += r.Upload + r.Download
+	}
+	if len(totals) <= keepTopN {
+		out := make([]storage.TrafficDetailRow, len(records))
+		copy(out, records)
+		return out
+	}
+	keep := topHostsByTraffic(totals, keepTopN)
+
+	type detailKey struct {
+		day      string
+		hour     int
+		client   string
+		node     string
+		isDirect bool
+		host     string
+	}
+	merged := make(map[detailKey]*storage.TrafficDetailRow, len(records))
+	for _, r := range records {
+		host := r.Host
+		if !keep[host] {
+			host = collapseOtherHostKey
+		}
+		k := detailKey{r.Day, r.Hour, r.Client, r.Node, r.IsDirect, host}
+		row, ok := merged[k]
+		if !ok {
+			row = &storage.TrafficDetailRow{
+				Day:      r.Day,
+				Hour:     r.Hour,
+				Client:   r.Client,
+				Node:     r.Node,
+				Host:     host,
+				IsDirect: r.IsDirect,
+			}
+			merged[k] = row
+		}
+		row.Upload += r.Upload
+		row.Download += r.Download
+		row.Conns += r.Conns
+	}
+	out := make([]storage.TrafficDetailRow, 0, len(merged))
+	for _, row := range merged {
+		out = append(out, *row)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.Day != b.Day {
+			return a.Day < b.Day
+		}
+		if a.Hour != b.Hour {
+			return a.Hour < b.Hour
+		}
+		if a.Client != b.Client {
+			return a.Client < b.Client
+		}
+		if a.Node != b.Node {
+			return a.Node < b.Node
+		}
+		if a.IsDirect != b.IsDirect {
+			return !a.IsDirect
+		}
+		if (a.Host == collapseOtherHostKey) != (b.Host == collapseOtherHostKey) {
+			return b.Host == collapseOtherHostKey
+		}
+		return a.Host < b.Host
+	})
+	return out
+}
+
+// collapseOtherHostKey is the synthetic host bucket for folded host rows.
+const collapseOtherHostKey = "__other__"
+
+// topHostsByTraffic returns the set of the keepTopN hosts with the highest
+// total (upload+download) traffic; ties break by host name for determinism.
+func topHostsByTraffic(hostTotals map[string]int64, keepTopN int) map[string]bool {
+	type kv struct {
+		host string
+		byteTot int64
+	}
+	list := make([]kv, 0, len(hostTotals))
+	for h, v := range hostTotals {
+		list = append(list, kv{host: h, byteTot: v})
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].byteTot != list[j].byteTot {
+			return list[i].byteTot > list[j].byteTot
+		}
+		return list[i].host < list[j].host
+	})
+	if keepTopN > 0 && len(list) > keepTopN {
+		list = list[:keepTopN]
+	}
+	keep := make(map[string]bool, len(list))
+	for _, it := range list {
+		keep[it.host] = true
+	}
+	return keep
+}
+
+// terminalCacheTTL bounds how often the active terminal census re-reads the
+// Clash connections snapshot and /proc/net/arp.
+const terminalCacheTTL = 10 * time.Second
+
+// activeTerminals counts LAN terminals currently seen by the router: unique
+// private source IPs from the live Clash /connections snapshot unioned with
+// valid /proc/net/arp neighbours. The result is cached for terminalCacheTTL.
+func (s *Service) activeTerminals() int {
+	s.terminalsMu.Lock()
+	defer s.terminalsMu.Unlock()
+	if !s.terminalsAt.IsZero() && time.Since(s.terminalsAt) < terminalCacheTTL {
+		return s.terminalsCount
+	}
+	seen := map[string]struct{}{}
+	for _, ip := range s.clashPrivateSourceIPs() {
+		seen[ip] = struct{}{}
+	}
+	for _, ip := range arpActiveIPs() {
+		seen[ip] = struct{}{}
+	}
+	s.terminalsCount = len(seen)
+	s.terminalsAt = time.Now()
+	return s.terminalsCount
+}
+
+// clashPrivateSourceIPs queries the kernel Clash API for live connections and
+// returns the distinct private IPv4 source addresses.
+func (s *Service) clashPrivateSourceIPs() []string {
+	addr, secret := "127.0.0.1:9090", ""
+	if s.ProfileProvider != nil {
+		p := s.ProfileProvider()
+		if a := strings.TrimSpace(p.ControllerAddr); a != "" {
+			addr = a
+		}
+		secret = p.ControllerSec
+	}
+	base := addr
+	if !strings.Contains(base, "://") {
+		base = "http://" + base
+	}
+	base = strings.TrimSuffix(base, "/") + "/connections"
+
+	req, err := http.NewRequest(http.MethodGet, base, nil)
+	if err != nil {
+		return nil
+	}
+	if secret != "" {
+		req.Header.Set("Authorization", "Bearer "+secret)
+	}
+	resp, err := (&http.Client{Timeout: 1200 * time.Millisecond}).Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	var snap struct {
+		Connections []struct {
+			Metadata struct {
+				SourceIP string `json:"sourceIP"`
+			} `json:"metadata"`
+		} `json:"connections"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&snap) != nil {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var out []string
+	for _, c := range snap.Connections {
+		raw := strings.TrimSpace(c.Metadata.SourceIP)
+		ip := net.ParseIP(raw)
+		if ip == nil || ip.To4() == nil {
+			continue
+		}
+		if !ip.To4().IsPrivate() {
+			continue
+		}
+		key := ip.To4().String()
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, key)
+	}
+	return out
+}
+
+// arpActiveIPs returns the private IPv4 neighbours with a non-zero ARP flag
+// from /proc/net/arp. Non-Linux hosts return nil.
+func arpActiveIPs() []string {
+	b, err := os.ReadFile("/proc/net/arp")
+	if err != nil {
+		return nil
+	}
+	return parseARPActiveIPs(string(b))
+}
+
+// parseARPActiveIPs parses /proc/net/arp content and returns the distinct
+// private IPv4 addresses whose flags field is not 0x0 (0x0 = incomplete entry).
+func parseARPActiveIPs(data string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, line := range strings.Split(data, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "IP address") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		ip := net.ParseIP(fields[0])
+		if ip == nil || ip.To4() == nil {
+			continue
+		}
+		flags := fields[2]
+		if flags == "0x0" || flags == "0x00" || flags == "" {
+			continue
+		}
+		// Only present neighbours count as LAN terminals.
+		if v4 := ip.To4(); !v4.IsPrivate() || v4.Equal(net.IPv4zero) {
+			continue
+		}
+		key := ip.To4().String()
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, key)
+	}
+	return out
+}
+
+// parseARPActiveCount returns the number of active entries in /proc/net/arp.
+func parseARPActiveCount(data string) int {
+	return len(parseARPActiveIPs(data))
+}
 
 // normalizeTrafficNode normalizes kernel outbound chain names so both Mihomo ("DIRECT")
 // and Sing-Box ("direct") are consistently reported as "直连" with isDirect=true.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"jbox/internal/storage"
@@ -17,6 +18,11 @@ type Manager struct {
 	LiveLogProvider func(search, result string, limit int) ([]storage.DNSFilterRecord, int, int, int)
 	// HTTPClient overrides the client used for DoH upstream probes (tests).
 	HTTPClient *http.Client
+	// RegionProbeURL overrides the egress-region probe URL (tests).
+	RegionProbeURL string
+
+	regionMu    sync.Mutex
+	regionCache regionCacheEntry
 }
 
 // NewManager creates a dnsdiag Manager.

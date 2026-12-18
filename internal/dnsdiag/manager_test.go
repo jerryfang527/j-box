@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -201,6 +203,216 @@ func TestHandleSummaryAggregatesBeyond200(t *testing.T) {
 	}
 	if out.Total != out.Blocked+out.Allowed {
 		t.Fatalf("total != blocked+allowed: %+v", out)
+	}
+}
+
+func TestHandleRegionDetectParsesCachesAndRefreshes(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		if n == 1 {
+			_, _ = w.Write([]byte("fl=123f\nh=cloudflare.com\nip=203.0.113.7\nts=1700000000\nloc=JP\n"))
+			return
+		}
+		_, _ = w.Write([]byte("fl=123f\nip=198.51.100.9\nloc=US\n"))
+	}))
+	defer srv.Close()
+
+	m := &Manager{store: openTestStore(t), RegionProbeURL: srv.URL, HTTPClient: srv.Client()}
+
+	call := func(method string) (region string, cached, fallback bool) {
+		t.Helper()
+		req := httptest.NewRequest(method, "/api/jbox/dns/region-detect", nil)
+		rec := httptest.NewRecorder()
+		m.HandleRegionDetect(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Region   string `json:"region"`
+			Cached   bool   `json:"cached"`
+			Fallback bool   `json:"fallback"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		return out.Region, out.Cached, out.Fallback
+	}
+
+	region, cached, fallback := call(http.MethodGet)
+	if region != "JP" || cached || fallback {
+		t.Fatalf("first GET = region:%q cached:%v fallback:%v, want JP/false/false", region, cached, fallback)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("probe hits = %d, want 1", hits.Load())
+	}
+
+	// Second GET must be served from cache without hitting the probe URL.
+	region, cached, fallback = call(http.MethodGet)
+	if region != "JP" || !cached || fallback {
+		t.Fatalf("second GET = region:%q cached:%v fallback:%v, want JP/true/false", region, cached, fallback)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("probe hits after cached GET = %d, want 1", hits.Load())
+	}
+
+	// POST forces a refresh even while the cache is fresh.
+	region, cached, fallback = call(http.MethodPost)
+	if region != "US" || cached || fallback {
+		t.Fatalf("POST = region:%q cached:%v fallback:%v, want US/false/false", region, cached, fallback)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("probe hits after POST = %d, want 2", hits.Load())
+	}
+}
+
+func TestHandleRegionDetectTimeoutFallsBackToCN(t *testing.T) {
+	oldTimeout := regionProbeTimeout
+	regionProbeTimeout = 120 * time.Millisecond
+	defer func() { regionProbeTimeout = oldTimeout }()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(2 * time.Second):
+			_, _ = w.Write([]byte("loc=JP\n"))
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+
+	m := &Manager{store: openTestStore(t), RegionProbeURL: srv.URL, HTTPClient: srv.Client()}
+	req := httptest.NewRequest(http.MethodGet, "/api/jbox/dns/region-detect", nil)
+	rec := httptest.NewRecorder()
+	start := time.Now()
+	m.HandleRegionDetect(rec, req)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("region detect took %v, timeout not enforced", elapsed)
+	}
+
+	var out struct {
+		Region   string `json:"region"`
+		Fallback bool   `json:"fallback"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if out.Region != "CN" || !out.Fallback {
+		t.Fatalf("timeout response = %+v, want region=CN fallback=true", out)
+	}
+}
+
+func TestHandlePreviewReturnsRecordsAndRules(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "jbox.sqlite")
+	store, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open second sqlite conn: %v", err)
+	}
+	defer db.Close()
+	seed := []struct {
+		domain, result string
+	}{
+		{"good.example.com", "allow"},
+		{"ads.example.com", "block"},
+		{"tracker.example.com", "block"},
+	}
+	for _, s := range seed {
+		if _, err := db.Exec(
+			`INSERT INTO dns_filter_records(domain, result, target, hits, updated_at) VALUES(?, ?, '', 1, '2026-01-01T00:00:00Z')`,
+			s.domain, s.result,
+		); err != nil {
+			t.Fatalf("seed dns record: %v", err)
+		}
+	}
+	cfg := `{"enabled":true,"customRules":["bad.example.com"],"lists":[{"name":"ads","rules":["ads.example.com","doubleclick.net"]}]}`
+	if err := store.SetKV(dnsFilterConfigKey, cfg); err != nil {
+		t.Fatalf("SetKV config: %v", err)
+	}
+
+	m := &Manager{store: store}
+	req := httptest.NewRequest(http.MethodGet, "/api/jbox/dns-filter/preview?limit=2", nil)
+	rec := httptest.NewRecorder()
+	m.HandlePreview(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Records   []storage.DNSFilterRecord `json:"records"`
+		Total     int                       `json:"total"`
+		Blocked   int                       `json:"blocked"`
+		Allowed   int                       `json:"allowed"`
+		Rules     []any                     `json:"rules"`
+		RuleCount int                       `json:"ruleCount"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if out.Total != 3 || out.Blocked != 2 || out.Allowed != 1 {
+		t.Fatalf("stats = total:%d blocked:%d allowed:%d, want 3/2/1", out.Total, out.Blocked, out.Allowed)
+	}
+	if len(out.Records) != 2 {
+		t.Fatalf("records returned = %d, want 2 (limit=2)", len(out.Records))
+	}
+	seen := map[string]bool{}
+	for _, r := range out.Records {
+		seen[r.Domain] = true
+	}
+	if !seen["ads.example.com"] || !seen["tracker.example.com"] {
+		t.Fatalf("records = %+v, want the two blocked domains", out.Records)
+	}
+	if out.RuleCount != 3 {
+		t.Fatalf("ruleCount = %d, want 3", out.RuleCount)
+	}
+	ruleSet := map[string]bool{}
+	for _, rv := range out.Rules {
+		if s, ok := rv.(string); ok {
+			ruleSet[s] = true
+		}
+	}
+	for _, want := range []string{"bad.example.com", "ads.example.com", "doubleclick.net"} {
+		if !ruleSet[want] {
+			t.Fatalf("rules preview missing %q: %+v", want, out.Rules)
+		}
+	}
+}
+
+func TestHandlePreviewLiveLogProviderAndBodyParams(t *testing.T) {
+	var gotSearch, gotResult string
+	var gotLimit int
+	m := &Manager{store: openTestStore(t)}
+	m.LiveLogProvider = func(search, result string, limit int) ([]storage.DNSFilterRecord, int, int, int) {
+		gotSearch, gotResult, gotLimit = search, result, limit
+		return []storage.DNSFilterRecord{{ID: 1, Domain: "live.example.com", Result: "block"}}, 10, 4, 6
+	}
+	body := `{"search":"live","result":"block","limit":1}`
+	req := httptest.NewRequest(http.MethodPost, "/api/jbox/dns-filter/preview", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	m.HandlePreview(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if gotSearch != "live" || gotResult != "block" || gotLimit != 1 {
+		t.Fatalf("LiveLogProvider args = (%q, %q, %d), want (live, block, 1)", gotSearch, gotResult, gotLimit)
+	}
+	var out struct {
+		Records []storage.DNSFilterRecord `json:"records"`
+		Total   int                       `json:"total"`
+		Blocked int                       `json:"blocked"`
+		Allowed int                       `json:"allowed"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(out.Records) != 1 || out.Records[0].Domain != "live.example.com" {
+		t.Fatalf("records = %+v, want live record", out.Records)
+	}
+	if out.Total != 10 || out.Blocked != 4 || out.Allowed != 6 {
+		t.Fatalf("stats = %+v, want total=10 blocked=4 allowed=6", out)
 	}
 }
 

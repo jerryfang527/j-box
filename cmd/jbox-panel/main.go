@@ -41,9 +41,12 @@ func main() {
 	host := envOr("HOST", "::")
 	platform := envOr("JBOX_PLATFORM", "systemd")
 
-	store, err := storage.Open(dbPath)
+	store, recovered, err := storage.OpenWithRecovery(dbPath)
 	if err != nil {
 		log.Fatalf("open sqlite %s: %v", dbPath, err)
+	}
+	if recovered {
+		log.Printf("WARNING: sqlite %s was corrupted and has been automatically recovered (corrupt backup preserved)", dbPath)
 	}
 	defer func() { _ = store.Close() }()
 

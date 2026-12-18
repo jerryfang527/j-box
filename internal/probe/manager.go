@@ -38,6 +38,19 @@ type Manager struct {
 	siteClientMu    sync.Mutex
 	siteClient      *http.Client
 	siteClientPort  int
+
+	// Unlock engine state (see unlock.go). Lazily initialised so a zero-value
+	// Manager still works in tests.
+	unlockLedgerOnce sync.Once
+	unlockLedgerInst *UnlockLedger
+	unlockSchedOnce  sync.Once
+	unlockSchedInst  *unlockScheduler
+	laneGateOnce     sync.Once
+	laneGateInst     *probeGate
+
+	// unlockNodeProbeFn, when set (tests), replaces the real per-node proxied
+	// platform probing.
+	unlockNodeProbeFn func(ctx context.Context, workerID int, node storage.Node, platforms []string) []UnlockResult
 }
 
 // probeHTTPTransport is shared by all probe HTTP clients so connections are
