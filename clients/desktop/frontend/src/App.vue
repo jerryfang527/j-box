@@ -1,22 +1,29 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
 import HomeView from '@/views/HomeView.vue'
 import ProxiesView from '@/views/ProxiesView.vue'
 import ConnectionsView from '@/views/ConnectionsView.vue'
 import DNSView from '@/views/DNSView.vue'
 import SettingsView from '@/views/SettingsView.vue'
-import { pushToast, refreshPrefs, refreshStatus, status, useToasts } from '@/stores/app'
+import { prefs, pushToast, refreshPrefs, refreshStatus, status, useToasts } from '@/stores/app'
 import { quitApp, switchKernel } from '@/api/client'
+import { setLocale, t } from '@/i18n'
 
 type ViewId = 'home' | 'proxies' | 'connections' | 'dns' | 'settings'
 
-const bottomTabs: { id: Exclude<ViewId, 'dns'>; label: string; icon: string }[] = [
-  { id: 'home', label: '首页', icon: 'home' },
-  { id: 'proxies', label: '代理', icon: 'proxy' },
-  { id: 'connections', label: '连接', icon: 'activity' },
-  { id: 'settings', label: '设置', icon: 'settings' },
-]
+const bottomTabs = computed<{ id: Exclude<ViewId, 'dns'>; label: string; icon: string }[]>(() => [
+  { id: 'home', label: t('nav.home'), icon: 'home' },
+  { id: 'proxies', label: t('nav.proxies'), icon: 'proxy' },
+  { id: 'connections', label: t('nav.connections'), icon: 'activity' },
+  { id: 'settings', label: t('nav.settings'), icon: 'settings' },
+])
+
+watch(
+  () => prefs.value.language,
+  (lang) => setLocale(lang),
+  { immediate: true },
+)
 
 const current = ref<ViewId>('home')
 const toasts = useToasts()
@@ -29,13 +36,13 @@ const versionTag = computed(() =>
 const pageTitle = computed(() => {
   switch (current.value) {
     case 'proxies':
-      return '代理'
+      return t('nav.proxies')
     case 'connections':
-      return '连接'
+      return t('nav.connections')
     case 'dns':
-      return 'DNS 设置'
+      return t('nav.dns')
     case 'settings':
-      return '设置'
+      return t('nav.settings')
     default:
       return 'J-Box'
   }
@@ -58,10 +65,10 @@ async function onQuickKernel(kernel: 'sing-box' | 'mihomo'): Promise<void> {
   switchingKernel.value = true
   try {
     status.value = await switchKernel(kernel)
-    pushToast(`内核已切换为 ${kernel === 'mihomo' ? 'Mihomo' : 'Sing-Box'}`, 'ok')
+    pushToast(t('app.kernelSwitched', { name: kernel === 'mihomo' ? 'Mihomo' : 'Sing-Box' }), 'ok')
   } catch (err) {
     status.value = { ...status.value, kernel: prev }
-    pushToast(err instanceof Error ? err.message : '切换内核失败', 'err')
+    pushToast(err instanceof Error ? err.message : t('app.kernelSwitchFailed'), 'err')
   } finally {
     switchingKernel.value = false
   }
@@ -123,7 +130,7 @@ onBeforeUnmount(() => {
           <button
             class="ob-topbar-btn"
             type="button"
-            title="返回设置"
+            :title="t('nav.backToSettings')"
             @click="go('settings')"
           >
             <AppIcon name="arrowLeft" :size="15" />
@@ -136,7 +143,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="ob-topbar-right">
-        <div v-if="current === 'home'" class="ob-kernel-switch" role="group" aria-label="内核切换">
+        <div v-if="current === 'home'" class="ob-kernel-switch" role="group" :aria-label="t('nav.kernelSwitch')">
           <button
             type="button"
             :class="{ active: status.kernel !== 'mihomo' }"
@@ -159,7 +166,7 @@ onBeforeUnmount(() => {
         <button
           class="ob-topbar-btn"
           type="button"
-          title="隐藏到托盘 / 退出"
+          :title="t('nav.hideQuit')"
           @click="openQuitModal"
         >
           <AppIcon name="power" :size="14" />
@@ -186,7 +193,7 @@ onBeforeUnmount(() => {
 
     <!-- ============ floating bottom pill navigation ============ -->
     <div class="ob-bottom-nav-wrap">
-      <nav class="ob-bottom-nav" aria-label="主导航">
+      <nav class="ob-bottom-nav" :aria-label="t('nav.mainNav')">
         <button
           v-for="tab in bottomTabs"
           :key="tab.id"
@@ -208,9 +215,9 @@ onBeforeUnmount(() => {
           <div class="modal-icon">
             <AppIcon name="power" :size="20" />
           </div>
-          <h3 class="modal-title">退出 J-Box</h3>
+          <h3 class="modal-title">{{ t('app.quitTitle') }}</h3>
           <p class="modal-desc">
-            选择最小化到右下角系统托盘（后台继续代理，任务栏不留窗口），或彻底退出并清除全部系统代理设置。
+            {{ t('app.quitDesc') }}
           </p>
           <div class="modal-actions">
             <button
@@ -219,7 +226,7 @@ onBeforeUnmount(() => {
               :disabled="quitting"
               @click="minimiseToTray"
             >
-              最小化到系统托盘
+              {{ t('app.minimizeToTray') }}
             </button>
             <button
               class="btn danger modal-btn"
@@ -227,7 +234,7 @@ onBeforeUnmount(() => {
               :disabled="quitting"
               @click="quitAndClear"
             >
-              彻底退出并清除代理
+              {{ t('app.quitAndClear') }}
             </button>
             <button
               class="btn ghost modal-btn"
@@ -235,7 +242,7 @@ onBeforeUnmount(() => {
               :disabled="quitting"
               @click="closeQuitModal"
             >
-              取消
+              {{ t('app.cancel') }}
             </button>
           </div>
         </div>

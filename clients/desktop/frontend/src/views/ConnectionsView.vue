@@ -5,6 +5,7 @@ import * as api from '@/api/client'
 import type { Connection } from '@/api/types'
 import { isConnected, pushToast, refreshStatus } from '@/stores/app'
 import { formatBytes } from '@/utils/format'
+import { t } from '@/i18n'
 
 type Tab = 'connections' | 'logs'
 
@@ -20,6 +21,17 @@ const loading = ref(false)
 const logs = ref<string[]>([])
 const logFilter = ref('')
 const autoRefresh = ref(true)
+
+type LogLevel = 'all' | 'info' | 'warn' | 'error'
+const logLevel = ref<LogLevel>('all')
+
+/** Best-effort level tag for a kernel log line (error > warn > info). */
+function levelOf(line: string): 'info' | 'warn' | 'error' {
+  const l = line.toLowerCase()
+  if (/\b(?:error|fatal|panic)\b/.test(l) || l.includes('level=error')) return 'error'
+  if (/\bwarn(?:ing)?\b/.test(l) || l.includes('level=warn')) return 'warn'
+  return 'info'
+}
 
 let timer: number | undefined
 
@@ -45,9 +57,25 @@ const visibleConnections = computed(() => {
 /** Filtered log lines. */
 const visibleLogs = computed(() => {
   const q = logFilter.value.trim().toLowerCase()
-  if (!q) return logs.value
-  return logs.value.filter((line) => line.toLowerCase().includes(q))
+  return logs.value.filter((line) => {
+    if (logLevel.value !== 'all' && levelOf(line) !== logLevel.value) return false
+    if (!q) return true
+    return line.toLowerCase().includes(q)
+  })
 })
+
+/** Download the current log buffer as a plain-text file. */
+function exportLogs(): void {
+  const blob = new Blob([logs.value.join('\n')], { type: 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = 'jbox-kernel-logs.txt'
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+}
 
 async function loadConnections(): Promise<void> {
   try {
@@ -80,9 +108,9 @@ async function closeOne(id: string): Promise<void> {
   try {
     await api.closeConnection(id)
     await loadConnections()
-    pushToast('连接已关闭', 'ok')
+    pushToast(t('connections.closeToast'), 'ok')
   } catch (err) {
-    pushToast(err instanceof Error ? err.message : '关闭连接失败', 'err')
+    pushToast(err instanceof Error ? err.message : t('connections.closeFailed'), 'err')
   }
 }
 
@@ -90,9 +118,9 @@ async function closeAll(): Promise<void> {
   try {
     await api.closeAllConnections()
     await loadConnections()
-    pushToast('已断开全部连接', 'ok')
+    pushToast(t('connections.closeAllToast'), 'ok')
   } catch (err) {
-    pushToast(err instanceof Error ? err.message : '断开全部连接失败', 'err')
+    pushToast(err instanceof Error ? err.message : t('connections.closeAllFailed'), 'err')
   }
 }
 
@@ -123,18 +151,18 @@ onBeforeUnmount(() => {
 <template>
   <div>
     <div class="page-head">
-      <h1 class="page-title">连接 · 路由</h1>
-      <p class="page-desc">查看活跃连接与内核日志</p>
+      <h1 class="page-title">{{ t('connections.title') }}</h1>
+      <p class="page-desc">{{ t('connections.desc') }}</p>
     </div>
 
     <div class="tabs">
       <button type="button" :class="{ on: tab === 'connections' }" @click="tab = 'connections'">
-        活跃连接
+        {{ t('connections.activeConnections') }}
         <span v-if="connections.length" class="nav-badge" style="margin-left: 6px">
           {{ connections.length }}
         </span>
       </button>
-      <button type="button" :class="{ on: tab === 'logs' }" @click="tab = 'logs'">内核日志</button>
+      <button type="button" :class="{ on: tab === 'logs' }" @click="tab = 'logs'">{{ t('connections.kernelLogs') }}</button>
     </div>
 
     <!-- ============ connections tab ============ -->
@@ -142,10 +170,10 @@ onBeforeUnmount(() => {
       <div v-if="!isConnected" class="card">
         <div class="empty">
           <div class="empty-icon"><AppIcon name="connection" :size="26" /></div>
-          <div class="empty-title">尚未连接</div>
-          <div class="empty-desc">连接 J-Box 后，内核的活跃连接会实时显示在这里。</div>
+          <div class="empty-title">{{ t('connections.notConnected') }}</div>
+          <div class="empty-desc">{{ t('connections.notConnectedDesc') }}</div>
           <button class="btn primary" type="button" @click="$emit('navigate', 'home')">
-            <AppIcon name="bolt" :size="14" />前往首页连接
+            <AppIcon name="bolt" :size="14" />{{ t('connections.goHomeConnect') }}
           </button>
         </div>
       </div>
@@ -169,20 +197,20 @@ onBeforeUnmount(() => {
               <input
                 v-model="filter"
                 type="text"
-                placeholder="过滤域名 / IP / 规则 / 策略链…"
+                :placeholder="t('connections.filterPlaceholder')"
                 style="padding-left: 30px"
               />
             </div>
             <div class="stat" style="min-width: 118px">
-              <div class="stat-label">总上传</div>
+              <div class="stat-label">{{ t('connections.totalUpload') }}</div>
               <div class="stat-value sm mono">{{ formatBytes(uploadTotal) }}</div>
             </div>
             <div class="stat" style="min-width: 118px">
-              <div class="stat-label">总下载</div>
+              <div class="stat-label">{{ t('connections.totalDownload') }}</div>
               <div class="stat-value sm mono">{{ formatBytes(downloadTotal) }}</div>
             </div>
             <button class="btn danger" type="button" @click="closeAll">
-              <AppIcon name="close" :size="13" />全部断开
+              <AppIcon name="close" :size="13" />{{ t('connections.closeAll') }}
             </button>
           </div>
         </div>
@@ -190,29 +218,29 @@ onBeforeUnmount(() => {
         <div class="card" style="padding: 0; overflow: hidden">
           <div v-if="loading && connections.length === 0" class="empty">
             <AppIcon name="refresh" :size="22" class="spin" />
-            <span>正在加载连接…</span>
+            <span>{{ t('connections.loading') }}</span>
           </div>
           <div v-else-if="visibleConnections.length === 0" class="empty">
             <div class="empty-icon"><AppIcon name="globe" :size="24" /></div>
             <div class="empty-title">
-              {{ connections.length === 0 ? '暂无活跃连接' : '没有匹配的连接' }}
+              {{ connections.length === 0 ? t('connections.noActive') : t('connections.noMatch') }}
             </div>
             <div class="empty-desc">
               {{
                 connections.length === 0
-                  ? '客户端连接后，浏览网页产生的连接会实时出现在这里。'
-                  : '换个关键词试试，或清空过滤条件。'
+                  ? t('connections.noActiveDesc')
+                  : t('connections.noMatchDesc')
               }}
             </div>
           </div>
           <table v-else class="conn-table">
             <thead>
               <tr>
-                <th>目标</th>
-                <th>命中规则</th>
-                <th>策略链</th>
-                <th style="text-align: right">流量</th>
-                <th>开始</th>
+                <th>{{ t('connections.thTarget') }}</th>
+                <th>{{ t('connections.thRule') }}</th>
+                <th>{{ t('connections.thChain') }}</th>
+                <th style="text-align: right">{{ t('connections.thTraffic') }}</th>
+                <th>{{ t('connections.thStart') }}</th>
                 <th />
               </tr>
             </thead>
@@ -249,7 +277,7 @@ onBeforeUnmount(() => {
                 <td class="conn-chain mono">{{ startTime(conn.start) }}</td>
                 <td style="text-align: right">
                   <button class="btn sm ghost" type="button" @click="closeOne(conn.id)">
-                    <AppIcon name="close" :size="12" />关闭
+                    <AppIcon name="close" :size="12" />{{ t('connections.close') }}
                   </button>
                 </td>
               </tr>
@@ -279,10 +307,19 @@ onBeforeUnmount(() => {
             <input
               v-model="logFilter"
               type="text"
-              placeholder="过滤日志…"
+              :placeholder="t('connections.logFilterPlaceholder')"
               style="padding-left: 30px"
             />
           </div>
+          <select v-model="logLevel" style="width: auto; min-width: 96px" :title="t('connections.logLevelTitle')">
+            <option value="all">{{ t('connections.allLevels') }}</option>
+            <option value="info">Info</option>
+            <option value="warn">Warn</option>
+            <option value="error">Error</option>
+          </select>
+          <button class="btn" type="button" @click="exportLogs">
+            <AppIcon name="download" :size="13" />{{ t('connections.exportLogs') }}
+          </button>
           <label class="row" style="gap: 8px; cursor: pointer; user-select: none">
             <button
               class="toggle"
@@ -292,17 +329,17 @@ onBeforeUnmount(() => {
               :aria-checked="autoRefresh"
               @click="autoRefresh = !autoRefresh"
             />
-            <span class="label" style="margin: 0">自动刷新</span>
+            <span class="label" style="margin: 0">{{ t('connections.autoRefresh') }}</span>
           </label>
           <button class="btn" type="button" @click="loadLogs">
-            <AppIcon name="refresh" :size="13" />刷新
+            <AppIcon name="refresh" :size="13" />{{ t('connections.refresh') }}
           </button>
         </div>
       </div>
 
       <div class="log-view">
         <div v-if="visibleLogs.length === 0" style="color: var(--text-faint)">
-          {{ logs.length === 0 ? '暂无内核日志。' : '没有匹配的日志行。' }}
+          {{ logs.length === 0 ? t('connections.noLogs') : t('connections.noLogMatch') }}
         </div>
         <div v-for="(line, i) in visibleLogs" :key="i" class="log-line">{{ line }}</div>
       </div>

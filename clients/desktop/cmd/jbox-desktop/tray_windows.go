@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"jbox/clients/core/store"
@@ -21,21 +22,33 @@ import (
 // exit, and a left click brings the J-Box window back to the foreground.
 
 const (
-	wmNull           = 0x0000
-	wmDestroy        = 0x0002
-	wmClose          = 0x0010
-	wmLButtonUp      = 0x0202
-	wmLButtonDblClk  = 0x0203
-	wmRButtonUp      = 0x0205
-	wmApp            = 0x8000
-	trayCallbackMsg  = wmApp + 1
+	wmNull          = 0x0000
+	wmDestroy       = 0x0002
+	wmClose         = 0x0010
+	wmLButtonUp     = 0x0202
+	wmLButtonDblClk = 0x0203
+	wmRButtonUp     = 0x0205
+	wmApp           = 0x8000
+	trayCallbackMsg = wmApp + 1
+	// trayRefreshMsg is posted by background goroutines so the tray tip is
+	// repainted on the message-loop thread, the one that owns the window.
+	trayRefreshMsg = wmApp + 2
+	// trayStatusInterval is how often the connection state is re-read so the
+	// tooltip follows changes made from the web UI as well as the menu.
+	trayStatusInterval = 2 * time.Second
+
 	trayClassNameStr = "JBoxDesktopTrayWindow"
 	trayIconID       = 1
 	trayIconResID    = 32512 // IDI_APPLICATION
+
+	trayTooltipDisconnected = "J-Box - 未连接"
+	trayTooltipConnected    = "J-Box - 已连接"
+	trayTooltipPaused       = "J-Box - 已暂停"
 )
 
 const (
 	nimAdd    = 0
+	nimModify = 1
 	nimDelete = 2
 )
 
@@ -156,9 +169,15 @@ var (
 	procDispatchMessageW   = modUser32.NewProc("DispatchMessageW")
 	procPostQuitMessage    = modUser32.NewProc("PostQuitMessage")
 	procShellNotifyIconW   = modShell32.NewProc("Shell_NotifyIconW")
+	procRegisterWindowMsgW = modUser32.NewProc("RegisterWindowMessageW")
 	procGetModuleHandleW   = modKernel.NewProc("GetModuleHandleW")
 	trayWindowProcedureRef uintptr // keeps the callback alive for the process
 )
+
+// taskbarCreatedMsg is the message Explorer broadcasts once its taskbar has
+// been (re)created; tray icons do not survive that, so they must be re-added.
+// It is registered in runTray before the window exists (0 = unavailable).
+var taskbarCreatedMsg uint32
 
 var (
 	trayStateMu sync.Mutex
@@ -168,6 +187,14 @@ var (
 	trayHWND    syscall.Handle
 	trayIconH   syscall.Handle
 	trayIconOwn bool // true when trayIconH must be released via DestroyIcon
+	// trayState caches the controller state for the message-loop thread. The
+	// window procedure must never call into the controller: a connect holds
+	// the controller lock for seconds and would freeze the message pump.
+	trayState string
+
+	// trayActionMu serialises the slow menu actions (connect / disconnect /
+	// kernel switch) so rapid clicks cannot overlap them.
+	trayActionMu sync.Mutex
 )
 
 // embeddedTrayICO is the J-Box application icon (16/32/48/256 px PNG-in-ICO),
@@ -187,7 +214,10 @@ func runTray(appURL string, ctrl *controller.Controller, onQuit func()) {
 	trayCtrl = ctrl
 	trayAppURL = appURL
 	trayOnQuit = onQuit
+	trayState = controller.StateDisconnected
 	trayStateMu.Unlock()
+
+	taskbarCreatedMsg = registerTaskbarCreated()
 
 	hInstance, _, _ := procGetModuleHandleW.Call(0)
 	className, err := syscall.UTF16PtrFromString(trayClassNameStr)
@@ -232,6 +262,13 @@ func runTray(appURL string, ctrl *controller.Controller, onQuit func()) {
 	trayStateMu.Unlock()
 
 	addTrayIcon(syscall.Handle(hwnd))
+
+	// Keep the tooltip in step with the connection state however it changes
+	// (menu, web UI, Wi-Fi pause patrol). The probe runs off the message
+	// thread and only posts a message when the state actually changes.
+	watchStop := make(chan struct{})
+	defer close(watchStop)
+	go trayStatusWatcher(watchStop, syscall.Handle(hwnd))
 
 	var m msg
 	for {
@@ -281,9 +318,102 @@ func trayWndProc(hwnd syscall.Handle, message uint32, wParam, lParam uintptr) ui
 	case wmDestroy:
 		_, _, _ = procPostQuitMessage.Call(0)
 		return 0
+	case trayRefreshMsg:
+		refreshTrayTooltip(hwnd)
+		return 0
+	}
+	if taskbarCreatedMsg != 0 && message == taskbarCreatedMsg {
+		// Explorer (re)started: every tray icon was discarded, so re-add
+		// ours with the current tooltip.
+		addTrayIcon(hwnd)
+		return 0
 	}
 	r, _, _ := procDefWindowProcW.Call(uintptr(hwnd), uintptr(message), wParam, lParam)
 	return r
+}
+
+// registerTaskbarCreated returns the ID of the "TaskbarCreated" window
+// message, or 0 when it cannot be registered.
+func registerTaskbarCreated() uint32 {
+	name, err := syscall.UTF16PtrFromString("TaskbarCreated")
+	if err != nil {
+		return 0
+	}
+	id, _, _ := procRegisterWindowMsgW.Call(uintptr(unsafe.Pointer(name)))
+	return uint32(id)
+}
+
+// trayStatusWatcher re-reads the connection state until stop is closed and
+// asks the message loop to repaint the tooltip whenever it changed.
+func trayStatusWatcher(stop <-chan struct{}, hwnd syscall.Handle) {
+	ticker := time.NewTicker(trayStatusInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			syncTrayState(hwnd)
+		}
+	}
+}
+
+// syncTrayState refreshes the cached controller state and posts a repaint to
+// the tray window when it differs from the cached one. It blocks on the
+// controller while a connect is in flight, so it must run off the message
+// loop.
+func syncTrayState(hwnd syscall.Handle) {
+	trayStateMu.Lock()
+	ctrl := trayCtrl
+	previous := trayState
+	trayStateMu.Unlock()
+
+	state := controller.StateDisconnected
+	if ctrl != nil {
+		state = ctrl.Status().State
+	}
+
+	trayStateMu.Lock()
+	changed := state != previous
+	trayState = state
+	trayStateMu.Unlock()
+	if changed {
+		_, _, _ = procPostMessageW.Call(uintptr(hwnd), trayRefreshMsg, 0, 0)
+	}
+}
+
+// trayTooltip is the tray text for a controller state.
+func trayTooltip(state string) string {
+	switch state {
+	case controller.StateConnected:
+		return trayTooltipConnected
+	case controller.StatePaused:
+		return trayTooltipPaused
+	}
+	return trayTooltipDisconnected
+}
+
+// refreshTrayTooltip updates the tooltip in place (NIM_MODIFY). If the
+// shell no longer knows the icon, it is re-added instead.
+func refreshTrayTooltip(hwnd syscall.Handle) {
+	trayStateMu.Lock()
+	icon := trayIconH
+	tip := trayTooltip(trayState)
+	trayStateMu.Unlock()
+	if icon == 0 {
+		return
+	}
+	nid := notifyIconDataW{
+		cbSize: uint32(unsafe.Sizeof(notifyIconDataW{})),
+		hWnd:   hwnd,
+		uID:    trayIconID,
+		uFlags: nifTip,
+		hIcon:  icon,
+	}
+	utf16Into(nid.szTip[:], tip)
+	if r, _, _ := procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid))); r == 0 {
+		addTrayIcon(hwnd)
+	}
 }
 
 func openTrayWindow() {
@@ -343,27 +473,58 @@ func appendMenuItem(menu uintptr, flags uintptr, id uint32, text string) {
 
 func trayToggleLabel() string {
 	trayStateMu.Lock()
-	ctrl := trayCtrl
+	state := trayState
 	trayStateMu.Unlock()
-	if ctrl != nil && ctrl.Status().State == controller.StateConnected {
+	if state == controller.StateConnected {
 		return "断开代理"
 	}
 	return "连接代理"
 }
 
+// handleTrayCommand dispatches a popup-menu command. Anything slower than a
+// syscall (opening the window, connect / disconnect, kernel switch, the
+// quit hook) runs on its own goroutine: this is called from the window
+// procedure, and blocking it stalls the Win32 message loop, i.e. the whole
+// tray.
 func handleTrayCommand(id uint32) {
 	trayStateMu.Lock()
 	ctrl := trayCtrl
 	onQuit := trayOnQuit
+	hwnd := trayHWND
 	trayStateMu.Unlock()
 
 	switch id {
 	case trayCmdOpen:
-		openTrayWindow()
+		go openTrayWindow()
+	case trayCmdToggle, trayCmdKernel:
+		go runTrayAction(id, ctrl, hwnd)
+	case trayCmdQuit:
+		go func() {
+			if onQuit != nil {
+				onQuit()
+			}
+			// WM_QUIT must be raised on the message-loop thread, so close
+			// the window here instead of calling PostQuitMessage, which
+			// would only signal this goroutine's (non-existent) queue.
+			if hwnd != 0 {
+				_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmClose, 0, 0)
+			}
+		}()
+	}
+}
+
+// runTrayAction performs a slow menu action off the message loop and
+// refreshes the tray state once it finished. Overlapping invocations are
+// dropped rather than queued, so a double click cannot toggle twice.
+func runTrayAction(id uint32, ctrl *controller.Controller, hwnd syscall.Handle) {
+	if ctrl == nil || !trayActionMu.TryLock() {
+		return
+	}
+	defer trayActionMu.Unlock()
+	defer syncTrayState(hwnd)
+
+	switch id {
 	case trayCmdToggle:
-		if ctrl == nil {
-			return
-		}
 		if ctrl.Status().State == controller.StateConnected {
 			if err := ctrl.Disconnect(); err != nil {
 				log.Printf("tray: disconnect: %v", err)
@@ -374,9 +535,6 @@ func handleTrayCommand(id uint32) {
 			log.Printf("tray: connect: %v", err)
 		}
 	case trayCmdKernel:
-		if ctrl == nil {
-			return
-		}
 		next := store.KernelMihomo
 		if ctrl.Status().Kernel == store.KernelMihomo {
 			next = store.KernelSingBox
@@ -384,21 +542,13 @@ func handleTrayCommand(id uint32) {
 		if err := ctrl.SwitchKernel(context.Background(), next); err != nil {
 			log.Printf("tray: switch kernel to %s: %v", next, err)
 		}
-	case trayCmdQuit:
-		if onQuit != nil {
-			onQuit()
-		}
-		trayStateMu.Lock()
-		hwnd := trayHWND
-		trayStateMu.Unlock()
-		if hwnd != 0 {
-			deleteTrayIcon(hwnd)
-		}
-		_, _, _ = procPostQuitMessage.Call(0)
 	}
 }
 
 func addTrayIcon(hwnd syscall.Handle) {
+	// The icon is rebuilt on every (re-)registration; release the previous
+	// owned HICON so an Explorer restart cannot leak one per restart.
+	releaseTrayIcon()
 	hicon := loadCustomTrayIcon()
 	own := hicon != 0
 	if hicon == 0 {
@@ -411,6 +561,7 @@ func addTrayIcon(hwnd syscall.Handle) {
 	trayStateMu.Lock()
 	trayIconH = hicon
 	trayIconOwn = own
+	tip := trayTooltip(trayState)
 	trayStateMu.Unlock()
 
 	nid := notifyIconDataW{
@@ -421,7 +572,7 @@ func addTrayIcon(hwnd syscall.Handle) {
 		uCallbackMessage: trayCallbackMsg,
 		hIcon:            hicon,
 	}
-	utf16Into(nid.szTip[:], "J-Box Desktop Client")
+	utf16Into(nid.szTip[:], tip)
 	if r, _, callErr := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid))); r == 0 {
 		log.Printf("tray: Shell_NotifyIcon(NIM_ADD): %v", callErr)
 	}

@@ -15,38 +15,45 @@ import {
   status,
 } from '@/stores/app'
 import { formatRate, formatRelative } from '@/utils/format'
+import { t } from '@/i18n'
 
 const emit = defineEmits<{ navigate: [view: string] }>()
 
 const busy = ref(false)
+const elevating = ref(false)
 const syncing = ref(false)
 const upRate = ref(0)
 const downRate = ref(0)
 const activeConns = ref<number | null>(null)
+const showSkipped = ref(false)
 
 let timer: number | undefined
 
-const modeOptions = [
-  { value: 'sysproxy', label: '系统代理' },
-  { value: 'tun', label: 'TUN 透明代理' },
-]
+const modeOptions = computed(() => [
+  { value: 'sysproxy', label: t('home.sysproxy') },
+  { value: 'tun', label: t('home.tun') },
+])
 
 const stateLabel = computed(() => {
-  if (isPaused.value) return '已暂停'
-  if (isConnected.value) return '已连接'
-  if (status.value.lastError) return '异常'
-  return '未连接'
+  if (isPaused.value) return t('home.statePaused')
+  if (isConnected.value) return t('home.stateConnected')
+  if (status.value.lastError) return t('home.stateError')
+  return t('home.stateDisconnected')
 })
 
+/** Nodes dropped by config sanitization during the last build. */
+const skippedNodes = computed(() => status.value.skippedNodes ?? [])
+
 const powerHint = computed(() => {
-  if (busy.value) return isConnected.value ? '正在断开…' : '正在连接…'
-  if (isPaused.value) return `已被 Wi-Fi「${status.value.currentSsid || '指定网络'}」暂停`
-  if (isConnected.value) return '轻点断开'
-  return '轻点连接'
+  if (busy.value) return isConnected.value ? t('home.disconnecting') : t('home.connecting')
+  if (isPaused.value)
+    return t('home.pausedByWifi', { ssid: status.value.currentSsid || t('home.specifiedNetwork') })
+  if (isConnected.value) return t('home.tapToDisconnect')
+  return t('home.tapToConnect')
 })
 
 const routerName = computed(
-  () => status.value.activeProfileName || activeProfile.value?.name || '尚未添加配置',
+  () => status.value.activeProfileName || activeProfile.value?.name || t('home.noProfileYet'),
 )
 
 const activeProfileId = computed(
@@ -90,7 +97,7 @@ async function toggleConnection(): Promise<void> {
   try {
     const s = isConnected.value ? await api.disconnect() : await api.connect()
     status.value = s
-    pushToast(isConnected.value ? '已连接' : '已断开', 'ok')
+    pushToast(isConnected.value ? t('home.connectedToast') : t('home.disconnectedToast'), 'ok')
   } catch (err) {
     pushToast(err instanceof Error ? err.message : String(err), 'err')
     await refreshStatus()
@@ -100,20 +107,41 @@ async function toggleConnection(): Promise<void> {
 }
 
 async function onModeChange(value: string): Promise<void> {
+  if (value === status.value.proxyMode) return
+
+  if (value === 'tun' && status.value.isElevated === false) {
+    const confirmed = window.confirm(t('home.tunNeedAdmin'))
+    if (!confirmed) return
+
+    elevating.value = true
+    try {
+      await api.elevateApp()
+      pushToast(t('home.elevatingToast'), 'ok')
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t('home.elevateFailed'), 'err')
+    } finally {
+      elevating.value = false
+    }
+    return
+  }
+
   const previous = status.value.proxyMode
   status.value = { ...status.value, proxyMode: value as typeof status.value.proxyMode }
   try {
     status.value = await api.switchMode(value)
-    pushToast(`代理模式已切换为 ${value === 'tun' ? 'TUN 透明代理' : '系统代理'}`, 'ok')
+    pushToast(
+      t('home.modeSwitched', { mode: value === 'tun' ? t('home.tun') : t('home.sysproxy') }),
+      'ok',
+    )
   } catch (err) {
     status.value = { ...status.value, proxyMode: previous }
-    pushToast(err instanceof Error ? err.message : '切换代理模式失败', 'err')
+    pushToast(err instanceof Error ? err.message : t('home.switchModeFailed'), 'err')
   }
 }
 
 async function syncConfig(): Promise<void> {
   if (isConnected.value) {
-    pushToast('请先断开连接再同步', 'err')
+    pushToast(t('home.disconnectFirstSync'), 'err')
     return
   }
   if (!activeProfileId.value) {
@@ -124,9 +152,9 @@ async function syncConfig(): Promise<void> {
   try {
     await api.syncProfile(activeProfileId.value)
     await refreshProfiles()
-    pushToast('配置同步完成', 'ok')
+    pushToast(t('home.syncDone'), 'ok')
   } catch (err) {
-    pushToast(err instanceof Error ? err.message : '同步失败', 'err')
+    pushToast(err instanceof Error ? err.message : t('home.syncFailed'), 'err')
   } finally {
     syncing.value = false
   }
@@ -150,7 +178,31 @@ onBeforeUnmount(() => {
       <!-- Wi-Fi auto-pause or error banners -->
       <div v-if="status.pausedByWifi" class="banner warn" style="margin-bottom: 10px">
         <AppIcon name="wifi" :size="15" />
-        <span>当前 Wi-Fi「{{ status.currentSsid || '未知网络' }}」在暂停名单中，代理已暂停。</span>
+        <span>{{ t('home.wifiPausedBanner', { ssid: status.currentSsid || t('home.unknownNetwork') }) }}</span>
+      </div>
+
+      <!-- Skipped-node warning: amber, expandable reason list -->
+      <div
+        v-if="skippedNodes.length > 0"
+        class="banner warn"
+        style="margin-bottom: 10px; flex-direction: column; align-items: stretch; cursor: pointer"
+        @click="showSkipped = !showSkipped"
+      >
+        <div class="row">
+          <AppIcon name="alert" :size="15" />
+          <span>{{ t('home.skippedNodes', { count: skippedNodes.length }) }}</span>
+          <span class="spacer" />
+          <AppIcon
+            name="chevron"
+            :size="14"
+            :style="{ transform: showSkipped ? 'rotate(90deg)' : 'none', transition: 'transform .18s' }"
+          />
+        </div>
+        <div v-if="showSkipped" style="margin-top: 6px; display: flex; flex-direction: column; gap: 4px">
+          <div v-for="n in skippedNodes" :key="n.tag" class="hint" style="color: inherit; line-height: 1.5">
+            <strong>{{ n.tag }}</strong> — {{ n.reason }}<template v-if="n.detail">（{{ n.detail }}）</template>
+          </div>
+        </div>
       </div>
 
       <div v-if="status.lastError" class="banner err" style="margin-bottom: 10px">
@@ -176,15 +228,15 @@ onBeforeUnmount(() => {
       <!-- 3-column stats bar: Active Connections | Up | Down -->
       <div class="ob-stats-bar">
         <div>
-          <div class="ob-stat-cell-label">活跃连接</div>
+          <div class="ob-stat-cell-label">{{ t('home.activeConnections') }}</div>
           <div class="ob-stat-cell-val">{{ activeConns === null ? '—' : activeConns }}</div>
         </div>
         <div>
-          <div class="ob-stat-cell-label">上行</div>
+          <div class="ob-stat-cell-label">{{ t('home.up') }}</div>
           <div class="ob-stat-cell-val">{{ isConnected ? formatRate(upRate) : '—' }}</div>
         </div>
         <div>
-          <div class="ob-stat-cell-label">下行</div>
+          <div class="ob-stat-cell-label">{{ t('home.down') }}</div>
           <div class="ob-stat-cell-val">{{ isConnected ? formatRate(downRate) : '—' }}</div>
         </div>
       </div>
@@ -195,12 +247,13 @@ onBeforeUnmount(() => {
       <!-- Proxy mode card -->
       <div class="card">
         <div class="row" style="justify-content: space-between; margin-bottom: 10px">
-          <span style="font-size: 13px; font-weight: 600">代理模式</span>
-          <span class="hint">端口 {{ status.mixedPort || 7890 }}</span>
+          <span style="font-size: 13px; font-weight: 600">{{ t('home.proxyMode') }}</span>
+          <span class="hint">{{ t('home.port', { port: status.mixedPort || 7890 }) }}</span>
         </div>
         <SegmentedControl
           :model-value="status.proxyMode"
           :options="modeOptions"
+          :disabled="elevating"
           @update:model-value="onModeChange"
         />
       </div>
@@ -208,9 +261,9 @@ onBeforeUnmount(() => {
       <!-- Active profile / router card -->
       <div class="card">
         <div class="row" style="justify-content: space-between; margin-bottom: 8px">
-          <span style="font-size: 13px; font-weight: 600">当前配置</span>
+          <span style="font-size: 13px; font-weight: 600">{{ t('home.currentProfile') }}</span>
           <span v-if="activeProfile" class="badge" :class="{ ok: !isOfflineProfile }">
-            {{ isOfflineProfile ? '离线导入' : '已配对' }}
+            {{ isOfflineProfile ? t('home.offlineImport') : t('home.paired') }}
           </span>
         </div>
 
@@ -219,11 +272,11 @@ onBeforeUnmount(() => {
         </div>
         <div class="hint" style="margin-bottom: 12px">
           <template v-if="activeProfile">
-            {{ activeProfile.serverUrl || '本地离线备份（无需连接局域网）' }}
+            {{ activeProfile.serverUrl || t('home.localOfflineBackup') }}
             <span v-if="lastSyncAt"> · {{ formatRelative(lastSyncAt) }}</span>
           </template>
           <template v-else>
-            前往「设置」配对 J-Box 路由器，或直接导入离线 .json 备份文件。
+            {{ t('home.goPairHint') }}
           </template>
         </div>
 
@@ -237,7 +290,7 @@ onBeforeUnmount(() => {
             @click="syncConfig"
           >
             <AppIcon name="sync" :size="14" :class="{ spin: syncing }" />
-            {{ isConnected ? '请先断开再同步' : syncing ? '同步中…' : '同步配置' }}
+            {{ isConnected ? t('home.disconnectFirst') : syncing ? t('home.syncing') : t('home.syncConfig') }}
           </button>
           <button
             class="btn"
@@ -246,7 +299,7 @@ onBeforeUnmount(() => {
             @click="emit('navigate', 'settings')"
           >
             <AppIcon name="settings" :size="14" />
-            {{ activeProfile ? '切换 / 管理' : '去添加配置' }}
+            {{ activeProfile ? t('home.switchManage') : t('home.addProfile') }}
           </button>
         </div>
       </div>

@@ -2,9 +2,10 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
 import * as api from '@/api/client'
-import type { ProxyInfo } from '@/api/types'
-import { isConnected, pushToast, refreshStatus } from '@/stores/app'
+import type { ProxyInfo, RouteEvalResult } from '@/api/types'
+import { isConnected, prefs, pushToast, refreshStatus } from '@/stores/app'
 import { delayClass, delayText } from '@/utils/format'
+import { t } from '@/i18n'
 
 const proxies = ref<Record<string, ProxyInfo>>({})
 const groupModes = ref<Record<string, string>>({})
@@ -23,7 +24,43 @@ const TEST_TIMEOUT = 5000
 /** Maximum number of simultaneous delay probes per group. */
 const TEST_CONCURRENCY = 6
 
+/** In-memory ring buffer of the last 5 delay probes per node. */
+const recentDelays = ref<Record<string, number[]>>({})
+
 defineEmits<{ navigate: [view: string] }>()
+
+// --- route diagnosis ---
+
+const diagTarget = ref('')
+const diagResult = ref<RouteEvalResult | null>(null)
+const diagnosing = ref(false)
+
+function actionLabel(action: RouteEvalResult['action']): string {
+  switch (action) {
+    case 'proxy':
+      return t('diagnose.actionProxy')
+    case 'direct':
+      return t('diagnose.actionDirect')
+    case 'block':
+      return t('diagnose.actionBlock')
+    default:
+      return action || '—'
+  }
+}
+
+async function runDiagnose(): Promise<void> {
+  const target = diagTarget.value.trim()
+  if (!target || diagnosing.value) return
+  diagnosing.value = true
+  diagResult.value = null
+  try {
+    diagResult.value = await api.diagnoseRoute(target)
+  } catch (err) {
+    pushToast(err instanceof Error ? err.message : t('diagnose.fail'), 'err')
+  } finally {
+    diagnosing.value = false
+  }
+}
 
 /** Group types that can contain other proxies. */
 const GROUP_TYPES = new Set([
@@ -164,6 +201,24 @@ function delayOf(name: string, seen = new Set<string>()): number {
   return 0
 }
 
+/** Delay badge class honouring the user's low/medium latency thresholds. */
+function latencyClass(delay: number | undefined): string {
+  return delayClass(delay, prefs.value.latencyLowMs, prefs.value.latencyMedMs)
+}
+
+/** Append a probe result to the node's 5-sample in-memory trend buffer. */
+function pushRecent(name: string, delay: number): void {
+  const prev = recentDelays.value[name] ?? []
+  recentDelays.value = { ...recentDelays.value, [name]: [...prev, delay].slice(-5) }
+}
+
+/** Hover text showing the recent delay trend for a node ('' when unknown). */
+function trendOf(name: string): string {
+  const arr = recentDelays.value[name] ?? []
+  if (arr.length === 0) return ''
+  return `最近测速：${arr.map((d) => (d < 0 ? '超时' : `${d}ms`)).join(' → ')}`
+}
+
 function toggleGroup(name: string): void {
   const next = new Set(expanded.value)
   if (next.has(name)) next.delete(name)
@@ -176,13 +231,18 @@ async function testNode(name: string, quiet = true): Promise<number> {
   if (NON_TESTABLE.has(name)) return 0
   testing.value = new Set(testing.value).add(name)
   try {
-    const testUrl = DIRECT_NAMES.has(name) ? DIRECT_TEST_URL : DEFAULT_TEST_URL
-    const res = await api.testDelay(name, testUrl, TEST_TIMEOUT)
+    const testUrl = DIRECT_NAMES.has(name)
+      ? DIRECT_TEST_URL
+      : prefs.value.speedtestUrl || DEFAULT_TEST_URL
+    const timeout = prefs.value.speedtestTimeoutMs || TEST_TIMEOUT
+    const res = await api.testDelay(name, testUrl, timeout)
     const delay = res.delay > 0 ? res.delay : -1
     delays.value = { ...delays.value, [name]: delay }
+    pushRecent(name, delay)
     return delay
   } catch {
     delays.value = { ...delays.value, [name]: -1 }
+    pushRecent(name, -1)
     if (!quiet) pushToast(`${name}: 测速失败`, 'err')
     return -1
   } finally {
@@ -311,8 +371,38 @@ onBeforeUnmount(() => {
 <template>
   <div>
     <div class="page-head">
-      <h1 class="page-title">代理 · 策略</h1>
-      <p class="page-desc">查看策略组、切换出站节点并测试延迟</p>
+      <h1 class="page-title">{{ t('proxies.title') }}</h1>
+      <p class="page-desc">{{ t('proxies.desc') }}</p>
+    </div>
+
+    <!-- Route diagnostics card (independent of connection state) -->
+    <div class="card" style="margin-bottom: 12px">
+      <div style="font-size: 13.5px; font-weight: 600; margin-bottom: 8px">{{ t('diagnose.title') }}</div>
+      <div class="row" style="gap: 8px">
+        <input
+          v-model="diagTarget"
+          type="text"
+          :placeholder="t('diagnose.targetPlaceholder')"
+          @keyup.enter="runDiagnose"
+        />
+        <button class="btn primary" type="button" :disabled="diagnosing" @click="runDiagnose">
+          <AppIcon name="refresh" :size="13" :class="{ spin: diagnosing }" />
+          {{ diagnosing ? t('diagnose.testing') : t('diagnose.test') }}
+        </button>
+      </div>
+
+      <div v-if="diagResult" style="margin-top: 10px; display: flex; flex-direction: column; gap: 6px">
+        <div class="row" style="gap: 8px">
+          <span class="badge" :class="{ ok: diagResult.action === 'proxy', err: diagResult.action === 'block' }">
+            {{ t('diagnose.actionLabel') }}: {{ actionLabel(diagResult.action) }}
+          </span>
+          <span class="hint mono truncate">{{ diagResult.target }}</span>
+        </div>
+        <div class="hint">
+          <strong>{{ t('diagnose.matchedRuleLabel') }}:</strong> {{ diagResult.matchedRule || '—' }}
+        </div>
+        <div class="hint" style="white-space: pre-wrap">{{ diagResult.detail }}</div>
+      </div>
     </div>
 
     <!-- Not connected: friendly empty state -->
@@ -431,8 +521,8 @@ onBeforeUnmount(() => {
                   v-else
                   type="button"
                   class="delay-btn delay"
-                  :class="delayClass(delayOf(nodeName))"
-                  title="点击测试该节点延迟"
+                  :class="latencyClass(delayOf(nodeName))"
+                  :title="trendOf(nodeName) || '点击测试该节点延迟'"
                   :disabled="selecting === `${group.name}::${nodeName}`"
                   @click.stop="testNode(nodeName)"
                 >
@@ -525,8 +615,8 @@ onBeforeUnmount(() => {
                   v-else
                   type="button"
                   class="delay-btn delay"
-                  :class="delayClass(delayOf(nodeName))"
-                  title="点击测试该节点延迟"
+                  :class="latencyClass(delayOf(nodeName))"
+                  :title="trendOf(nodeName) || '点击测试该节点延迟'"
                   :disabled="selecting === `${group.name}::${nodeName}`"
                   @click.stop="testNode(nodeName)"
                 >
@@ -576,8 +666,8 @@ onBeforeUnmount(() => {
                 v-else
                 type="button"
                 class="delay-btn delay"
-                :class="delayClass(delayOf(node.name))"
-                title="点击测试该节点延迟"
+                :class="latencyClass(delayOf(node.name))"
+                :title="trendOf(node.name) || '点击测试该节点延迟'"
                 @click.stop="testNode(node.name)"
               >
                 {{ delayText(delayOf(node.name)) }}

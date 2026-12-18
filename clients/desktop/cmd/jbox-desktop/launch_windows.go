@@ -3,10 +3,11 @@
 package main
 
 import (
-	"net"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -14,11 +15,12 @@ import (
 )
 
 const (
-	appWindowTitle     = "J-Box"
+	appWindowTitle      = "J-Box"
 	chromiumWindowClass = "Chrome_WidgetWin_1"
-	swShow             = 5
-	swRestore          = 9
-	launchCooldown     = 2 * time.Second
+	swShowNormal        = 1
+	swShow              = 5
+	swRestore           = 9
+	launchCooldown      = 2 * time.Second
 )
 
 var (
@@ -33,6 +35,7 @@ var (
 	procGetWindowThreadProcessId = modUser32.NewProc("GetWindowThreadProcessId")
 	procAttachThreadInput        = modUser32.NewProc("AttachThreadInput")
 	procGetCurrentThreadId       = modKernel.NewProc("GetCurrentThreadId")
+	procShellExecuteW            = modShell32.NewProc("ShellExecuteW")
 
 	launchMu          sync.Mutex
 	lastBrowserLaunch time.Time
@@ -105,9 +108,47 @@ func focusWindow(hwnd syscall.Handle) {
 	}
 }
 
-// newListener binds the desktop API to its loopback address.
-func newListener(addr string) (net.Listener, error) {
-	return net.Listen("tcp", addr)
+// relaunchElevated starts this executable through UAC, preserving every
+// original argument and using its installation directory as the working dir.
+func relaunchElevated() error {
+	exePath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("获取程序路径失败: %w", err)
+	}
+	verb, err := syscall.UTF16PtrFromString("runas")
+	if err != nil {
+		return err
+	}
+	file, err := syscall.UTF16PtrFromString(exePath)
+	if err != nil {
+		return err
+	}
+	args := make([]string, 0, len(os.Args)-1)
+	for _, arg := range os.Args[1:] {
+		args = append(args, syscall.EscapeArg(arg))
+	}
+	params, err := syscall.UTF16PtrFromString(strings.Join(args, " "))
+	if err != nil {
+		return err
+	}
+	workDir, err := syscall.UTF16PtrFromString(filepath.Dir(exePath))
+	if err != nil {
+		return err
+	}
+
+	// ShellExecuteW returns a value greater than 32 on success.
+	result, _, callErr := procShellExecuteW.Call(
+		0,
+		uintptr(unsafe.Pointer(verb)),
+		uintptr(unsafe.Pointer(file)),
+		uintptr(unsafe.Pointer(params)),
+		uintptr(unsafe.Pointer(workDir)),
+		swShowNormal,
+	)
+	if result <= 32 {
+		return fmt.Errorf("以管理员身份重启失败 (code=%d): %v", result, callErr)
+	}
+	return nil
 }
 
 // edgePath locates the system Edge browser, preferring the stable channel in

@@ -26,7 +26,19 @@ export interface Status {
   lastError: string
   mixedPort: number
   controllerAddr: string
+  isElevated?: boolean
   appVersion?: string
+  /** The most recently probed Wi-Fi SSID (same value as currentSsid). */
+  currentWifiSsid?: string
+  /** Nodes dropped by config sanitization during the last build. */
+  skippedNodes?: SkippedNode[]
+}
+
+/** A node dropped during config sanitization, with a human-readable reason. */
+export interface SkippedNode {
+  tag: string
+  reason: string
+  detail?: string
 }
 
 /** Result returned by GET /api/update/check. */
@@ -43,6 +55,16 @@ export interface UpdateCheckResult {
   publishedAt: string
 }
 
+/** A single client release returned by GET /api/update/releases. */
+export interface ReleaseInfo {
+  version: string
+  tagName: string
+  notes: string
+  releaseUrl: string
+  publishedAt: string
+  prerelease: boolean
+}
+
 /** A paired J-Box router known to this client. */
 export interface ServerProfile {
   id: string
@@ -56,6 +78,15 @@ export interface ServerProfile {
   lastSyncAt: string
   syncError: string
   offline?: boolean
+}
+
+/** A user-defined routing rule injected ahead of CN-split rules. */
+export interface CustomRule {
+  id: string
+  type: 'domain_suffix' | 'domain' | 'domain_keyword' | 'ip_cidr'
+  value: string
+  action: 'proxy' | 'direct' | 'block'
+  remark?: string
 }
 
 /** Client-wide preferences. */
@@ -77,6 +108,60 @@ export interface Preferences {
   fakeIp?: boolean
   singBoxPath: string
   mihomoPath: string
+  /** v0.1.518 first-tier parity toggles & tunables. */
+  ipv6: boolean
+  allTraffic: boolean
+  directBypass: boolean
+  connectOnStartup: boolean
+  customRules: CustomRule[]
+  speedtestUrl: string
+  speedtestTimeoutMs: number
+  latencyLowMs: number
+  latencyMedMs: number
+  updateSource: string
+  /** v0.1.518 second-tier parity. */
+  autoRefreshHours: number
+  googleCnRewrite: boolean
+  appsMode: 'all' | 'include' | 'exclude'
+  appsList: string[]
+}
+
+/** One subscription inside a profile's bundle (from /api/profiles/{id}/subscriptions). */
+export interface SubscriptionItem {
+  id: string
+  name: string
+  url: string
+  enabled: boolean
+  nodeCount: number
+  updatedAt: string
+  upload: number
+  download: number
+  total: number
+  expire: number
+}
+
+/** Result of a local subscription refresh (from POST /api/profiles/{id}/subscriptions/refresh). */
+export interface LocalRefreshReport {
+  updatedSubs: number
+  failedSubs: number
+  totalNodes: number
+  refreshedNodes: number
+  errors?: Record<string, string>
+}
+
+/** An installed desktop app returned by GET /api/apps (Windows-only). */
+export interface InstalledApp {
+  name: string
+  processName: string
+  path?: string
+}
+
+/** Simulated routing outcome returned by POST /api/diagnose/route. */
+export interface RouteEvalResult {
+  target: string
+  action: 'proxy' | 'direct' | 'block' | ''
+  matchedRule: string
+  detail: string
 }
 
 /** DNS state returned by GET /api/dns. */

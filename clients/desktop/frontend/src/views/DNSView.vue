@@ -4,16 +4,17 @@ import AppIcon from '@/components/AppIcon.vue'
 import { getDNS, updateDNS } from '@/api/client'
 import type { DNSSettings, DirectDnsMode } from '@/api/types'
 import { isConnected, pushToast, refreshStatus, status } from '@/stores/app'
+import { t } from '@/i18n'
 
 const loading = ref(false)
 const saving = ref(false)
 const saved = ref<DNSSettings | null>(null)
 
-const MODE_OPTIONS: { value: DirectDnsMode; label: string }[] = [
-  { value: 'system', label: '跟随系统 (system)' },
-  { value: 'router', label: '使用路由器 DNS' },
-  { value: 'custom', label: '自定义' },
-]
+const MODE_OPTIONS = computed<{ value: DirectDnsMode; label: string }[]>(() => [
+  { value: 'system', label: t('dns.modeSystem') },
+  { value: 'router', label: t('dns.modeRouter') },
+  { value: 'custom', label: t('dns.modeCustom') },
+])
 
 const form = reactive({
   directDnsMode: 'system' as DirectDnsMode,
@@ -27,7 +28,7 @@ const kernelLabel = computed(() => (status.value.kernel === 'mihomo' ? 'Mihomo' 
 const effectiveDirectDns = computed(() => {
   const s = saved.value
   if (!s) return '—'
-  if (s.directDns) return s.directDns
+  if (s.directDnsMode === 'custom') return s.directDns || '未配置'
   if (s.directDnsMode === 'system') return 'system'
   return s.routerDirectDns || '未配置'
 })
@@ -73,11 +74,12 @@ async function save(): Promise<void> {
   try {
     const s = await updateDNS({
       directDnsMode: form.directDnsMode,
-      directDns: form.directDns.trim(),
+      directDns: form.directDnsMode === 'custom' ? form.directDns.trim() : '', 
       proxyDns: form.proxyDns.trim(),
       fakeIp: form.fakeIp,
     })
     saved.value = s
+    form.directDns = s.directDns
     pushToast(
       isConnected.value ? 'DNS 设置已保存并热重载内核生效' : 'DNS 设置已保存，连接后生效',
       'ok',
@@ -98,21 +100,21 @@ onMounted(async () => {
 <template>
   <div>
     <div class="page-head">
-      <h1 class="page-title">DNS 设置</h1>
-      <p class="page-desc">查看内核 DNS 引擎状态，配置客户端直连 / 代理 DNS 覆盖</p>
+      <h1 class="page-title">{{ t('dns.title') }}</h1>
+      <p class="page-desc">{{ t('dns.desc') }}</p>
     </div>
 
     <!-- Status card -->
     <div class="card">
       <div v-if="loading" class="banner">
-        <AppIcon name="refresh" :size="15" class="spin" />正在读取 DNS 状态…
+        <AppIcon name="refresh" :size="15" class="spin" />{{ t('dns.loading') }}
       </div>
       <template v-else-if="saved">
         <div class="dns-status-grid">
           <div class="dns-stat">
-            <div class="dns-stat-label">DNS 引擎状态</div>
+            <div class="dns-stat-label">{{ t('dns.engineStatus') }}</div>
             <div class="dns-stat-value">
-              <span class="badge">{{ saved.enabled ? '已启用' : '未启用' }}</span>
+              <span class="badge">{{ saved.enabled ? t('dns.enabled') : t('dns.disabled') }}</span>
               <span class="hint">{{ kernelLabel }}</span>
             </div>
           </div>
@@ -120,48 +122,48 @@ onMounted(async () => {
             <div class="dns-stat-label">FakeIP</div>
             <div class="dns-stat-value">
               <span class="badge" :class="{ ok: saved.fakeIp }">
-                {{ saved.fakeIp ? '已开启' : '已关闭' }}
+                {{ saved.fakeIp ? t('dns.fakeIpOn') : t('dns.fakeIpOff') }}
               </span>
             </div>
           </div>
           <div class="dns-stat">
-            <div class="dns-stat-label">当前生效 直连 / Default DNS</div>
+            <div class="dns-stat-label">{{ t('dns.effectiveDirect') }}</div>
             <div class="dns-stat-value truncate">{{ effectiveDirectDns }}</div>
-            <div class="hint">引导解析：{{ defaultDns }}</div>
+            <div class="hint">{{ t('dns.bootstrap') }}{{ defaultDns }}</div>
           </div>
           <div class="dns-stat">
-            <div class="dns-stat-label">当前生效 代理 DNS</div>
+            <div class="dns-stat-label">{{ t('dns.effectiveProxy') }}</div>
             <div class="dns-stat-value truncate">{{ effectiveProxyDns }}</div>
           </div>
           <div class="dns-stat">
-            <div class="dns-stat-label">节点域名解析 DNS</div>
+            <div class="dns-stat-label">{{ t('dns.nodeResolve') }}</div>
             <div class="dns-stat-value truncate">{{ proxyServerDns }}</div>
           </div>
           <div v-if="saved.routerDirectDns || saved.routerProxyDns" class="dns-stat">
-            <div class="dns-stat-label">路由器配置（跟随来源）</div>
-            <div class="hint truncate">直连 {{ saved.routerDirectDns || '未配置' }} · 代理 {{ saved.routerProxyDns || '未配置' }}</div>
+            <div class="dns-stat-label">{{ t('dns.routerConfig') }}</div>
+            <div class="hint truncate">{{ t('dns.direct') }} {{ saved.routerDirectDns || t('dns.unconfigured') }} · {{ t('dns.proxy') }} {{ saved.routerProxyDns || t('dns.unconfigured') }}</div>
           </div>
         </div>
       </template>
       <div v-else class="empty">
         <div class="empty-icon"><AppIcon name="globe" :size="24" /></div>
-        <div class="empty-desc">无法读取 DNS 状态，请确认客户端后台已运行。</div>
+        <div class="empty-desc">{{ t('dns.readFailed') }}</div>
         <button class="btn" type="button" @click="load">
-          <AppIcon name="refresh" :size="14" />重试
+          <AppIcon name="refresh" :size="14" />{{ t('dns.retry') }}
         </button>
       </div>
     </div>
 
     <!-- Config card -->
     <div class="card">
-      <div class="card-title">DNS 覆盖配置</div>
+      <div class="card-title">{{ t('dns.overrideConfig') }}</div>
       <p class="hint" style="margin-bottom: 12px">
-        留空表示沿用路由器配置。保存后若客户端已连接，会自动热重载内核立即生效。
+        {{ t('dns.overrideHint') }}
       </p>
 
       <div class="dns-form">
         <label class="field">
-          <span>直连 DNS 模式</span>
+          <span>{{ t('dns.directMode') }}</span>
           <select v-model="form.directDnsMode" class="dns-select">
             <option v-for="opt in MODE_OPTIONS" :key="opt.value" :value="opt.value">
               {{ opt.label }}
@@ -170,7 +172,7 @@ onMounted(async () => {
         </label>
 
         <label v-if="form.directDnsMode === 'custom'" class="field">
-          <span>自定义直连 DNS</span>
+          <span>{{ t('dns.customDirect') }}</span>
           <input
             v-model="form.directDns"
             type="text"
@@ -179,13 +181,13 @@ onMounted(async () => {
         </label>
 
         <label class="field">
-          <span>代理 DNS</span>
+          <span>{{ t('dns.proxyDns') }}</span>
           <input
             v-model="form.proxyDns"
             type="text"
             :placeholder="saved?.routerProxyDns || 'https://dns.google/dns-query'"
           />
-          <span class="hint">留空沿用路由器{{ saved?.routerProxyDns ? `（当前：${saved.routerProxyDns}）` : '' }}</span>
+          <span class="hint">{{ t('dns.proxyDnsHint') }}{{ saved?.routerProxyDns ? `（${saved.routerProxyDns}）` : '' }}</span>
         </label>
 
         <label class="dns-switch-row">
@@ -193,17 +195,17 @@ onMounted(async () => {
             <span class="dns-switch-knob" />
           </span>
           <span>
-            <span>启用 FakeIP</span>
-            <span class="hint" style="display: block">内核使用 fake-ip 增强模式，减少 DNS 泄漏与解析延迟</span>
+            <span>{{ t('dns.enableFakeIp') }}</span>
+            <span class="hint" style="display: block">{{ t('dns.fakeIpDesc') }}</span>
           </span>
         </label>
 
         <div>
           <button class="btn primary" type="button" :disabled="saving" @click="save">
             <AppIcon name="check" :size="14" />
-            {{ saving ? '保存中…' : '保存并生效' }}
+            {{ saving ? t('dns.saving') : t('dns.save') }}
           </button>
-          <span v-if="isConnected" class="hint" style="margin-left: 10px">已连接：保存后自动热重载内核</span>
+          <span v-if="isConnected" class="hint" style="margin-left: 10px">{{ t('dns.connectedHint') }}</span>
         </div>
       </div>
     </div>

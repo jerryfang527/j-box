@@ -51,12 +51,13 @@ export function formatRelative(iso: string): string {
 /**
  * Delay badge class.
  * undefined or 0 -> not measured yet; negative -> timeout/measurement failure.
+ * lowMs / medMs are the user-configurable thresholds (default 150/400).
  */
-export function delayClass(delay: number | undefined): string {
+export function delayClass(delay: number | undefined, lowMs = 150, medMs = 400): string {
   if (delay === undefined || delay === 0) return 'none'
   if (delay < 0) return 'bad'
-  if (delay < 150) return 'good'
-  if (delay < 400) return 'mid'
+  if (delay < lowMs) return 'good'
+  if (delay < medMs) return 'mid'
   return 'bad'
 }
 

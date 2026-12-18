@@ -62,6 +62,20 @@ export const prefs = ref<Preferences>({
   directDnsMode: 'system',
   singBoxPath: '',
   mihomoPath: '',
+  ipv6: false,
+  allTraffic: false,
+  directBypass: false,
+  connectOnStartup: false,
+  customRules: [],
+  speedtestUrl: 'https://www.gstatic.com/generate_204',
+  speedtestTimeoutMs: 5000,
+  latencyLowMs: 200,
+  latencyMedMs: 500,
+  updateSource: 'auto',
+  autoRefreshHours: 0,
+  googleCnRewrite: false,
+  appsMode: 'all',
+  appsList: [],
 })
 
 export const profiles = ref<ServerProfile[]>([])

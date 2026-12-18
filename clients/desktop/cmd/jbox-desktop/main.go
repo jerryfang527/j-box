@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	appVersion   = "0.4.4"
+	appVersion   = "0.5.0"
 	defaultBind  = "127.0.0.1:17779"
 	wifiInterval = 10 * time.Second
 )
@@ -75,7 +75,8 @@ func main() {
 	}
 
 	rt := coreruntime.New(*dataDir, binaries)
-	ctrl := controller.New(*dataDir, st, rt, platform.DefaultHooks())
+	hooks := platform.DefaultHooks()
+	ctrl := controller.New(*dataDir, st, rt, hooks)
 	if exeDir != "" {
 		rsDir := filepath.Join(exeDir, "bin", "rulesets")
 		if fi, err := os.Stat(rsDir); err == nil && fi.IsDir() {
@@ -83,7 +84,8 @@ func main() {
 		}
 	}
 
-	srv := webapi.New(ctrl, st, platform.DefaultHooks(), appVersion, desktop.DistFS())
+	srv := webapi.New(ctrl, st, hooks, appVersion, desktop.DistFS())
+	srv.SetListenAddr(*listen)
 
 	httpServer := newHTTPServer(*listen, srv.Handler())
 	if err := httpServer.start(); err != nil {
@@ -95,6 +97,27 @@ func main() {
 		logger.Fatalf("start web server on %s: %v", *listen, err)
 	}
 	logger.Printf("listening on http://%s (data dir %s, version %s)", *listen, *dataDir, appVersion)
+
+	// Startup self-heal: owning the listen port proves no other
+	// jbox-desktop instance is running, so a loopback system proxy that is
+	// still enabled with no kernel up is residue from a crashed or killed
+	// previous run. The controller skips the cleanup whenever a kernel is
+	// running or starting, and the platform layer leaves non-loopback
+	// proxy settings untouched.
+	ctrl.CleanupStaleSystemProxy()
+
+	// Startup auto-connect: when enabled and an active profile is selected,
+	// fire a connection off the hot path so the window opens immediately.
+	// Failures are logged, never fatal.
+	if prefs.ConnectOnStartup {
+		if _, ok := st.ActiveProfile(); ok {
+			go func() {
+				if err := ctrl.Connect(context.Background()); err != nil {
+					logger.Printf("auto-connect on startup: %v", err)
+				}
+			}()
+		}
+	}
 
 	// Background Wi-Fi pause patrol: every 10 seconds check whether we are
 	// on a paused network and connect/disconnect accordingly.
@@ -141,6 +164,20 @@ func main() {
 		shutdown()
 		requestTrayExit()
 	})
+
+	// Launch the elevated replacement first. Only a successful ShellExecute
+	// triggers asynchronous teardown of this unelevated instance.
+	srv.OnElevate = func() error {
+		if err := relaunchElevated(); err != nil {
+			return err
+		}
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			shutdown()
+			requestTrayExit()
+		}()
+		return nil
+	}
 
 	// SIGINT/SIGTERM still work in the tray build (Ctrl+C in a console, or a
 	// service manager); the handler also wakes the tray loop.

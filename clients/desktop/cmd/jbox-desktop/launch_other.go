@@ -3,13 +3,12 @@
 package main
 
 import (
-	"net"
+	"errors"
 	"runtime"
 )
 
-// newListener binds the desktop API to its loopback address.
-func newListener(addr string) (net.Listener, error) {
-	return net.Listen("tcp", addr)
+func relaunchElevated() error {
+	return errors.New("当前平台不支持 UAC 提权重启")
 }
 
 // openBrowserWindow opens the desktop window with the platform opener:

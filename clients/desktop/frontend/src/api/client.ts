@@ -9,19 +9,53 @@
 import type {
   Connection,
   ConnectionsResponse,
+  CustomRule,
   DelayResult,
   DNSSettings,
   DirectDnsMode,
+  InstalledApp,
+  LocalRefreshReport,
   Preferences,
   ProxiesResponse,
   ProxyInfo,
+  ReleaseInfo,
+  RouteEvalResult,
   ServerProfile,
+  SkippedNode,
   Status,
+  SubscriptionItem,
   TrafficSample,
   UpdateCheckResult,
 } from './types'
 
 const BASE = '/api'
+
+/** Name of the <meta> tag the Go backend injects into index.html. */
+const TOKEN_META = 'meta[name="jbox-token"]'
+
+/** Request header the backend requires on every /api call. */
+const TOKEN_HEADER = 'X-JBox-Token'
+
+/** Methods the backend treats as state changes. */
+const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
+let warnedMissingToken = false
+
+/**
+ * Per-launch session token injected by the Go backend into index.html. The
+ * backend rejects every /api request without it (401), which is what keeps
+ * other web pages from driving the local client. It is empty only when the
+ * UI is loaded from somewhere other than the desktop binary (e.g. the Vite
+ * dev server).
+ */
+function sessionToken(): string {
+  const token = document.querySelector<HTMLMetaElement>(TOKEN_META)?.getAttribute('content') ?? ''
+  if (!token && !warnedMissingToken) {
+    warnedMissingToken = true
+    console.warn('J-Box: 页面缺少会话令牌 (meta[name="jbox-token"])，API 请求将被后端拒绝')
+  }
+  return token
+}
 
 /** Error thrown for any non-2xx backend response. */
 export class ApiError extends Error {
@@ -35,14 +69,20 @@ export class ApiError extends Error {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase()
+  const headers: Record<string, string> = { [TOKEN_HEADER]: sessionToken() }
+  // Every write is JSON: the backend refuses text/plain and form bodies so
+  // a cross-origin "simple request" can never reach a mutating handler.
+  if (init?.body !== undefined || WRITE_METHODS.has(method)) {
+    headers['Content-Type'] = 'application/json'
+  }
+  Object.assign(headers, init?.headers ?? {})
+
   let res: Response
   try {
     res = await fetch(BASE + path, {
       ...init,
-      headers: {
-        ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-        ...(init?.headers ?? {}),
-      },
+      headers,
     })
   } catch (err) {
     throw new ApiError(
@@ -150,6 +190,7 @@ export function normalizeStatus(raw: unknown): Status {
     ? asRecord(outer.status)
     : outer
   const state = asString(pick(s, ['state']), 'disconnected')
+  const isElevated = pick(s, ['isElevated'], undefined)
   return {
     state: (state === 'connected' || state === 'paused' ? state : 'disconnected') as Status['state'],
     kernel: (asString(pick(s, ['kernel']), 'sing-box') === 'mihomo' ? 'mihomo' : 'sing-box') as Status['kernel'],
@@ -163,8 +204,25 @@ export function normalizeStatus(raw: unknown): Status {
     lastError: asString(pick(s, ['lastError', 'error'])),
     mixedPort: asNumber(pick(s, ['mixedPort', 'port']), 7890),
     controllerAddr: asString(pick(s, ['controllerAddr'])),
+    isElevated: isElevated === undefined ? undefined : asBool(isElevated),
     appVersion: asString(pick(outer, ['appVersion']) || pick(s, ['appVersion'])),
+    currentWifiSsid: asString(pick(s, ['currentWifiSsid', 'currentWiFiSSID'])),
+    skippedNodes: asSkippedNodes(pick(s, ['skippedNodes'], [])),
   }
+}
+
+/** Parse the skippedNodes array from a status payload. */
+function asSkippedNodes(value: unknown): SkippedNode[] {
+  if (!Array.isArray(value)) return []
+  const out: SkippedNode[] = []
+  for (const item of value) {
+    const rec = asRecord(item)
+    const tag = asString(rec.tag)
+    if (!tag) continue
+    const detail = asString(rec.detail)
+    out.push({ tag, reason: asString(rec.reason), detail: detail || undefined })
+  }
+  return out
 }
 
 export function getStatus(): Promise<Status> {
@@ -187,6 +245,11 @@ export function switchMode(mode: string): Promise<Status> {
   return post<unknown>('/switch-mode', { mode }).then(normalizeStatus)
 }
 
+/** Relaunch the Windows desktop app through the UAC administrator prompt. */
+export function elevateApp(): Promise<void> {
+  return post<unknown>('/elevate').then(() => undefined)
+}
+
 /**
  * Ask the desktop app to shut down completely: the system proxy settings
  * are cleared and the tray icon disappears.
@@ -195,8 +258,29 @@ export function quitApp(): Promise<void> {
   return post<unknown>('/quit').then(() => undefined)
 }
 
-export function checkUpdate(): Promise<UpdateCheckResult> {
-  return get<UpdateCheckResult>('/update/check')
+export function checkUpdate(source?: string): Promise<UpdateCheckResult> {
+  const query = source ? `?source=${encodeURIComponent(source)}` : ''
+  return get<UpdateCheckResult>(`/update/check${query}`)
+}
+
+/** Fetch recent client releases from the resolved update source. */
+export function listReleases(source?: string): Promise<ReleaseInfo[]> {
+  const query = source ? `?source=${encodeURIComponent(source)}` : ''
+  return get<unknown>(`/update/releases${query}`).then((raw) => {
+    const rec = asRecord(raw)
+    const list = Array.isArray(raw) ? raw : Array.isArray(rec.releases) ? rec.releases : []
+    return (list as unknown[]).map((item) => {
+      const r = asRecord(item)
+      return {
+        version: asString(r.version),
+        tagName: asString(r.tagName),
+        notes: asString(r.notes),
+        releaseUrl: asString(r.releaseUrl),
+        publishedAt: asString(r.publishedAt),
+        prerelease: asBool(r.prerelease),
+      }
+    })
+  })
 }
 
 export function installUpdate(): Promise<{ ok: boolean; version: string }> {
@@ -275,6 +359,105 @@ export function deleteProfile(id: string): Promise<void> {
   return del<void>(`/profiles/${encodeURIComponent(id)}`)
 }
 
+// --- subscriptions / standalone import / apps / route diagnosis ---
+
+/** Import an airport subscription URL or pasted node content. */
+export function importSubscription(payload: {
+  name?: string
+  url?: string
+  raw?: string
+}): Promise<ServerProfile> {
+  return post<unknown>('/profiles/import-subscription', payload).then(normalizeProfile)
+}
+
+function normalizeSubscriptions(raw: unknown): SubscriptionItem[] {
+  const rec = asRecord(raw)
+  const list = Array.isArray(raw)
+    ? raw
+    : Array.isArray(rec.subscriptions)
+      ? (rec.subscriptions as unknown[])
+      : []
+  return list.map((item) => {
+    const s = asRecord(item)
+    return {
+      id: asString(s.id),
+      name: asString(s.name),
+      url: asString(s.url),
+      enabled: asBool(s.enabled, true),
+      nodeCount: asNumber(s.nodeCount, 0),
+      updatedAt: asString(s.updatedAt),
+      upload: asNumber(s.upload, 0),
+      download: asNumber(s.download, 0),
+      total: asNumber(s.total, 0),
+      expire: asNumber(s.expire, 0),
+    }
+  })
+}
+
+export async function listSubscriptions(profileId: string): Promise<SubscriptionItem[]> {
+  const raw = await get<unknown>(`/profiles/${encodeURIComponent(profileId)}/subscriptions`)
+  return normalizeSubscriptions(raw)
+}
+
+export async function refreshSubscriptions(
+  profileId: string,
+  subId?: string,
+): Promise<LocalRefreshReport> {
+  const raw = await post<unknown>(`/profiles/${encodeURIComponent(profileId)}/subscriptions/refresh`, {
+    subId: subId ?? '',
+  })
+  const rec = asRecord(raw)
+  const report = asRecord(rec.report)
+  return {
+    updatedSubs: asNumber(report.updatedSubs, 0),
+    failedSubs: asNumber(report.failedSubs, 0),
+    totalNodes: asNumber(report.totalNodes, 0),
+    refreshedNodes: asNumber(report.refreshedNodes, 0),
+    errors:
+      report.errors && typeof report.errors === 'object'
+        ? (report.errors as Record<string, string>)
+        : undefined,
+  }
+}
+
+export function toggleSubscription(
+  profileId: string,
+  subId: string,
+  enabled: boolean,
+): Promise<void> {
+  return put<void>(`/profiles/${encodeURIComponent(profileId)}/subscriptions/${encodeURIComponent(subId)}`, {
+    enabled,
+  })
+}
+
+export async function listInstalledApps(): Promise<InstalledApp[]> {
+  const raw = await get<unknown>('/apps')
+  const rec = asRecord(raw)
+  const list = Array.isArray(raw) ? raw : Array.isArray(rec.apps) ? (rec.apps as unknown[]) : []
+  return list.map((item) => {
+    const a = asRecord(item)
+    const path = asString(a.path)
+    return {
+      name: asString(a.name, asString(a.processName)),
+      processName: asString(a.processName),
+      path: path || undefined,
+    }
+  })
+}
+
+export async function diagnoseRoute(target: string): Promise<RouteEvalResult> {
+  const raw = await post<unknown>('/diagnose/route', { target })
+  const rec = asRecord(raw)
+  const result = asRecord('result' in rec ? rec.result : rec)
+  const action = asString(result.action)
+  return {
+    target: asString(result.target, target),
+    action: (action === 'proxy' || action === 'direct' || action === 'block' ? action : '') as RouteEvalResult['action'],
+    matchedRule: asString(result.matchedRule),
+    detail: asString(result.detail),
+  }
+}
+
 // --- preferences ---
 
 /** Normalise a raw preferences payload into a fully populated object. */
@@ -304,7 +487,47 @@ export function normalizePrefs(raw: unknown): Preferences {
     fakeIp: p.fakeIp === undefined || p.fakeIp === null ? undefined : asBool(p.fakeIp),
     singBoxPath: asString(pick(p, ['singBoxPath'])),
     mihomoPath: asString(pick(p, ['mihomoPath'])),
+    ipv6: asBool(pick(p, ['ipv6']), false),
+    allTraffic: asBool(pick(p, ['allTraffic']), false),
+    directBypass: asBool(pick(p, ['directBypass']), false),
+    connectOnStartup: asBool(pick(p, ['connectOnStartup']), false),
+    customRules: asCustomRules(pick(p, ['customRules'], [])),
+    speedtestUrl: asString(pick(p, ['speedtestUrl']), 'https://www.gstatic.com/generate_204'),
+    speedtestTimeoutMs: asNumber(pick(p, ['speedtestTimeoutMs']), 5000),
+    latencyLowMs: asNumber(pick(p, ['latencyLowMs']), 200),
+    latencyMedMs: asNumber(pick(p, ['latencyMedMs']), 500),
+    updateSource: asString(pick(p, ['updateSource']), 'auto'),
+    autoRefreshHours: asNumber(pick(p, ['autoRefreshHours']), 0),
+    googleCnRewrite: asBool(pick(p, ['googleCnRewrite']), false),
+    appsMode: normalizeAppsMode(asString(pick(p, ['appsMode']), 'all')),
+    appsList: asStringArray(pick(p, ['appsList'], [])),
   }
+}
+
+function normalizeAppsMode(value: string): Preferences['appsMode'] {
+  return value === 'include' || value === 'exclude' ? value : 'all'
+}
+
+/** Parse the customRules array from a preferences payload. */
+function asCustomRules(value: unknown): CustomRule[] {
+  if (!Array.isArray(value)) return []
+  const out: CustomRule[] = []
+  for (const item of value) {
+    const rec = asRecord(item)
+    const type = asString(rec.type)
+    const action = asString(rec.action)
+    const val = asString(rec.value)
+    if (!type || !action || !val) continue
+    const remark = asString(rec.remark)
+    out.push({
+      id: asString(rec.id),
+      type: type as CustomRule['type'],
+      value: val,
+      action: action as CustomRule['action'],
+      remark: remark || undefined,
+    })
+  }
+  return out
 }
 
 export async function getPrefs(): Promise<Preferences> {
@@ -312,7 +535,13 @@ export async function getPrefs(): Promise<Preferences> {
   return normalizePrefs(raw)
 }
 
-export async function updatePrefs(prefs: Preferences): Promise<Preferences> {
+/**
+ * Persist preferences. `kernel` and `proxyMode` are honoured by the backend
+ * (applied through the switch flow), so callers must only send them when
+ * they intend to switch: echoing a stale copy of the full object would
+ * silently revert a switch made elsewhere in the UI.
+ */
+export async function updatePrefs(prefs: Partial<Preferences>): Promise<Preferences> {
   const raw = await put<unknown>('/prefs', prefs)
   return normalizePrefs(raw)
 }
