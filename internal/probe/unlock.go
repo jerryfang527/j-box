@@ -465,7 +465,7 @@ type UnlockScheduleConfig struct {
 
 func defaultUnlockScheduleConfig() UnlockScheduleConfig {
 	return UnlockScheduleConfig{
-		Enabled:         true,
+		Enabled:         false,
 		IntervalMinutes: unlockDefaultIntervalMinutes,
 		Concurrency:     unlockDefaultConcurrency,
 	}
@@ -1571,9 +1571,21 @@ func (m *Manager) BuildBusinessPreferenceStatus() map[string]any {
 		}
 		sort.Strings(candidates)
 
+		state := "waiting"
+		if available >= 2 {
+			state = "running"
+		} else if available == 1 {
+			state = "no_backup"
+		}
+
 		groups = append(groups, map[string]any{
 			"id":            g.ID,
 			"name":          g.Name,
+			"state":         state,
+			"lane":          recommended,
+			"reliability":   0,
+			"performance":   0,
+			"recentEvents":  []any{},
 			"platforms":     g.Platforms,
 			"available":     available,
 			"recommended":   recommended,
@@ -1585,6 +1597,8 @@ func (m *Manager) BuildBusinessPreferenceStatus() map[string]any {
 	return map[string]any{
 		"groups":             groups,
 		"windowMinutes":      15,
+		"reliability":        0,
+		"performance":        0,
 		"totalNodes":         len(nodes),
 		"unlockCheckedNodes": len(records),
 		"aiFilterResults":    len(aiResults),

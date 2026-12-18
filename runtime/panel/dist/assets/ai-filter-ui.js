@@ -211,6 +211,19 @@
           <span>按真实出口重命名节点</span>
         </label>
       </div>
+      <div class="mt-2 pt-2 border-t border-base-300/60 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-base-content/80">
+        <label class="inline-flex cursor-pointer items-center gap-2">
+          <input type="checkbox" data-unlock-sched-enabled class="toggle toggle-xs toggle-accent" />
+          <span>多平台解锁定时检测（Netflix/Disney+/ChatGPT/Claude/TikTok 等）</span>
+        </label>
+        <select data-unlock-sched-interval class="select select-bordered select-xs">
+          <option value="360">每 6 小时</option>
+          <option value="720">每 12 小时</option>
+          <option value="1440">每 24 小时</option>
+        </select>
+        <button type="button" data-unlock-sched-run class="btn btn-xs btn-outline btn-accent">立即检测解锁</button>
+        <span data-unlock-sched-status class="text-base-content/60"></span>
+      </div>
     `;
 
     bar.querySelector("[data-ai-autosub]").addEventListener("change", (e) => {
@@ -234,6 +247,57 @@
       currentCfg.renameToRealRegion = e.target.checked;
       saveConfig(bar);
     });
+
+    const unlockEnabledEl = bar.querySelector("[data-unlock-sched-enabled]");
+    const unlockIntervalEl = bar.querySelector("[data-unlock-sched-interval]");
+    const unlockRunBtn = bar.querySelector("[data-unlock-sched-run]");
+    const unlockStatusEl = bar.querySelector("[data-unlock-sched-status]");
+
+    async function loadUnlockSchedule() {
+      try {
+        const st = await api("/api/jbox/unlock-schedule/status");
+        if (st && typeof st.enabled === "boolean") {
+          unlockEnabledEl.checked = !!st.enabled;
+          unlockIntervalEl.disabled = !st.enabled;
+          const iv = String(st.intervalMinutes || 360);
+          if ([...unlockIntervalEl.options].some((o) => o.value === iv)) {
+            unlockIntervalEl.value = iv;
+          }
+          unlockRunBtn.disabled = !!st.running;
+          unlockStatusEl.textContent = st.running
+            ? "检测中..."
+            : `已记录 ${st.checkedNodes || 0} 个节点` + (st.lastRunAt ? ` · 上次 ${st.lastRunAt.slice(0, 16).replace("T", " ")}` : "");
+        }
+      } catch {}
+    }
+
+    async function saveUnlockSchedule() {
+      try {
+        await api("/api/jbox/unlock-schedule/status", {
+          method: "PUT",
+          body: JSON.stringify({
+            enabled: unlockEnabledEl.checked,
+            intervalMinutes: Number(unlockIntervalEl.value) || 360,
+          }),
+        });
+        await loadUnlockSchedule();
+      } catch {}
+    }
+
+    unlockEnabledEl.addEventListener("change", () => {
+      unlockIntervalEl.disabled = !unlockEnabledEl.checked;
+      saveUnlockSchedule();
+    });
+    unlockIntervalEl.addEventListener("change", saveUnlockSchedule);
+    unlockRunBtn.addEventListener("click", async () => {
+      unlockRunBtn.disabled = true;
+      unlockStatusEl.textContent = "已触发后台检测...";
+      try {
+        await api("/api/jbox/unlock-schedule/run", { method: "POST", body: "{}" });
+      } catch {}
+      setTimeout(loadUnlockSchedule, 1200);
+    });
+    loadUnlockSchedule();
 
     bar.querySelector("[data-ai-btn]").addEventListener("click", async () => {
       const btn = bar.querySelector("[data-ai-btn]");

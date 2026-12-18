@@ -247,8 +247,8 @@ func TestUnlockScheduleStatusGetAndUpdate(t *testing.T) {
 		t.Fatalf("GET status = %d", rec.Code)
 	}
 	body := decodeJSONMap(t, rec.Body.Bytes())
-	if enabled, _ := body["enabled"].(bool); !enabled {
-		t.Fatalf("default enabled = %v, want true", body["enabled"])
+	if enabled, _ := body["enabled"].(bool); enabled {
+		t.Fatalf("default enabled = %v, want false", body["enabled"])
 	}
 	if iv, _ := body["intervalMinutes"].(float64); int(iv) != unlockDefaultIntervalMinutes {
 		t.Fatalf("default intervalMinutes = %v, want %d", body["intervalMinutes"], unlockDefaultIntervalMinutes)
