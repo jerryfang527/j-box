@@ -3,13 +3,16 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/signal"
 	"path/filepath"
-	goruntime "runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -21,17 +24,26 @@ import (
 // --- mock platform hooks ---
 
 type mockHooks struct {
-	mu          sync.Mutex
-	proxyAddr   string
-	proxyBypass string
-	autoStart   map[string]string
-	ssid        string
-	setCalls    int
-	clearCalls  int
+	mu           sync.Mutex
+	proxyAddr    string
+	proxyBypass  string
+	autoStart    map[string]string
+	ssid         string
+	ssidCalls    int
+	setCalls     int
+	clearCalls   int
+	elevated     bool
+	dnsServers   []string
+	dnsCalls     int
+	cleanupCalls int
+	nrptAddr     string
+	nrptCalls    int
+	nrptClear    int
+	apps         []platform.InstalledApp
 }
 
 func newMockHooks(ssid string) *mockHooks {
-	return &mockHooks{autoStart: map[string]string{}, ssid: ssid}
+	return &mockHooks{autoStart: map[string]string{}, ssid: ssid, elevated: true}
 }
 
 func (m *mockHooks) SetSystemProxy(addr, bypass string) error {
@@ -55,7 +67,14 @@ func (m *mockHooks) ClearSystemProxy() error {
 func (m *mockHooks) CurrentWiFiSSID() (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.ssidCalls++
 	return m.ssid, nil
+}
+
+func (m *mockHooks) ssidCallCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ssidCalls
 }
 
 func (m *mockHooks) SetAutoStart(appName, exePath string, enable bool) error {
@@ -86,6 +105,73 @@ func (m *mockHooks) proxy() (string, string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.proxyAddr, m.proxyBypass
+}
+
+func (m *mockHooks) IsElevated() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.elevated
+}
+
+func (m *mockHooks) setElevated(v bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.elevated = v
+}
+
+func (m *mockHooks) SystemLocalDNS() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.dnsCalls++
+	return append([]string{}, m.dnsServers...)
+}
+
+func (m *mockHooks) WaitTUNAdapterGone(string, time.Duration) {}
+
+func (m *mockHooks) CleanupStaleSystemProxy() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cleanupCalls++
+}
+
+func (m *mockHooks) ApplyNRPT(dnsAddr string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nrptAddr = dnsAddr
+	m.nrptCalls++
+	return nil
+}
+
+func (m *mockHooks) ClearNRPT() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nrptClear++
+	m.nrptAddr = ""
+	return nil
+}
+
+func (m *mockHooks) InstalledDesktopApps() []platform.InstalledApp {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]platform.InstalledApp{}, m.apps...)
+}
+
+func (m *mockHooks) nrptState() (string, int, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.nrptAddr, m.nrptCalls, m.nrptClear
+}
+
+func (m *mockHooks) cleanupCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cleanupCalls
+}
+
+func (m *mockHooks) dnsCallCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.dnsCalls
 }
 
 // --- fake J-Box server ---
@@ -147,27 +233,6 @@ func (f *fakeServer) setBundle(b []byte) {
 
 // --- helpers ---
 
-// fakeKernel writes an executable stub that simply stays alive, so the
-// runtime manager can "start" a kernel without a real binary.
-func fakeKernel(t *testing.T) string {
-	t.Helper()
-	dir := t.TempDir()
-	if goruntime.GOOS == "windows" {
-		path := filepath.Join(dir, "fake-kernel.bat")
-		script := "@echo off\r\n:loop\r\nping -n 2 127.0.0.1 >nul\r\ngoto loop\r\n"
-		if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
-			t.Fatalf("write fake kernel: %v", err)
-		}
-		return path
-	}
-	path := filepath.Join(dir, "fake-kernel")
-	script := "#!/bin/sh\nwhile true; do sleep 1; done\n"
-	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake kernel: %v", err)
-	}
-	return path
-}
-
 func newTestController(t *testing.T, hooks platform.SystemHooks) (*Controller, *store.Store) {
 	t.Helper()
 	dataDir := t.TempDir()
@@ -175,10 +240,13 @@ func newTestController(t *testing.T, hooks platform.SystemHooks) (*Controller, *
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	bin := fakeKernel(t)
+	// The fake kernel is this test binary re-executed with JBOX_FAKE_KERNEL=1
+	// (see TestMain). It binds the default mixed port so the controller's
+	// ready check succeeds.
+	t.Setenv("JBOX_FAKE_KERNEL", "1")
 	rt := runtime.New(dataDir, map[string]string{
-		store.KernelSingBox: bin,
-		store.KernelMihomo:  bin,
+		store.KernelSingBox: os.Args[0],
+		store.KernelMihomo:  os.Args[0],
 	})
 	ctrl := New(dataDir, st, rt, hooks)
 	return ctrl, st
@@ -207,6 +275,31 @@ func testBundleJSON(t *testing.T) []byte {
 			"directDns":      "system",
 		},
 		"nodes":  []any{},
+		"groups": []any{},
+	}
+	data, err := json.Marshal(bundle)
+	if err != nil {
+		t.Fatalf("marshal bundle: %v", err)
+	}
+	return data
+}
+
+// bundleWithNodesJSON returns a bundle (same shape as testBundleJSON) that
+// carries the given node objects.
+func bundleWithNodesJSON(t *testing.T, nodes ...map[string]any) []byte {
+	t.Helper()
+	bundle := map[string]any{
+		"schemaVersion": 1,
+		"routerId":      "router-1",
+		"routerName":    "Test Router",
+		"profile": map[string]any{
+			"kernel":         "sing-box",
+			"controllerAddr": "127.0.0.1:19090",
+			"mixedPort":      7890,
+			"tunEnable":      false,
+			"directDns":      "system",
+		},
+		"nodes":  nodes,
 		"groups": []any{},
 	}
 	data, err := json.Marshal(bundle)
@@ -498,6 +591,138 @@ func TestStatusAndLogs(t *testing.T) {
 	}
 }
 
+func TestConnectSkipsBadNodesAndReportsThem(t *testing.T) {
+	fs := newFakeServer(t)
+	// One valid node, one with an unsupported protocol, one with a bad port.
+	fs.setBundle(bundleWithNodesJSON(t,
+		map[string]any{"id": "n1", "name": "good", "tag": "good", "protocol": "ss", "server": "1.2.3.4", "port": 8388,
+			"extra": map[string]any{"cipher": "aes-128-gcm", "password": "pw"}},
+		map[string]any{"id": "n2", "name": "badproto", "tag": "badproto", "protocol": "carrier-pigeon", "server": "1.2.3.4", "port": 8388},
+		map[string]any{"id": "n3", "name": "badport", "tag": "badport", "protocol": "ss", "server": "1.2.3.4", "port": 99999,
+			"extra": map[string]any{"cipher": "aes-128-gcm", "password": "pw"}},
+	))
+	hooks := newMockHooks("HomeNet")
+	ctrl, _ := newTestController(t, hooks)
+	mustPair(t, ctrl, fs)
+
+	// Before connecting nothing has been skipped yet.
+	if snap := ctrl.Status(); len(snap.SkippedNodes) != 0 {
+		t.Errorf("skippedNodes before connect = %v, want empty", snap.SkippedNodes)
+	}
+
+	if err := ctrl.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect with bad nodes: %v", err)
+	}
+	if snap := ctrl.Status(); snap.State != StateConnected {
+		t.Fatalf("state = %q, want connected", snap.State)
+	}
+
+	snap := ctrl.Status()
+	got := map[string]string{}
+	for _, n := range snap.SkippedNodes {
+		got[n.Tag] = n.Reason
+	}
+	if len(got) != 2 {
+		t.Fatalf("skippedNodes = %+v, want 2 entries", snap.SkippedNodes)
+	}
+	if got["badproto"] != "不支持的协议" {
+		t.Errorf("badproto reason = %q, want 不支持的协议", got["badproto"])
+	}
+	if got["badport"] != "端口非法" {
+		t.Errorf("badport reason = %q, want 端口非法", got["badport"])
+	}
+
+	// The generated kernel config must not reference the dropped nodes.
+	data, err := os.ReadFile(filepath.Join(ctrl.workDir, "sing-box.json"))
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	for _, tag := range []string{"badproto", "badport"} {
+		if strings.Contains(string(data), `"`+tag+`"`) {
+			t.Errorf("config still references skipped node %q", tag)
+		}
+	}
+	if !strings.Contains(string(data), `"good"`) {
+		t.Errorf("config is missing the valid node")
+	}
+
+	// The caller must not be able to mutate the controller's copy via the
+	// snapshot (Status returns a copy).
+	snap.SkippedNodes[0].Tag = "mutated"
+	if again := ctrl.Status(); again.SkippedNodes[0].Tag == "mutated" {
+		t.Errorf("Status() returned the internal slice, not a copy")
+	}
+
+	// The last build result survives a disconnect.
+	if err := ctrl.Disconnect(); err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	if n := len(ctrl.Status().SkippedNodes); n != 2 {
+		t.Errorf("skippedNodes after disconnect = %d, want 2", n)
+	}
+}
+
+func TestStatusReportsCurrentWiFiSSID(t *testing.T) {
+	hooks := newMockHooks("HomeNet")
+	ctrl, _ := newTestController(t, hooks)
+	// New() primes the cache at initialisation.
+	snap := ctrl.Status()
+	if snap.CurrentWiFiSSID != "HomeNet" || snap.CurrentSSID != "HomeNet" {
+		t.Fatalf("currentWifiSsid = %q / currentSsid = %q, want HomeNet", snap.CurrentWiFiSSID, snap.CurrentSSID)
+	}
+
+	// Status() serves the cache: it must not issue a probe per call.
+	before := hooks.ssidCallCount()
+	for i := 0; i < 5; i++ {
+		_ = ctrl.Status()
+	}
+	if after := hooks.ssidCallCount(); after != before {
+		t.Errorf("Status() probed the OS: ssid calls %d -> %d", before, after)
+	}
+
+	// The background Wi-Fi patrol (EvaluateWiFiPause) refreshes the cache.
+	hooks.setSSID("OfficeNet")
+	if err := ctrl.EvaluateWiFiPause(context.Background()); err != nil {
+		t.Fatalf("EvaluateWiFiPause: %v", err)
+	}
+	if got := ctrl.Status().CurrentWiFiSSID; got != "OfficeNet" {
+		t.Errorf("currentWifiSsid after patrol = %q, want OfficeNet", got)
+	}
+
+	// On-demand refresh.
+	hooks.setSSID("CafeWifi")
+	if got := ctrl.RefreshWiFiSSID(); got != "CafeWifi" {
+		t.Errorf("RefreshWiFiSSID = %q, want CafeWifi", got)
+	}
+	if got := ctrl.Status().CurrentWiFiSSID; got != "CafeWifi" {
+		t.Errorf("currentWifiSsid after refresh = %q, want CafeWifi", got)
+	}
+
+	// A connect also refreshes the cache.
+	fs := newFakeServer(t)
+	fs.setBundle(testBundleJSON(t))
+	mustPair(t, ctrl, fs)
+	hooks.setSSID("GymWifi")
+	if err := ctrl.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if got := ctrl.Status().CurrentWiFiSSID; got != "GymWifi" {
+		t.Errorf("currentWifiSsid after connect = %q, want GymWifi", got)
+	}
+	if err := ctrl.Disconnect(); err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+
+	// JSON tags match the desktop contract.
+	data, err := json.Marshal(ctrl.Status())
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(data), `"currentWifiSsid":"GymWifi"`) {
+		t.Errorf("missing currentWifiSsid tag: %s", data)
+	}
+}
+
 func TestMarshalSnapshot(t *testing.T) {
 	data, err := MarshalSnapshot(Snapshot{State: StateConnected})
 	if err != nil {
@@ -525,8 +750,558 @@ func TestControllerConcurrentStatus(t *testing.T) {
 }
 
 func TestMain(m *testing.M) {
-	// Keep the runtime manager's stop grace short so tests are fast.
+	if os.Getenv("JBOX_FAKE_KERNEL") == "1" {
+		fakeKernelMain()
+		return
+	}
 	os.Exit(m.Run())
 }
 
-var _ = time.Second
+// fakeKernelMain is the entry point of the re-executed test binary acting as
+// a fake proxy kernel: it binds the mixed port (so the ready check passes),
+// then stays alive until signaled.
+func fakeKernelMain() {
+	port := os.Getenv("JBOX_FAKE_PORT")
+	if port == "" {
+		port = "7890"
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:"+port)
+	if err == nil {
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				_ = c.Close()
+			}
+		}()
+	}
+	if ms, err := strconv.Atoi(os.Getenv("JBOX_FAKE_EXIT_AFTER_MS")); err == nil && ms > 0 {
+		time.Sleep(time.Duration(ms) * time.Millisecond)
+		return
+	}
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+	<-sig
+}
+
+func TestKernelCrashRestoresProxyAndState(t *testing.T) {
+	fs := newFakeServer(t)
+	fs.setBundle(testBundleJSON(t))
+	hooks := newMockHooks("HomeNet")
+	ctrl, _ := newTestController(t, hooks)
+	mustPair(t, ctrl, fs)
+
+	if err := ctrl.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if snap := ctrl.Status(); snap.State != StateConnected {
+		t.Fatalf("state = %q, want connected", snap.State)
+	}
+
+	pid := ctrl.Status().PID
+	if pid <= 0 {
+		t.Fatalf("no kernel pid after connect")
+	}
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatalf("find process: %v", err)
+	}
+	_ = p.Kill()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctrl.Status().State == StateDisconnected {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	snap := ctrl.Status()
+	if snap.State != StateDisconnected {
+		t.Fatalf("state = %q, want disconnected after crash", snap.State)
+	}
+	if addr, _ := hooks.proxy(); addr != "" {
+		t.Errorf("system proxy not restored after crash: %q", addr)
+	}
+	if snap.LastError == "" {
+		t.Errorf("expected lastError after crash")
+	}
+}
+
+func TestConnectTUNRequiresElevation(t *testing.T) {
+	fs := newFakeServer(t)
+	fs.setBundle(testBundleJSON(t))
+	hooks := newMockHooks("HomeNet")
+	hooks.setElevated(false)
+	ctrl, st := newTestController(t, hooks)
+	mustPair(t, ctrl, fs)
+
+	prefs := st.GetPrefs()
+	prefs.ProxyMode = store.ProxyModeTUN
+	if err := st.SavePrefs(prefs); err != nil {
+		t.Fatalf("save prefs: %v", err)
+	}
+
+	err := ctrl.Connect(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "administrator") {
+		t.Fatalf("err = %v, want administrator privilege error", err)
+	}
+}
+
+func TestCleanupStaleSystemProxyDelegates(t *testing.T) {
+	hooks := newMockHooks("")
+	ctrl, _ := newTestController(t, hooks)
+	ctrl.CleanupStaleSystemProxy()
+	if n := hooks.cleanupCount(); n != 1 {
+		t.Errorf("cleanupCalls = %d, want 1", n)
+	}
+}
+
+func TestDefaultProxyBypassCoversRFC1918(t *testing.T) {
+	b := platform.DefaultProxyBypass
+	for _, seg := range []string{"localhost", "127.*", "10.*", "192.168.*", "<local>"} {
+		if !strings.Contains(b, seg) {
+			t.Errorf("DefaultProxyBypass missing %q", seg)
+		}
+	}
+	for i := 16; i <= 31; i++ {
+		seg := "172." + strconv.Itoa(i) + ".*"
+		if !strings.Contains(b, seg) {
+			t.Errorf("DefaultProxyBypass missing %q", seg)
+		}
+	}
+}
+
+func TestConnectInjectsLocalDNS(t *testing.T) {
+	fs := newFakeServer(t)
+	fs.setBundle(testBundleJSON(t))
+	hooks := newMockHooks("HomeNet")
+	hooks.dnsServers = []string{"10.0.0.53"}
+	ctrl, _ := newTestController(t, hooks)
+	mustPair(t, ctrl, fs)
+	if err := ctrl.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if n := hooks.dnsCallCount(); n == 0 {
+		t.Errorf("SystemLocalDNS was not consulted during connect")
+	}
+	_ = ctrl.Disconnect()
+}
+
+func TestSwitchProxyModeTUNRequiresElevationDoesNotPolluteState(t *testing.T) {
+	fs := newFakeServer(t)
+	fs.setBundle(testBundleJSON(t))
+	hooks := newMockHooks("HomeNet")
+	ctrl, st := newTestController(t, hooks)
+	mustPair(t, ctrl, fs)
+
+	if err := ctrl.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	before := ctrl.Status()
+	if before.State != StateConnected {
+		t.Fatalf("precondition state = %q, want connected", before.State)
+	}
+	proxyBefore, bypassBefore := hooks.proxy()
+	if proxyBefore == "" {
+		t.Fatalf("precondition: system proxy not set")
+	}
+
+	// Drop elevation and attempt a TUN switch. It must be rejected before
+	// touching prefs, the system proxy or the connection state.
+	hooks.setElevated(false)
+	err := ctrl.SwitchProxyMode(context.Background(), store.ProxyModeTUN)
+	if err == nil || !strings.Contains(err.Error(), "管理员") {
+		t.Fatalf("err = %v, want Chinese administrator-privilege error", err)
+	}
+
+	if got := st.GetPrefs().ProxyMode; got != store.ProxyModeSysProxy {
+		t.Errorf("proxyMode = %q, want %q (prefs must not change)", got, store.ProxyModeSysProxy)
+	}
+	proxyAfter, bypassAfter := hooks.proxy()
+	if proxyAfter != proxyBefore || bypassAfter != bypassBefore {
+		t.Errorf("system proxy changed on rejected switch: %q/%q -> %q/%q", proxyBefore, bypassBefore, proxyAfter, bypassAfter)
+	}
+	if clearCalls := hookClearCalls(hooks); clearCalls != 0 {
+		t.Errorf("ClearSystemProxy called %d times on rejected switch, want 0", clearCalls)
+	}
+	after := ctrl.Status()
+	if after.State != StateConnected || after.ProxyMode != store.ProxyModeSysProxy {
+		t.Errorf("state changed on rejected switch: %+v", after)
+	}
+}
+
+func TestSwitchKernelFailureRollsBack(t *testing.T) {
+	fs := newFakeServer(t)
+	fs.setBundle(testBundleJSON(t))
+	hooks := newMockHooks("HomeNet")
+	ctrl, st := newTestController(t, hooks)
+	mustPair(t, ctrl, fs)
+
+	if err := ctrl.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if got := st.GetPrefs().Kernel; got != store.KernelSingBox {
+		t.Fatalf("precondition kernel = %q, want %q", got, store.KernelSingBox)
+	}
+
+	// Point the mihomo binary at a nonexistent path so rt.Start fails during
+	// the live switch, after prefs were persisted.
+	ctrl.SetBinaryPaths("", filepath.Join(t.TempDir(), "does-not-exist"))
+	err := ctrl.SwitchKernel(context.Background(), store.KernelMihomo)
+	if err == nil {
+		t.Fatalf("expected SwitchKernel to fail with a broken binary")
+	}
+
+	// Prefs must roll back and the client must go cleanly disconnected, with
+	// no fake "connected" state and no leftover system proxy.
+	if got := st.GetPrefs().Kernel; got != store.KernelSingBox {
+		t.Errorf("kernel = %q after rollback, want %q", got, store.KernelSingBox)
+	}
+	snap := ctrl.Status()
+	if snap.State != StateDisconnected {
+		t.Errorf("state = %q after failed switch, want disconnected (no fake connection)", snap.State)
+	}
+	if addr, _ := hooks.proxy(); addr != "" {
+		t.Errorf("system proxy not cleared after failed switch: %q", addr)
+	}
+}
+
+func TestUpdateDNSSettingsNonCustomClearsDirectDNS(t *testing.T) {
+	ctrl, st := newTestController(t, newMockHooks(""))
+
+	// Establish a custom DirectDNS override first.
+	if err := ctrl.UpdateDNSSettings(context.Background(), "custom", "223.5.5.5", "", false); err != nil {
+		t.Fatalf("UpdateDNSSettings(custom): %v", err)
+	}
+	if got := st.GetPrefs().DirectDNS; got != "223.5.5.5" {
+		t.Fatalf("custom DirectDNS = %q, want 223.5.5.5", got)
+	}
+
+	// Switching back to system must clear the stale override even though the
+	// caller still sends the old directDNS value.
+	if err := ctrl.UpdateDNSSettings(context.Background(), "system", "223.5.5.5", "", false); err != nil {
+		t.Fatalf("UpdateDNSSettings(system): %v", err)
+	}
+	prefs := st.GetPrefs()
+	if prefs.DirectDNS != "" {
+		t.Errorf("DirectDNS = %q after switching to system, want empty", prefs.DirectDNS)
+	}
+	if prefs.DirectDNSMode != "system" {
+		t.Errorf("directDnsMode = %q, want system", prefs.DirectDNSMode)
+	}
+}
+
+func TestStatusReportsIsElevated(t *testing.T) {
+	hooks := newMockHooks("")
+	ctrl, _ := newTestController(t, hooks)
+	hooks.setElevated(true)
+	if !ctrl.Status().IsElevated {
+		t.Errorf("IsElevated = false, want true")
+	}
+	hooks.setElevated(false)
+	if ctrl.Status().IsElevated {
+		t.Errorf("IsElevated = true, want false")
+	}
+}
+
+// hookClearCalls returns how many times ClearSystemProxy was invoked.
+func hookClearCalls(m *mockHooks) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.clearCalls
+}
+
+// --- subscription management (Wave B) ---
+
+const subClashYAML = `mixed-port: 7890
+proxies:
+  - name: "HK-01"
+    type: trojan
+    server: hk.example.com
+    port: 443
+    password: pw1
+    sni: hk.example.com
+  - name: "JP-01"
+    type: vless
+    server: jp.example.com
+    port: 443
+    uuid: 11111111-2222-4333-8444-555555555555
+    tls: true
+    network: ws
+    ws-opts:
+      path: /ray
+`
+
+// subServer serves a subscription body and an optional quota header, counting
+// how many times it was fetched.
+type subServer struct {
+	*httptest.Server
+	mu   sync.Mutex
+	body string
+	info string
+	hits int
+}
+
+func newSubServer(body, info string) *subServer {
+	s := &subServer{body: body, info: info}
+	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		s.hits++
+		s.mu.Unlock()
+		if s.info != "" {
+			w.Header().Set("Subscription-Userinfo", s.info)
+		}
+		_, _ = w.Write([]byte(s.body))
+	}))
+	return s
+}
+
+func (s *subServer) setBody(body string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.body = body
+}
+
+func (s *subServer) hitCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hits
+}
+
+func TestImportSubscriptionURL(t *testing.T) {
+	srv := newSubServer(subClashYAML, "upload=100; download=200; total=1000; expire=1893456000")
+	defer srv.Close()
+	ctrl, st := newTestController(t, newMockHooks(""))
+
+	profile, err := ctrl.ImportSubscriptionURL(context.Background(), "我的机场", srv.URL)
+	if err != nil {
+		t.Fatalf("ImportSubscriptionURL: %v", err)
+	}
+	if profile.SourceType != store.SourceStandalone {
+		t.Errorf("sourceType = %q, want %q", profile.SourceType, store.SourceStandalone)
+	}
+	if profile.Bundle == nil || profile.Bundle.RouterID != "standalone" {
+		t.Fatalf("bundle = %+v", profile.Bundle)
+	}
+	if prefs := st.GetPrefs(); prefs.ActiveProfileID != profile.ID {
+		t.Errorf("activeProfileId = %q, want %q", prefs.ActiveProfileID, profile.ID)
+	}
+	stored, ok := st.GetProfile(profile.ID)
+	if !ok || stored.EffectiveSourceType() != store.SourceStandalone {
+		t.Errorf("stored profile source type = %+v (ok=%v)", stored, ok)
+	}
+
+	items, err := ctrl.ListSubscriptions("")
+	if err != nil {
+		t.Fatalf("ListSubscriptions: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("subscriptions = %d, want 1", len(items))
+	}
+	item := items[0]
+	if !item.Enabled || item.NodeCount != 2 || item.URL != srv.URL || item.UpdatedAt == "" {
+		t.Errorf("item = %+v", item)
+	}
+	if item.Upload != 100 || item.Download != 200 || item.Total != 1000 || item.Expire != 1893456000 {
+		t.Errorf("usage = %+v", item)
+	}
+}
+
+func TestImportSubscriptionURLRefusedWhileConnected(t *testing.T) {
+	fs := newFakeServer(t)
+	fs.setBundle(testBundleJSON(t))
+	ctrl, _ := newTestController(t, newMockHooks("HomeNet"))
+	mustPair(t, ctrl, fs)
+	if err := ctrl.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer ctrl.Disconnect()
+
+	if _, err := ctrl.ImportSubscriptionURL(context.Background(), "x", "http://example.com/sub"); err == nil || !strings.Contains(err.Error(), "断开") {
+		t.Errorf("err = %v, want Chinese disconnect error", err)
+	}
+}
+
+func TestImportRawNodes(t *testing.T) {
+	ctrl, st := newTestController(t, newMockHooks(""))
+	raw := "trojan://pw@tk.example.com:443?security=tls&sni=tk.example.com#TK-01\n"
+	profile, err := ctrl.ImportRawNodes("手动", raw)
+	if err != nil {
+		t.Fatalf("ImportRawNodes: %v", err)
+	}
+	if profile.EffectiveSourceType() != store.SourceStandalone || profile.Bundle == nil || len(profile.Bundle.Nodes) != 1 {
+		t.Errorf("profile = %+v", profile)
+	}
+	if st.GetPrefs().ActiveProfileID != profile.ID {
+		t.Errorf("imported raw profile not activated")
+	}
+}
+
+func TestToggleSubscription(t *testing.T) {
+	srv := newSubServer(subClashYAML, "")
+	defer srv.Close()
+	ctrl, _ := newTestController(t, newMockHooks(""))
+	if _, err := ctrl.ImportSubscriptionURL(context.Background(), "机场", srv.URL); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	items, _ := ctrl.ListSubscriptions("")
+	subID := items[0].ID
+
+	if err := ctrl.ToggleSubscription("", subID, false); err != nil {
+		t.Fatalf("ToggleSubscription(false): %v", err)
+	}
+	items, _ = ctrl.ListSubscriptions("")
+	if items[0].Enabled {
+		t.Errorf("subscription still enabled after toggle off")
+	}
+	if err := ctrl.ToggleSubscription("", subID, true); err != nil {
+		t.Fatalf("ToggleSubscription(true): %v", err)
+	}
+	items, _ = ctrl.ListSubscriptions("")
+	if !items[0].Enabled {
+		t.Errorf("subscription not re-enabled")
+	}
+	if err := ctrl.ToggleSubscription("", "nope", true); err == nil {
+		t.Errorf("expected error for unknown sub id")
+	}
+}
+
+func TestRefreshLocalSubscriptions(t *testing.T) {
+	srv := newSubServer(subClashYAML, "")
+	defer srv.Close()
+	ctrl, _ := newTestController(t, newMockHooks(""))
+	if _, err := ctrl.ImportSubscriptionURL(context.Background(), "机场", srv.URL); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	before := srv.hitCount()
+
+	srv.setBody("trojan://pw@new.example.com:443#NEW-01\n")
+	report, err := ctrl.RefreshLocalSubscriptions(context.Background(), "", "")
+	if err != nil {
+		t.Fatalf("RefreshLocalSubscriptions: %v", err)
+	}
+	if report.UpdatedSubs != 1 {
+		t.Errorf("report = %+v", report)
+	}
+	if srv.hitCount() != before+1 {
+		t.Errorf("server hits = %d, want %d", srv.hitCount(), before+1)
+	}
+	items, _ := ctrl.ListSubscriptions("")
+	if items[0].NodeCount != 1 {
+		t.Errorf("nodeCount = %d, want 1", items[0].NodeCount)
+	}
+}
+
+func TestDiagnoseRoute(t *testing.T) {
+	fs := newFakeServer(t)
+	fs.setBundle(testBundleJSON(t))
+	ctrl, _ := newTestController(t, newMockHooks("HomeNet"))
+	mustPair(t, ctrl, fs)
+
+	res, err := ctrl.DiagnoseRoute("https://google.com")
+	if err != nil {
+		t.Fatalf("DiagnoseRoute: %v", err)
+	}
+	if res.Target != "google.com" {
+		t.Errorf("target = %q, want google.com", res.Target)
+	}
+	if res.Action == "" || res.MatchedRule == "" {
+		t.Errorf("result = %+v", res)
+	}
+}
+
+func TestDiagnoseRouteNoActiveProfile(t *testing.T) {
+	ctrl, _ := newTestController(t, newMockHooks(""))
+	if _, err := ctrl.DiagnoseRoute("google.com"); err != ErrNoActiveProfile {
+		t.Errorf("err = %v, want ErrNoActiveProfile", err)
+	}
+}
+
+func TestGoogleCnRewriteLifecycle(t *testing.T) {
+	fs := newFakeServer(t)
+	fs.setBundle(testBundleJSON(t))
+	hooks := newMockHooks("HomeNet")
+	ctrl, st := newTestController(t, hooks)
+	mustPair(t, ctrl, fs)
+
+	prefs := st.GetPrefs()
+	prefs.GoogleCnRewrite = true
+	if err := st.SavePrefs(prefs); err != nil {
+		t.Fatalf("save prefs: %v", err)
+	}
+
+	if err := ctrl.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if ctrl.googleCnServer == nil || ctrl.googleCnServer.Addr() == "" {
+		t.Fatalf("googleCnServer not started")
+	}
+	data, err := os.ReadFile(filepath.Join(ctrl.workDir, "sing-box.json"))
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	if !strings.Contains(string(data), "google-cn-rewrite") {
+		t.Errorf("config does not inject the google-cn rewrite DNS server")
+	}
+
+	if err := ctrl.Disconnect(); err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	if ctrl.googleCnServer != nil {
+		t.Errorf("googleCnServer not stopped on disconnect")
+	}
+
+	// Reconnect with the rewrite off: the server must stay nil.
+	prefs = st.GetPrefs()
+	prefs.GoogleCnRewrite = false
+	if err := st.SavePrefs(prefs); err != nil {
+		t.Fatalf("save prefs: %v", err)
+	}
+	if err := ctrl.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if ctrl.googleCnServer != nil {
+		t.Errorf("googleCnServer must be nil when rewrite is off")
+	}
+	_ = ctrl.Disconnect()
+}
+
+func TestNRPTAppliedOnTUNConnectAndClearedOnDisconnect(t *testing.T) {
+	fs := newFakeServer(t)
+	fs.setBundle(testBundleJSON(t))
+	hooks := newMockHooks("HomeNet")
+	ctrl, st := newTestController(t, hooks)
+	mustPair(t, ctrl, fs)
+
+	prefs := st.GetPrefs()
+	prefs.ProxyMode = store.ProxyModeTUN
+	if err := st.SavePrefs(prefs); err != nil {
+		t.Fatalf("save prefs: %v", err)
+	}
+
+	if err := ctrl.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	addr, calls, _ := hooks.nrptState()
+	if calls != 1 || addr != "127.0.0.1" {
+		t.Errorf("ApplyNRPT = addr %q calls %d, want 127.0.0.1 x1", addr, calls)
+	}
+
+	if err := ctrl.Disconnect(); err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	if _, _, clears := hooks.nrptState(); clears != 1 {
+		t.Errorf("ClearNRPT calls = %d, want 1", clears)
+	}
+}
+
+func TestCleanupStaleSystemProxyClearsNRPT(t *testing.T) {
+	hooks := newMockHooks("")
+	ctrl, _ := newTestController(t, hooks)
+	ctrl.CleanupStaleSystemProxy()
+	if _, _, clears := hooks.nrptState(); clears != 1 {
+		t.Errorf("ClearNRPT calls = %d, want 1", clears)
+	}
+}

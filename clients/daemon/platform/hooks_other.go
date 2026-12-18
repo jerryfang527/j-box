@@ -4,7 +4,9 @@ package platform
 
 import (
 	"fmt"
+	"os"
 	"sync"
+	"time"
 )
 
 // stubHooks is the non-Windows SystemHooks implementation. It keeps the
@@ -83,3 +85,31 @@ func (h *stubHooks) IsAutoStartEnabled(appName string) (bool, error) {
 	_, ok := h.autoStart[appName]
 	return ok, nil
 }
+
+// IsElevated reports whether the process runs as root on non-Windows.
+func (h *stubHooks) IsElevated() bool {
+	return os.Geteuid() == 0
+}
+
+// SystemLocalDNS returns no DNS servers: the stub has no physical NIC to
+// query, so the configgen falls back to its defaults.
+func (h *stubHooks) SystemLocalDNS() []string {
+	return nil
+}
+
+// WaitTUNAdapterGone is a no-op on non-Windows: there is no Wintun adapter.
+func (h *stubHooks) WaitTUNAdapterGone(_ string, _ time.Duration) {}
+
+// CleanupStaleSystemProxy is a no-op on non-Windows.
+func (h *stubHooks) CleanupStaleSystemProxy() {}
+
+// ApplyNRPT is a no-op on non-Windows: the NRPT policy is a Windows-only
+// mechanism and the desktop shell drives proxy/DNS integration elsewhere.
+func (h *stubHooks) ApplyNRPT(_ string) error { return nil }
+
+// ClearNRPT is a no-op on non-Windows.
+func (h *stubHooks) ClearNRPT() error { return nil }
+
+// InstalledDesktopApps returns no apps on non-Windows: the per-app split
+// picker is a Windows-only feature.
+func (h *stubHooks) InstalledDesktopApps() []InstalledApp { return nil }

@@ -5,6 +5,7 @@ package ipc
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -209,16 +210,46 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": s.ctrl.Status().State})
 }
 
-// authorize validates the bearer token.
+// authorize validates the request source (loopback only) and the bearer
+// token (constant-time compare to defeat timing side-channels).
 func (s *Server) authorize(w http.ResponseWriter, r *http.Request) bool {
+	if !isLoopbackRemote(r.RemoteAddr) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden: non-loopback source"})
+		return false
+	}
 	const prefix = "Bearer "
 	auth := r.Header.Get("Authorization")
-	if !strings.HasPrefix(auth, prefix) || strings.TrimSpace(strings.TrimPrefix(auth, prefix)) != s.token {
+	presented := strings.TrimSpace(strings.TrimPrefix(auth, prefix))
+	if !strings.HasPrefix(auth, prefix) || !constantTimeTokenEqual(presented, s.token) {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return false
 	}
 	return true
+}
+
+// constantTimeTokenEqual compares two bearer tokens in constant time.
+func constantTimeTokenEqual(a, b string) bool {
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+// isLoopbackRemote reports whether a RemoteAddr ("host:port" or "[::1]:port")
+// belongs to the loopback interface.
+func isLoopbackRemote(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil {
+		return false
+	}
+	// Treat IPv4-mapped IPv6 (::ffff:a.b.c.d) as its IPv4 address so a
+	// loopback-mapped remote is still recognised as loopback.
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	return ip.IsLoopback()
 }
 
 // --- helpers ---
