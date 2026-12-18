@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"jbox/internal/collector"
@@ -21,11 +22,28 @@ const (
 	ProxyModeSysProxy = "sysproxy"
 	ProxyModeTUN      = "tun"
 
+	// Profile source types (ServerProfile.SourceType). Legacy profiles
+	// persisted before this field existed are inferred from ServerURL.
+	SourceRouter     = "router"     // paired with a J-Box router/panel
+	SourceStandalone = "standalone" // local airport subscription(s), no server
+	SourceOffline    = "offline"    // imported backup file, no server
+
+	// Per-app split modes (Preferences.AppsMode). Empty string means "all".
+	AppsModeAll     = "all"
+	AppsModeInclude = "include"
+	AppsModeExclude = "exclude"
+
 	DefaultMixedPort      = 7890
 	DefaultControllerAddr = "127.0.0.1:19090"
 	DefaultTheme          = "system"
 	DefaultLanguage       = "zh-CN"
 	DefaultDirectDNSMode  = "system"
+
+	DefaultSpeedtestURL       = "https://www.gstatic.com/generate_204"
+	DefaultSpeedtestTimeoutMs = 5000
+	DefaultLatencyLowMs       = 200
+	DefaultLatencyMedMs       = 500
+	DefaultUpdateSource       = "auto"
 )
 
 // ServerProfile is one paired J-Box server (router) known to this client.
@@ -41,15 +59,47 @@ type ServerProfile struct {
 	LastSyncAt string                      `json:"lastSyncAt"`
 	SyncError  string                      `json:"syncError"`
 	Bundle     *collector.ClientSyncBundle `json:"bundle,omitempty"`
+	// SourceType records how this profile was created: "router" (paired),
+	// "standalone" (airport subscription / pasted nodes, no server) or
+	// "offline" (imported backup). Omitted when empty; legacy data is
+	// inferred via EffectiveSourceType.
+	SourceType string `json:"sourceType,omitempty"`
+}
+
+// EffectiveSourceType returns the persisted SourceType, or infers it for
+// legacy profiles: a non-empty ServerURL means "router"; otherwise a bundle
+// tagged "standalone" means "standalone"; everything else is "offline".
+func (p ServerProfile) EffectiveSourceType() string {
+	switch strings.TrimSpace(p.SourceType) {
+	case SourceRouter, SourceStandalone, SourceOffline:
+		return strings.TrimSpace(p.SourceType)
+	}
+	if strings.TrimSpace(p.ServerURL) != "" {
+		return SourceRouter
+	}
+	if p.Bundle != nil && strings.EqualFold(strings.TrimSpace(p.Bundle.RouterID), SourceStandalone) {
+		return SourceStandalone
+	}
+	return SourceOffline
+}
+
+// CustomRule is a single user-defined routing rule injected into the generated
+// client config ahead of the CN-split rules (highest routing priority).
+type CustomRule struct {
+	ID     string `json:"id"`
+	Type   string `json:"type"` // "domain_suffix", "domain", "domain_keyword", "ip_cidr"
+	Value  string `json:"value"`
+	Action string `json:"action"` // "proxy", "direct", "block"
+	Remark string `json:"remark,omitempty"`
 }
 
 // Preferences holds client-wide settings persisted to prefs.json.
 type Preferences struct {
 	ActiveProfileID  string   `json:"activeProfileId"`
-	Kernel           string   `json:"kernel"`           // "sing-box" | "mihomo"
-	ProxyMode        string   `json:"proxyMode"`        // "sysproxy" | "tun"
-	MixedPort        int      `json:"mixedPort"`        // default 7890
-	ControllerAddr   string   `json:"controllerAddr"`   // default 127.0.0.1:19090
+	Kernel           string   `json:"kernel"`         // "sing-box" | "mihomo"
+	ProxyMode        string   `json:"proxyMode"`      // "sysproxy" | "tun"
+	MixedPort        int      `json:"mixedPort"`      // default 7890
+	ControllerAddr   string   `json:"controllerAddr"` // default 127.0.0.1:19090
 	ControllerSecret string   `json:"controllerSecret"`
 	AutoStart        bool     `json:"autoStart"`
 	Theme            string   `json:"theme"`    // default "system"
@@ -58,11 +108,36 @@ type Preferences struct {
 	DirectDNSMode    string   `json:"directDnsMode"` // default "system"
 	// Optional per-client DNS overrides (empty/nil = follow the router's
 	// profile settings).
-	DirectDNS string `json:"directDns,omitempty"` // "system" | "223.5.5.5" | DoH URL | ...
-	ProxyDNS  string `json:"proxyDns,omitempty"`  // "https://dns.google/dns-query" | "tcp://1.1.1.1" | ...
-	FakeIP    *bool  `json:"fakeIp,omitempty"`
+	DirectDNS   string `json:"directDns,omitempty"` // "system" | "223.5.5.5" | DoH URL | ...
+	ProxyDNS    string `json:"proxyDns,omitempty"`  // "https://dns.google/dns-query" | "tcp://1.1.1.1" | ...
+	FakeIP      *bool  `json:"fakeIp,omitempty"`
 	SingBoxPath string `json:"singBoxPath"`
 	MihomoPath  string `json:"mihomoPath"`
+	// Feature toggles surfaced by the v0.1.518 first-tier parity work. All are
+	// additive with zero-value defaults so legacy prefs.json loads unchanged.
+	IPv6               bool         `json:"ipv6"`
+	AllTraffic         bool         `json:"allTraffic"`
+	DirectBypass       bool         `json:"directBypass"`
+	ConnectOnStartup   bool         `json:"connectOnStartup"`
+	CustomRules        []CustomRule `json:"customRules,omitempty"`
+	SpeedtestURL       string       `json:"speedtestUrl,omitempty"`
+	SpeedtestTimeoutMs int          `json:"speedtestTimeoutMs,omitempty"`
+	LatencyLowMs       int          `json:"latencyLowMs,omitempty"`
+	LatencyMedMs       int          `json:"latencyMedMs,omitempty"`
+	UpdateSource       string       `json:"updateSource,omitempty"`
+	// Wave A (v0.1.518 second tier) toggles. All optional with zero-value
+	// defaults so legacy prefs.json keeps loading unchanged.
+	// AutoRefreshHours re-pulls standalone subscriptions client-side
+	// (0 = off; typical values 6/12/24/72).
+	AutoRefreshHours int `json:"autoRefreshHours,omitempty"`
+	// GoogleCnRewrite resolves Google's .cn domains through a local DNS
+	// rewrite server (configgen.BuildOptions.GoogleCnDNSAddr) and routes
+	// google.cn / googleapis.cn / g.cn through the main proxy group.
+	GoogleCnRewrite bool `json:"googleCnRewrite,omitempty"`
+	// AppsMode selects the per-app split: "all" (default), "include" (only
+	// AppsList uses the proxy) or "exclude" (AppsList always goes direct).
+	AppsMode string   `json:"appsMode,omitempty"`
+	AppsList []string `json:"appsList,omitempty"`
 }
 
 // Store is a JSON-file backed client store. It is safe for concurrent use.
@@ -122,14 +197,20 @@ func (s *Store) Dir() string { return s.dir }
 // DefaultPreferences returns preferences populated with all defaults.
 func DefaultPreferences() Preferences {
 	return Preferences{
-		Kernel:         KernelSingBox,
-		ProxyMode:      ProxyModeSysProxy,
-		MixedPort:      DefaultMixedPort,
-		ControllerAddr: DefaultControllerAddr,
-		Theme:          DefaultTheme,
-		Language:       DefaultLanguage,
-		PauseWiFiSSIDs: []string{},
-		DirectDNSMode:  DefaultDirectDNSMode,
+		Kernel:             KernelSingBox,
+		ProxyMode:          ProxyModeSysProxy,
+		MixedPort:          DefaultMixedPort,
+		ControllerAddr:     DefaultControllerAddr,
+		Theme:              DefaultTheme,
+		Language:           DefaultLanguage,
+		PauseWiFiSSIDs:     []string{},
+		DirectDNSMode:      DefaultDirectDNSMode,
+		CustomRules:        []CustomRule{},
+		SpeedtestURL:       DefaultSpeedtestURL,
+		SpeedtestTimeoutMs: DefaultSpeedtestTimeoutMs,
+		LatencyLowMs:       DefaultLatencyLowMs,
+		LatencyMedMs:       DefaultLatencyMedMs,
+		UpdateSource:       DefaultUpdateSource,
 	}
 }
 
@@ -165,7 +246,66 @@ func normalizePrefs(p Preferences) Preferences {
 	if p.PauseWiFiSSIDs == nil {
 		p.PauseWiFiSSIDs = []string{}
 	}
+	if p.CustomRules == nil {
+		p.CustomRules = []CustomRule{}
+	}
+	if p.SpeedtestURL == "" {
+		p.SpeedtestURL = def.SpeedtestURL
+	}
+	if p.SpeedtestTimeoutMs <= 0 {
+		p.SpeedtestTimeoutMs = def.SpeedtestTimeoutMs
+	}
+	if p.LatencyLowMs <= 0 {
+		p.LatencyLowMs = def.LatencyLowMs
+	}
+	if p.LatencyMedMs <= p.LatencyLowMs {
+		p.LatencyMedMs = def.LatencyMedMs
+	}
+	if p.UpdateSource == "" {
+		p.UpdateSource = def.UpdateSource
+	}
+	if p.AutoRefreshHours < 0 {
+		p.AutoRefreshHours = 0
+	}
+	switch p.AppsMode {
+	case "", AppsModeAll, AppsModeInclude, AppsModeExclude:
+	default:
+		// Unknown values fall back to "all" (no per-app split), never to a
+		// restrictive include list.
+		p.AppsMode = AppsModeAll
+	}
+	p.AppsList = normalizeAppsList(p.AppsList)
 	return p
+}
+
+// normalizeAppsList trims, de-duplicates and drops empty process names.
+func normalizeAppsList(raw []string) []string {
+	if raw == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, v := range raw {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// AppsSplitActive reports whether the per-app split is configured: an
+// include/exclude mode with at least one process name.
+func (p Preferences) AppsSplitActive() bool {
+	return p.AppsMode != "" && p.AppsMode != AppsModeAll && len(p.AppsList) > 0
 }
 
 // GetPrefs returns a copy of the current preferences.
@@ -175,6 +315,12 @@ func (s *Store) GetPrefs() Preferences {
 	out := s.prefs
 	if s.prefs.PauseWiFiSSIDs != nil {
 		out.PauseWiFiSSIDs = append([]string{}, s.prefs.PauseWiFiSSIDs...)
+	}
+	if s.prefs.CustomRules != nil {
+		out.CustomRules = append([]CustomRule{}, s.prefs.CustomRules...)
+	}
+	if s.prefs.AppsList != nil {
+		out.AppsList = append([]string{}, s.prefs.AppsList...)
 	}
 	return out
 }
@@ -197,6 +343,9 @@ func (s *Store) ListProfiles() []ServerProfile {
 	defer s.mu.RUnlock()
 	out := make([]ServerProfile, len(s.profiles))
 	copy(out, s.profiles)
+	for i := range out {
+		out[i].SourceType = out[i].EffectiveSourceType()
+	}
 	return out
 }
 
@@ -204,8 +353,10 @@ func (s *Store) ListProfiles() []ServerProfile {
 func (s *Store) GetProfile(id string) (ServerProfile, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, p := range s.profiles {
-		if p.ID == id {
+	for i := range s.profiles {
+		if s.profiles[i].ID == id {
+			p := s.profiles[i]
+			p.SourceType = p.EffectiveSourceType()
 			return p, true
 		}
 	}
@@ -270,6 +421,7 @@ func (s *Store) ActiveProfile() (ServerProfile, bool) {
 	}
 	for _, p := range s.profiles {
 		if p.ID == id {
+			p.SourceType = p.EffectiveSourceType()
 			return p, true
 		}
 	}

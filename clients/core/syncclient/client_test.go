@@ -242,3 +242,27 @@ func TestParsePairLinkImportV2(t *testing.T) {
 		t.Fatalf("expected error for jbox://import missing host/lan")
 	}
 }
+
+func TestFetchBundleEmptyBundle(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	_, err := New(5*time.Second).FetchBundle(context.Background(), srv.URL, "tok", "dev-1")
+	if err == nil || !strings.Contains(err.Error(), "empty bundle") {
+		t.Fatalf("err = %v, want empty bundle", err)
+	}
+}
+
+func TestFetchBundleControlChars(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"schemaVersion":1,"routerId":"abc\u0001def","routerName":"r"}`))
+	}))
+	defer srv.Close()
+	_, err := New(5*time.Second).FetchBundle(context.Background(), srv.URL, "tok", "dev-1")
+	if err == nil || !strings.Contains(err.Error(), "control") {
+		t.Fatalf("err = %v, want control chars", err)
+	}
+}

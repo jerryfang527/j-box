@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // ProxyInfo describes a single proxy or proxy group.
@@ -66,6 +67,9 @@ func New(addr, secret string) *Client {
 		baseURL: addr,
 		secret:  secret,
 		http: &http.Client{
+			// Guard against a hung core: every request must return (or error)
+			// within a bounded window instead of blocking forever.
+			Timeout: 10 * time.Second,
 			Transport: &http.Transport{Proxy: nil},
 		},
 	}

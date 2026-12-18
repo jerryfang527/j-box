@@ -10,14 +10,40 @@ import (
 	"unsafe"
 )
 
-// prepareCommand hides the console window for background proxy kernels on Windows.
+// createNewProcessGroup lets us send the kernel a CTRL_BREAK_EVENT so it can
+// release TUN devices before being killed. It is CREATE_NEW_PROCESS_GROUP.
+const createNewProcessGroup = 0x00000200
+
+// ctrlBreakEvent is CTRL_BREAK_EVENT.
+const ctrlBreakEvent = 1
+
+// prepareCommand hides the console window for background proxy kernels on
+// Windows and puts each kernel into its own process group so a graceful
+// CTRL_BREAK_EVENT can be delivered on Stop.
 func prepareCommand(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createNewProcessGroup,
+	}
 }
 
 // terminateProcess force-kills on Windows (no SIGTERM support).
 func terminateProcess(p *os.Process) error {
 	return p.Kill()
+}
+
+// terminateGracefully prefers a gentle CTRL_BREAK_EVENT (which lets
+// sing-box/mihomo clean up TUN adapters and routes), falling back to a hard
+// kill when the event cannot be delivered (e.g. the child ignored it or no
+// console is attached).
+func terminateGracefully(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	if err := generateConsoleCtrlEvent(ctrlBreakEvent, uint32(cmd.Process.Pid)); err == nil {
+		return nil
+	}
+	return cmd.Process.Kill()
 }
 
 // --- Job Object: kill the kernel tree when the client dies ---
@@ -94,16 +120,27 @@ var (
 var (
 	modkernel32 = syscall.NewLazyDLL("kernel32.dll")
 
-	procCreateJobObjectW         = modkernel32.NewProc("CreateJobObjectW")
-	procSetInformationJobObject  = modkernel32.NewProc("SetInformationJobObject")
-	procAssignProcessToJobObject = modkernel32.NewProc("AssignProcessToJobObject")
-	procOpenProcess              = modkernel32.NewProc("OpenProcess")
+	procCreateJobObjectW          = modkernel32.NewProc("CreateJobObjectW")
+	procSetInformationJobObject   = modkernel32.NewProc("SetInformationJobObject")
+	procAssignProcessToJobObject  = modkernel32.NewProc("AssignProcessToJobObject")
+	procOpenProcess               = modkernel32.NewProc("OpenProcess")
+	procGenerateConsoleCtrlEvent  = modkernel32.NewProc("GenerateConsoleCtrlEvent")
 )
 
 var (
 	jobOnce   sync.Once
 	jobHandle syscall.Handle // 0 when the job could not be created
 )
+
+// generateConsoleCtrlEvent delivers evt (CTRL_BREAK_EVENT) to the process
+// group identified by pid. It returns nil on success.
+func generateConsoleCtrlEvent(evt, pid uint32) error {
+	r, _, callErr := procGenerateConsoleCtrlEvent.Call(uintptr(evt), uintptr(pid))
+	if r == 0 {
+		return callErr
+	}
+	return nil
+}
 
 // kernelJobObject lazily creates the process-wide Job Object and configures
 // it to kill every assigned process once the last handle closes (i.e. when

@@ -250,10 +250,42 @@ func (c *Client) FetchBundle(ctx context.Context, serverURL, token, deviceID str
 		return nil, err
 	}
 	var out collector.ClientSyncBundle
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&out); err != nil {
 		return nil, fmt.Errorf("syncclient: decode bundle: %w", err)
 	}
+	if err := validateBundle(&out); err != nil {
+		return nil, err
+	}
 	return &out, nil
+}
+
+// validateBundle rejects a bundle that is structurally empty or carries
+// illegal control characters in its identifying fields.
+func validateBundle(b *collector.ClientSyncBundle) error {
+	if b == nil {
+		return errors.New("syncclient: empty bundle")
+	}
+	if strings.TrimSpace(b.RouterID) == "" && b.SchemaVersion <= 0 {
+		return errors.New("syncclient: empty bundle")
+	}
+	if hasControlChars(b.RouterID) || hasControlChars(b.RouterName) {
+		return errors.New("syncclient: bundle contains illegal control characters")
+	}
+	return nil
+}
+
+// hasControlChars reports whether s contains any C0/C1 control character other
+// than whitespace (tab, LF, CR), which would be illegal inside a bundle.
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 && r != '	' && r != '\n' && r != '\r' {
+			return true
+		}
+		if r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // normalizeBase validates a base server URL and strips trailing slashes.

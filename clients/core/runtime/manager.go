@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"os/exec"
 	"strings"
 	"sync"
@@ -25,7 +26,22 @@ const (
 	KernelMihomo  = "mihomo"
 
 	defaultLogLines = 500
-	stopGrace       = 5 * time.Second
+
+	// stopWaitGrace is how long Stop waits for the kernel to exit gracefully
+	// (so sing-box/mihomo can release TUN devices and routes) before forcing
+	// a kill.
+	stopWaitGrace = 3 * time.Second
+
+	// readyObserveWindow is the brief observation period used when no ready
+	// address is configured, to detect a kernel that crashes immediately.
+	readyObserveWindow = 150 * time.Millisecond
+
+	// defaultReadyTimeout bounds how long Start waits for the ready address.
+	defaultReadyTimeout = 10 * time.Second
+
+	// readyDialInterval / readyDialTimeout drive the TCP readiness probe.
+	readyDialInterval = 100 * time.Millisecond
+	readyDialTimeout  = 200 * time.Millisecond
 )
 
 // Status is a point-in-time snapshot of the managed kernel.
@@ -53,8 +69,17 @@ type Manager struct {
 	cmd         *exec.Cmd
 	waitDone    chan struct{}
 	stopping    bool
+	generation  uint64
 	logs        []string
 	maxLogLines int
+
+	// Ready-check configuration (see SetReadyCheck). Zero readyAddr keeps the
+	// legacy "observe briefly for an immediate crash" behaviour.
+	readyAddr    string
+	readyTimeout time.Duration
+
+	// onExit, when set, is invoked asynchronously on an unexpected child exit.
+	onExit func(err error, unexpected bool)
 }
 
 // New creates a Manager rooted at workDir with the given kernel binary
@@ -76,6 +101,27 @@ func (m *Manager) SetBinary(kernel, path string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.binaries[kernel] = path
+}
+
+// SetReadyCheck configures startup readiness probing. When addr is non-empty
+// (e.g. "127.0.0.1:7890" or a Clash API address), Start blocks until a TCP
+// connection to addr succeeds, or returns an error if the kernel exits early
+// or the timeout elapses. timeout <= 0 uses the 10s default. When addr is
+// empty Start observes the child briefly to detect an immediate crash.
+func (m *Manager) SetReadyCheck(addr string, timeout time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.readyAddr = addr
+	m.readyTimeout = timeout
+}
+
+// SetOnExit registers a callback invoked (asynchronously, outside the lock)
+// whenever the kernel exits unexpectedly rather than via Stop. err is the
+// child's wait error (nil on a clean exit), unexpected is always true here.
+func (m *Manager) SetOnExit(fn func(err error, unexpected bool)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onExit = fn
 }
 
 // Start launches the requested kernel with its config. Any currently
@@ -121,12 +167,16 @@ func (m *Manager) Start(ctx context.Context, kernel, configPath string) error {
 	}
 
 	m.mu.Lock()
+	m.generation++
+	gen := m.generation
 	m.state = StateStarting
 	m.kernel = kernel
 	m.configPath = configPath
 	m.lastError = ""
 	m.stopping = false
 	m.waitDone = make(chan struct{})
+	readyAddr := m.readyAddr
+	readyTimeout := m.readyTimeout
 	m.mu.Unlock()
 
 	if err := cmd.Start(); err != nil {
@@ -138,8 +188,6 @@ func (m *Manager) Start(ctx context.Context, kernel, configPath string) error {
 
 	m.mu.Lock()
 	m.cmd = cmd
-	m.state = StateRunning
-	m.startedAt = time.Now()
 	waitDone := m.waitDone
 	m.mu.Unlock()
 
@@ -150,12 +198,18 @@ func (m *Manager) Start(ctx context.Context, kernel, configPath string) error {
 	go m.drain(&pipeWG, stdout)
 	go m.drain(&pipeWG, stderr)
 
-	go func() {
+	// Waiter goroutine: reaps the child and finalizes state. generation guards
+	// against a stale kernel's exit clobbering a newer kernel's state.
+	go func(gen uint64) {
 		pipeWG.Wait()
 		err := cmd.Wait()
-		close(waitDone)
+
 		m.mu.Lock()
-		defer m.mu.Unlock()
+		if m.generation != gen {
+			m.mu.Unlock()
+			return
+		}
+		unexpected := !m.stopping
 		if m.stopping {
 			m.state = StateStopped
 		} else {
@@ -164,16 +218,42 @@ func (m *Manager) Start(ctx context.Context, kernel, configPath string) error {
 			if n := len(m.logs); n > 0 {
 				tail = strings.TrimSpace(m.logs[n-1])
 			}
-			if err != nil && tail != "" {
+			switch {
+			case err != nil && tail != "":
 				m.lastError = fmt.Sprintf("process exited unexpectedly: %v (%s)", err, tail)
-			} else if err != nil {
+			case err != nil:
 				m.lastError = fmt.Sprintf("process exited unexpectedly: %v", err)
-			} else {
+			default:
 				m.lastError = "process exited unexpectedly"
 			}
 		}
 		m.cmd = nil
-	}()
+		cb := m.onExit
+		m.mu.Unlock()
+
+		if unexpected && cb != nil {
+			go cb(err, true)
+		}
+		close(waitDone)
+	}(gen)
+
+	// Wait for the kernel to become ready before reporting success. On failure
+	// the child is terminated and the error carries the tail of its logs.
+	if err := m.waitReady(waitDone, cmd, readyAddr, readyTimeout); err != nil {
+		_ = terminateProcess(cmd.Process)
+		m.mu.Lock()
+		if m.state == StateStarting {
+			m.state = StateError
+			m.lastError = err.Error()
+		}
+		m.mu.Unlock()
+		return err
+	}
+
+	m.mu.Lock()
+	m.state = StateRunning
+	m.startedAt = time.Now()
+	m.mu.Unlock()
 
 	// Start does not bind the long-running kernel lifetime to the caller's
 	// request context (e.g. an HTTP POST /api/connect context that cancels as
@@ -186,29 +266,86 @@ func (m *Manager) SwitchKernel(ctx context.Context, kernel, configPath string) e
 	return m.Start(ctx, kernel, configPath)
 }
 
+// waitReady blocks until the kernel is ready (TCP connect to readyAddr), the
+// child exits (waitDone closed), or the timeout elapses. With no readyAddr it
+// briefly observes the child to catch an immediate crash.
+func (m *Manager) waitReady(waitDone chan struct{}, cmd *exec.Cmd, readyAddr string, timeout time.Duration) error {
+	if readyAddr == "" {
+		select {
+		case <-waitDone:
+			return m.exitError()
+		case <-time.After(readyObserveWindow):
+			return nil
+		}
+	}
+
+	if timeout <= 0 {
+		timeout = defaultReadyTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(readyDialInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-waitDone:
+			return m.exitError()
+		case <-ticker.C:
+			if conn, err := net.DialTimeout("tcp", readyAddr, readyDialTimeout); err == nil {
+				_ = conn.Close()
+				return nil
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("runtime: kernel not ready on %s within %s", readyAddr, timeout)
+			}
+		}
+	}
+}
+
+// exitError builds a readiness failure error from the last known error and the
+// tail of the captured logs. Callers should ensure the waiter has already
+// finalized state (waitDone is closed after state is written).
+func (m *Manager) exitError() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tail := ""
+	if n := len(m.logs); n > 0 {
+		start := 0
+		if n > 5 {
+			start = n - 5
+		}
+		tail = strings.Join(m.logs[start:], "\n")
+	}
+	if m.lastError != "" {
+		return fmt.Errorf("%s\nlast logs:\n%s", m.lastError, tail)
+	}
+	return fmt.Errorf("runtime: kernel exited before becoming ready\nlast logs:\n%s", tail)
+}
+
 // Stop gracefully terminates the running kernel and waits for its exit.
 // It is a no-op when nothing is running.
 func (m *Manager) Stop() error {
 	m.mu.Lock()
-	if m.cmd == nil || m.state != StateRunning {
+	if m.cmd == nil {
 		m.mu.Unlock()
 		return nil
 	}
 	m.stopping = true
-	proc := m.cmd.Process
+	cmd := m.cmd
 	waitDone := m.waitDone
 	m.mu.Unlock()
 
-	if proc != nil {
-		_ = terminateProcess(proc)
+	// Ask the kernel to shut down cleanly so sing-box/mihomo can release TUN
+	// devices and routes, then wait up to stopWaitGrace before force-killing.
+	if cmd != nil && cmd.Process != nil {
+		_ = terminateGracefully(cmd)
 	}
 	if waitDone != nil {
 		select {
 		case <-waitDone:
-		case <-time.After(stopGrace):
+		case <-time.After(stopWaitGrace):
 			// Force kill; the waiter goroutine still reaps.
-			if proc != nil {
-				_ = proc.Kill()
+			if cmd != nil && cmd.Process != nil {
+				_ = cmd.Process.Kill()
 			}
 			<-waitDone
 		}

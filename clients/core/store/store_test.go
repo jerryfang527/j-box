@@ -215,6 +215,82 @@ func TestActiveProfile(t *testing.T) {
 	}
 }
 
+func TestDefaultPrefsFeatureToggles(t *testing.T) {
+	p := DefaultPreferences()
+	if p.SpeedtestURL != DefaultSpeedtestURL {
+		t.Errorf("speedtestUrl = %q, want %q", p.SpeedtestURL, DefaultSpeedtestURL)
+	}
+	if p.SpeedtestTimeoutMs != 5000 {
+		t.Errorf("speedtestTimeoutMs = %d, want 5000", p.SpeedtestTimeoutMs)
+	}
+	if p.LatencyLowMs != 200 || p.LatencyMedMs != 500 {
+		t.Errorf("latency = %d/%d, want 200/500", p.LatencyLowMs, p.LatencyMedMs)
+	}
+	if p.UpdateSource != "auto" {
+		t.Errorf("updateSource = %q, want auto", p.UpdateSource)
+	}
+	if p.CustomRules == nil {
+		t.Errorf("customRules should be non-nil empty slice")
+	}
+}
+
+func TestSavePrefsNormalizesNewFields(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	// Zero/invalid values must be normalized to defaults on save.
+	if err := s.SavePrefs(Preferences{
+		Kernel:             KernelSingBox,
+		SpeedtestTimeoutMs: 0,
+		LatencyLowMs:       -1,
+		LatencyMedMs:       10, // <= LatencyLowMs (200) -> reset to 500
+		UpdateSource:       "",
+		SpeedtestURL:       "",
+	}); err != nil {
+		t.Fatalf("SavePrefs: %v", err)
+	}
+	got := s.GetPrefs()
+	if got.SpeedtestTimeoutMs != 5000 {
+		t.Errorf("speedtestTimeoutMs = %d, want 5000", got.SpeedtestTimeoutMs)
+	}
+	if got.LatencyLowMs != 200 {
+		t.Errorf("latencyLowMs = %d, want 200", got.LatencyLowMs)
+	}
+	if got.LatencyMedMs != 500 {
+		t.Errorf("latencyMedMs = %d, want 500", got.LatencyMedMs)
+	}
+	if got.UpdateSource != "auto" {
+		t.Errorf("updateSource = %q, want auto", got.UpdateSource)
+	}
+	if got.SpeedtestURL != DefaultSpeedtestURL {
+		t.Errorf("speedtestUrl = %q, want default", got.SpeedtestURL)
+	}
+}
+
+func TestCustomRulesRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	p := s.GetPrefs()
+	p.CustomRules = []CustomRule{
+		{ID: "r1", Type: "domain_suffix", Value: "example.com", Action: "proxy", Remark: "test"},
+	}
+	if err := s.SavePrefs(p); err != nil {
+		t.Fatalf("SavePrefs: %v", err)
+	}
+	s2, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	got := s2.GetPrefs()
+	if len(got.CustomRules) != 1 || got.CustomRules[0].Value != "example.com" || got.CustomRules[0].Action != "proxy" {
+		t.Errorf("customRules round-trip = %#v", got.CustomRules)
+	}
+}
+
 func TestAtomicWriteLeavesNoTempFiles(t *testing.T) {
 	dir := t.TempDir()
 	s, err := Open(dir)

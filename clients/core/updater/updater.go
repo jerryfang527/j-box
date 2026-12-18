@@ -22,6 +22,12 @@ import (
 const (
 	DefaultRepo = "jerryfang527/j-box"
 	TagPrefix   = "client-v"
+
+	// Update source names. "auto" tries GitHub then the configured mirrors;
+	// "github" pins to api.github.com; any other value is treated as a mirror
+	// base URL prefix.
+	SourceAuto   = "auto"
+	SourceGitHub = "github"
 )
 
 // DefaultMirrors are tried in order when direct GitHub download fails.
@@ -30,6 +36,10 @@ var DefaultMirrors = []string{
 	"https://gh-proxy.org/",
 	"https://gh.ddlc.top/",
 }
+
+// releaseAPIBase is the GitHub Releases list endpoint used to resolve update
+// sources. Overridable in tests.
+var releaseAPIBase = "https://api.github.com/repos/" + DefaultRepo + "/releases"
 
 // CheckResult summarizes the latest available client release.
 type CheckResult struct {
@@ -61,21 +71,110 @@ type ghAsset struct {
 	BrowserDownloadURL string `json:"browser_download_url"`
 }
 
-// Check queries GitHub Releases for the newest client-v* release.
-func Check(ctx context.Context, currentVersion string) (*CheckResult, error) {
-	return CheckWithBase(ctx, "https://api.github.com/repos/"+DefaultRepo+"/releases?per_page=30", currentVersion)
+// ReleaseInfo is a lightweight client release summary surfaced to the desktop
+// UI for the version picker / update-source selector.
+type ReleaseInfo struct {
+	Version     string `json:"version"`
+	TagName     string `json:"tagName"`
+	Notes       string `json:"notes"`
+	ReleaseURL  string `json:"releaseUrl"`
+	PublishedAt string `json:"publishedAt"`
+	Prerelease  bool   `json:"prerelease"`
 }
 
-// CheckWithBase allows tests to point at an httptest server.
-func CheckWithBase(ctx context.Context, apiURL, currentVersion string) (*CheckResult, error) {
+// releaseAPIURLs resolves a logical update source to the ordered list of
+// release-list endpoints to try.
+func releaseAPIURLs(source string) []string {
+	base := releaseAPIBase + "?per_page=100"
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "", SourceGitHub:
+		return []string{base}
+	case SourceAuto:
+		urls := []string{base}
+		for _, m := range DefaultMirrors {
+			urls = append(urls, strings.TrimSuffix(m, "/")+"/"+releaseAPIBase+"?per_page=100")
+		}
+		return urls
+	default:
+		return []string{strings.TrimSuffix(strings.TrimSpace(source), "/") + "/" + releaseAPIBase + "?per_page=100"}
+	}
+}
+
+// Check queries GitHub Releases for the newest client-v* release, using the
+// default "auto" update source.
+func Check(ctx context.Context, currentVersion string) (*CheckResult, error) {
+	return CheckWithSource(ctx, SourceAuto, currentVersion)
+}
+
+// CheckWithSource is Check with an explicit update source ("auto", "github", or
+// a mirror base URL prefix). It tries each resolved endpoint in order until one
+// succeeds.
+func CheckWithSource(ctx context.Context, source, currentVersion string) (*CheckResult, error) {
+	var lastErr error
+	for _, u := range releaseAPIURLs(source) {
+		res, err := CheckWithBase(ctx, u, currentVersion)
+		if err == nil {
+			return res, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("无可用更新源")
+	}
+	return nil, lastErr
+}
+
+// ListReleases returns up to `limit` recent client releases (filtered to
+// client-v* tags), newest first, resolved from the given update source.
+func ListReleases(ctx context.Context, source string, limit int) ([]ReleaseInfo, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	var releases []ghRelease
+	var lastErr error
+	for _, u := range releaseAPIURLs(source) {
+		rels, err := fetchReleases(ctx, u)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		releases = rels
+		lastErr = nil
+		break
+	}
+	if releases == nil && lastErr != nil {
+		return nil, lastErr
+	}
+	out := make([]ReleaseInfo, 0, limit)
+	for i := range releases {
+		r := &releases[i]
+		if r.Draft || !strings.HasPrefix(r.TagName, TagPrefix) {
+			continue
+		}
+		out = append(out, ReleaseInfo{
+			Version:     NormalizeVersion(r.TagName),
+			TagName:     r.TagName,
+			Notes:       strings.TrimSpace(r.Body),
+			ReleaseURL:  r.HTMLURL,
+			PublishedAt: r.PublishedAt,
+			Prerelease:  r.Prerelease,
+		})
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+// fetchReleases GETs and decodes the release list from an API endpoint.
+func fetchReleases(ctx context.Context, apiURL string) ([]ghRelease, error) {
 	client := &http.Client{Timeout: 15 * time.Second}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "jbox-desktop/"+strings.TrimSpace(currentVersion))
-
+	req.Header.Set("User-Agent", "jbox-desktop")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("检查更新失败: %w", err)
@@ -84,10 +183,18 @@ func CheckWithBase(ctx context.Context, apiURL, currentVersion string) (*CheckRe
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("检查更新失败: GitHub API HTTP %d", resp.StatusCode)
 	}
-
 	var releases []ghRelease
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&releases); err != nil {
 		return nil, fmt.Errorf("解析版本信息失败: %w", err)
+	}
+	return releases, nil
+}
+
+// CheckWithBase allows tests to point at an httptest server.
+func CheckWithBase(ctx context.Context, apiURL, currentVersion string) (*CheckResult, error) {
+	releases, err := fetchReleases(ctx, apiURL)
+	if err != nil {
+		return nil, err
 	}
 
 	curClean := NormalizeVersion(currentVersion)
@@ -142,9 +249,16 @@ func CheckWithBase(ctx context.Context, apiURL, currentVersion string) (*CheckRe
 	return res, nil
 }
 
+// FailClosedVerify forces DownloadAndVerify to refuse installing whenever the
+// .sha256 asset is missing or its checksum cannot be parsed. It defaults to
+// true (fail-closed); tests that need to exercise the legacy unverified path
+// may set it false.
+var FailClosedVerify = true
+
 // DownloadAndVerify downloads the Windows setup executable into destDir (trying
 // direct GitHub first, then DefaultMirrors) and verifies its SHA256 checksum
-// when sha256URL is provided.
+// before returning the saved path. Verification is fail-closed: a missing or
+// unparseable .sha256 asset rejects the install.
 func DownloadAndVerify(ctx context.Context, downloadURL, sha256URL, assetName, destDir string) (string, error) {
 	if strings.TrimSpace(downloadURL) == "" {
 		return "", errors.New("当前版本未找到 Windows 安装包资产")
@@ -159,12 +273,24 @@ func DownloadAndVerify(ctx context.Context, downloadURL, sha256URL, assetName, d
 	tmpPath := destPath + ".part"
 
 	expectedHash := ""
-	if strings.TrimSpace(sha256URL) != "" {
-		if raw, err := fetchBytesWithMirrors(ctx, sha256URL, 4096); err == nil {
+	if strings.TrimSpace(sha256URL) == "" {
+		if FailClosedVerify {
+			return "", errors.New("当前版本缺少 SHA256 校验资产，拒绝安装")
+		}
+	} else {
+		raw, err := fetchBytesWithMirrors(ctx, sha256URL, 4096)
+		if err != nil {
+			if FailClosedVerify {
+				return "", fmt.Errorf("获取 SHA256 校验文件失败，拒绝安装: %w", err)
+			}
+		} else {
 			fields := strings.Fields(string(raw))
 			if len(fields) > 0 && len(fields[0]) == 64 {
 				expectedHash = strings.ToLower(fields[0])
 			}
+		}
+		if FailClosedVerify && expectedHash == "" {
+			return "", errors.New("SHA256 校验文件格式无效，拒绝安装")
 		}
 	}
 

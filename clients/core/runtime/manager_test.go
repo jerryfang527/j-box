@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"strconv"
@@ -157,7 +158,7 @@ func TestSwitchKernel(t *testing.T) {
 }
 
 func TestUnexpectedExitMarksError(t *testing.T) {
-	mockEnv(t, map[string]string{"JB_MOCK_EXIT_AFTER_MS": "150"})
+	mockEnv(t, map[string]string{"JB_MOCK_EXIT_AFTER_MS": "300"})
 	m := newManager(t)
 	if err := m.Start(context.Background(), KernelMihomo, "/tmp/c.json"); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -203,5 +204,128 @@ func TestStopWhenIdle(t *testing.T) {
 	m := newManager(t)
 	if err := m.Stop(); err != nil {
 		t.Fatalf("Stop on idle: %v", err)
+	}
+}
+
+func TestStartWithReadyCheck(t *testing.T) {
+	mockEnv(t, nil)
+	m := newManager(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	m.SetReadyCheck(ln.Addr().String(), 5*time.Second)
+	if err := m.Start(context.Background(), KernelSingBox, "/tmp/ready.json"); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if st := m.Status(); st.State != StateRunning {
+		t.Fatalf("state = %q, want running", st.State)
+	}
+	if err := m.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
+func TestReadyCheckFailsOnEarlyExit(t *testing.T) {
+	mockEnv(t, map[string]string{"JB_MOCK_EXIT_AFTER_MS": "100"})
+	m := newManager(t)
+	// Nothing listens on this address: readiness can only fail via early exit.
+	m.SetReadyCheck("127.0.0.1:1", 5*time.Second)
+	err := m.Start(context.Background(), KernelMihomo, "/tmp/early.json")
+	if err == nil {
+		t.Fatal("expected error for early exit during ready check")
+	}
+	if !strings.Contains(err.Error(), "exited") {
+		t.Errorf("err = %v, want exit mention", err)
+	}
+	if st := m.Status(); st.State != StateError {
+		t.Errorf("state = %q, want error", st.State)
+	}
+}
+
+func TestReadyCheckTimeout(t *testing.T) {
+	mockEnv(t, nil) // mock runs until SIGTERM; never binds a ready port
+	m := newManager(t)
+	m.SetReadyCheck("127.0.0.1:1", 300*time.Millisecond)
+	err := m.Start(context.Background(), KernelSingBox, "/tmp/timeout.json")
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if !strings.Contains(err.Error(), "not ready") {
+		t.Errorf("err = %v, want not ready", err)
+	}
+	if st := waitForState(t, m, StateError, 3*time.Second); st.State != StateError {
+		t.Errorf("state = %q, want error", st.State)
+	}
+}
+
+func TestOnExitFiresOnUnexpectedExit(t *testing.T) {
+	mockEnv(t, map[string]string{"JB_MOCK_EXIT_AFTER_MS": "300"})
+	m := newManager(t)
+	exited := make(chan bool, 1)
+	m.SetOnExit(func(err error, unexpected bool) {
+		exited <- unexpected
+	})
+	if err := m.Start(context.Background(), KernelMihomo, "/tmp/onexit.json"); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	select {
+	case unexpected := <-exited:
+		if !unexpected {
+			t.Errorf("unexpected = false, want true")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("onExit not called")
+	}
+	_ = waitForState(t, m, StateError, 5*time.Second)
+}
+
+func TestOnExitNotFiredOnGracefulStop(t *testing.T) {
+	mockEnv(t, nil)
+	m := newManager(t)
+	fired := make(chan struct{}, 1)
+	m.SetOnExit(func(err error, unexpected bool) {
+		fired <- struct{}{}
+	})
+	if err := m.Start(context.Background(), KernelSingBox, "/tmp/stop.json"); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := m.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	select {
+	case <-fired:
+		t.Fatal("onExit fired on graceful stop")
+	case <-time.After(200 * time.Millisecond):
+		// expected: no callback
+	}
+}
+
+func TestRepeatedStartStopIsolation(t *testing.T) {
+	mockEnv(t, nil)
+	m := newManager(t)
+	for i := 0; i < 5; i++ {
+		if err := m.Start(context.Background(), KernelSingBox, "/tmp/cycle.json"); err != nil {
+			t.Fatalf("iter %d Start: %v", i, err)
+		}
+		if st := m.Status(); st.State != StateRunning {
+			t.Fatalf("iter %d: state %q", i, st.State)
+		}
+		if err := m.Stop(); err != nil {
+			t.Fatalf("iter %d Stop: %v", i, err)
+		}
+		if st := m.Status(); st.State != StateStopped || st.PID != 0 {
+			t.Fatalf("iter %d after stop: %+v", i, st)
+		}
 	}
 }
