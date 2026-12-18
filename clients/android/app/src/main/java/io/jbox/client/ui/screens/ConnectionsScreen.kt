@@ -36,6 +36,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -59,6 +60,7 @@ import io.jbox.client.core.RouteTraceResult
 import io.jbox.client.ui.MainUiState
 import io.jbox.client.ui.theme.GlassCard
 import io.jbox.client.ui.theme.JBoxPalette
+import io.jbox.client.ui.theme.LocalJBoxStrings
 import io.jbox.client.ui.theme.PillSegmentedControl
 import io.jbox.client.vpn.VpnRuntimeState
 import io.jbox.client.vpn.VpnStatus
@@ -70,13 +72,15 @@ fun ConnectionsScreen(
     logs: List<String>,
     onRunRouteQuery: (String) -> Unit,
     onToggleProbeMethod: (String) -> Unit,
-    onClearLogs: () -> Unit
+    onClearLogs: () -> Unit,
+    onCloseAll: () -> Unit
 ) {
     var subTab by remember { mutableIntStateOf(0) } // 0: 路由, 1: 连接, 2: 日志
     var showSearchBar by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var routeQuery by remember { mutableStateOf("www.google.com") }
     var expandDetails by remember { mutableStateOf(true) }
+    val strings = LocalJBoxStrings.current
 
     Column(
         modifier = Modifier
@@ -92,7 +96,7 @@ fun ConnectionsScreen(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             PillSegmentedControl(
-                items = listOf("路由", "连接", "日志"),
+                items = listOf(strings.connTabRoute, strings.connTabConnections, strings.connTabLogs),
                 selectedIndex = subTab,
                 onSelect = { subTab = it },
                 compact = true
@@ -117,7 +121,7 @@ fun ConnectionsScreen(
                             expandDetails -> Icons.Rounded.KeyboardArrowDown
                             else -> Icons.Rounded.KeyboardArrowUp
                         },
-                        contentDescription = null,
+                        contentDescription = strings.cdToggleDetails,
                         tint = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.size(20.dp)
                     )
@@ -138,7 +142,7 @@ fun ConnectionsScreen(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Search,
-                        contentDescription = "搜索",
+                        contentDescription = strings.cdSearch,
                         tint = if (showSearchBar) Color.White else MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.size(20.dp)
                     )
@@ -156,9 +160,9 @@ fun ConnectionsScreen(
                 placeholder = {
                     Text(
                         text = when (subTab) {
-                            0 -> "输入域名或 URL，回车测试路由（如 google.com）"
-                            1 -> "按域名、规则或出站过滤连接"
-                            else -> "过滤内核日志关键字"
+                            0 -> strings.searchHintRoute
+                            1 -> strings.searchHintConnections
+                            else -> strings.searchHintLogs
                         },
                         fontSize = 13.sp
                     )
@@ -176,7 +180,7 @@ fun ConnectionsScreen(
                 trailingIcon = {
                     if (subTab == 0) {
                         Text(
-                            text = "测试",
+                            text = strings.test,
                             color = JBoxPalette.AccentBlue,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -225,7 +229,8 @@ fun ConnectionsScreen(
             1 -> ActiveConnectionsTab(
                 connections = ui.connections,
                 connected = vpn.status == VpnStatus.CONNECTED,
-                filter = searchQuery
+                filter = searchQuery,
+                onCloseAll = onCloseAll
             )
 
             else -> KernelLogsTab(
@@ -247,6 +252,7 @@ private fun RouteDiagnosticsTab(
     onToggleMethod: () -> Unit,
     onOpenSearch: () -> Unit
 ) {
+    val strings = LocalJBoxStrings.current
     LazyColumn(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 112.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -271,17 +277,17 @@ private fun RouteDiagnosticsTab(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "规则路由",
+                            text = strings.routeTitle,
                             fontSize = 18.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
-                        StatusPillBadge(text = ruleRoute.statusBadge)
+                        StatusPillBadge(text = ruleRoute.statusBadge.ifBlank { strings.badgeWait })
                     }
                 }
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "依据当前设置推算（点右上角搜索可输入域名，当前：$currentTarget）",
+                    text = strings.routeSubtitle(currentTarget),
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -289,11 +295,11 @@ private fun RouteDiagnosticsTab(
                     Spacer(modifier = Modifier.height(16.dp))
                     RouteTimelineSteps(
                         steps = listOf(
-                            5 to ("最终出口" to ruleRoute.step5Outbound),
-                            4 to ("规则匹配" to ruleRoute.step4Rule),
-                            3 to ("业务入口" to ruleRoute.step3Inbound),
-                            2 to ("DNS 解析" to ruleRoute.step2Dns),
-                            1 to ("发起访问" to ruleRoute.step1Access)
+                            5 to (strings.step5Final to ruleRoute.step5Outbound),
+                            4 to (strings.step4Rule to ruleRoute.step4Rule),
+                            3 to (strings.step3Inbound to ruleRoute.step3Inbound),
+                            2 to (strings.step2Dns to ruleRoute.step2Dns),
+                            1 to (strings.step1Access to ruleRoute.step1Access)
                         )
                     )
                 }
@@ -318,12 +324,12 @@ private fun RouteDiagnosticsTab(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "真实路由",
+                            text = strings.realTitle,
                             fontSize = 18.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
-                        StatusPillBadge(text = realRoute.statusBadge)
+                        StatusPillBadge(text = realRoute.statusBadge.ifBlank { strings.badgeWait })
                     }
 
                     Row(
@@ -348,7 +354,7 @@ private fun RouteDiagnosticsTab(
                         }
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "重新探测",
+                            contentDescription = strings.cdReprobe,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier
                                 .size(22.dp)
@@ -358,7 +364,7 @@ private fun RouteDiagnosticsTab(
                 }
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "本机发起一次真实访问",
+                    text = strings.realSubtitle,
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -366,11 +372,11 @@ private fun RouteDiagnosticsTab(
                     Spacer(modifier = Modifier.height(16.dp))
                     RouteTimelineSteps(
                         steps = listOf(
-                            5 to ("最终出口 / 访问结果" to realRoute.step5Outbound),
-                            4 to ("规则匹配" to realRoute.step4Rule),
-                            3 to ("业务入口" to realRoute.step3Inbound),
-                            2 to ("DNS 解析" to realRoute.step2Dns),
-                            1 to ("发起访问" to realRoute.step1Access)
+                            5 to (strings.step5Real to realRoute.step5Outbound),
+                            4 to (strings.step4Rule to realRoute.step4Rule),
+                            3 to (strings.step3Inbound to realRoute.step3Inbound),
+                            2 to (strings.step2Dns to realRoute.step2Dns),
+                            1 to (strings.step1Access to realRoute.step1Access)
                         )
                     )
                 }
@@ -381,10 +387,11 @@ private fun RouteDiagnosticsTab(
 
 @Composable
 private fun StatusPillBadge(text: String) {
+    val strings = LocalJBoxStrings.current
     val accent = when {
-        text.contains("直连") || text.contains("已完成") -> JBoxPalette.Emerald
-        text.contains("代理") -> JBoxPalette.AccentBlue
-        text.contains("拦截") || text.contains("失败") -> JBoxPalette.ErrorRed
+        text.contains(strings.actionDirect) || text.contains(strings.badgeDone) -> JBoxPalette.Emerald
+        text.contains(strings.actionProxy) -> JBoxPalette.AccentBlue
+        text.contains(strings.actionReject) || text.contains(strings.badgeFailed) -> JBoxPalette.ErrorRed
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     Surface(
@@ -468,8 +475,10 @@ private fun RouteTimelineSteps(steps: List<Pair<Int, Pair<String, String>>>) {
 private fun ActiveConnectionsTab(
     connections: List<ActiveConnectionInfo>,
     connected: Boolean,
-    filter: String
+    filter: String,
+    onCloseAll: () -> Unit
 ) {
+    val strings = LocalJBoxStrings.current
     val filtered = remember(connections, filter) {
         if (filter.isBlank()) connections
         else connections.filter {
@@ -487,7 +496,7 @@ private fun ActiveConnectionsTab(
             contentAlignment = Alignment.TopStart
         ) {
             Text(
-                text = "VPN 未连接，连接后将在此实时显示活跃连接",
+                text = strings.connNotConnected,
                 fontSize = 15.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -503,7 +512,7 @@ private fun ActiveConnectionsTab(
             contentAlignment = Alignment.TopStart
         ) {
             Text(
-                text = if (filter.isBlank()) "当前没有活跃连接" else "没有匹配「$filter」的连接",
+                text = if (filter.isBlank()) strings.connEmpty else strings.connNoMatch(filter),
                 fontSize = 15.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -515,6 +524,13 @@ private fun ActiveConnectionsTab(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 112.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        item {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = onCloseAll) {
+                    Text(text = strings.closeAllConnections, fontSize = 13.sp)
+                }
+            }
+        }
         item {
             GlassCard {
                 filtered.forEachIndexed { idx, conn ->
@@ -574,6 +590,7 @@ private fun KernelLogsTab(
     logs: List<String>,
     filter: String
 ) {
+    val strings = LocalJBoxStrings.current
     val filtered = remember(logs, filter) {
         val src = if (filter.isBlank()) logs else logs.filter { it.contains(filter, ignoreCase = true) }
         src.asReversed()
@@ -587,7 +604,7 @@ private fun KernelLogsTab(
             contentAlignment = Alignment.TopStart
         ) {
             Text(
-                text = "暂无内核日志",
+                text = strings.logsEmpty,
                 fontSize = 15.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

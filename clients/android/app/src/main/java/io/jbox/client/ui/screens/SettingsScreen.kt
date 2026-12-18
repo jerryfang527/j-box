@@ -14,6 +14,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -55,6 +57,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -92,6 +95,9 @@ import io.jbox.client.ui.theme.LocalJBoxStrings
 import io.jbox.client.ui.theme.PillSegmentedControl
 import io.jbox.client.vpn.VpnRuntimeState
 import io.jbox.client.vpn.VpnStatus
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -100,12 +106,17 @@ fun SettingsScreen(
     vpn: VpnRuntimeState,
     onPairServer: (String, String, () -> Unit) -> Unit,
     onImportRaw: (String, () -> Unit) -> Unit,
+    onImportSubscription: (String, String, () -> Unit) -> Unit,
+    onImportNodes: (String, String, () -> Unit) -> Unit,
+    onToggleSubscription: (String, Boolean) -> Unit,
+    onRefreshLocalSub: (String) -> Unit,
     onImportUri: (Uri, () -> Unit) -> Unit,
     onSelectProfile: (String) -> Unit,
     onSyncProfile: (String) -> Unit,
     onDeleteProfile: (String) -> Unit,
     onUpdateSettings: ((AndroidSettings) -> AndroidSettings) -> Unit,
     onLoadInstalledApps: () -> Unit,
+    onClearPendingPairLink: () -> Unit,
     onCheckUpdates: () -> Unit,
     onDownloadUpdate: () -> Unit,
     onDismissUpdate: () -> Unit,
@@ -137,8 +148,24 @@ fun SettingsScreen(
         if (granted) {
             onUpdateSettings { it.copy(wifiPauseEnabled = true) }
         } else {
-            onShowToast("需要定位权限才能读取当前 Wi-Fi 名称（Android 系统限制）")
+            onShowToast(strings.toastLocationNeeded)
         }
+    }
+
+    // Keep-alive guide: ask for the permission in place, falling back to the app settings page.
+    val keepAliveLocationLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            onShowToast(strings.toastLocationDenied)
+            openAppDetailSettings(context)
+        }
+    }
+
+    val notificationPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) openNotificationSettings(context)
     }
 
     // If a jbox://pair deep link arrived, open Add Config sheet automatically
@@ -155,8 +182,18 @@ fun SettingsScreen(
     val batteryUnrestricted = remember(showSystemSettingsSheet, resumeTick) {
         isIgnoringBatteryOptimizations(context)
     }
-    val pendingSystemCount = remember(notificationsAllowed, batteryUnrestricted) {
-        (if (notificationsAllowed) 0 else 1) + (if (batteryUnrestricted) 0 else 1)
+    val locationGranted = remember(showSystemSettingsSheet, resumeTick) {
+        ContextCompat.checkSelfPermission(
+            context, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+    val pendingSystemCount = remember(notificationsAllowed, batteryUnrestricted, locationGranted, ui.settings.wifiPauseEnabled) {
+        var n = 0
+        if (!notificationsAllowed) n++
+        if (!batteryUnrestricted) n++
+        // Location is only mandatory when the Wi-Fi auto-pause feature is on.
+        if (ui.settings.wifiPauseEnabled && !locationGranted) n++
+        n
     }
 
     val filePicker = rememberLauncherForActivityResult(
@@ -201,6 +238,8 @@ fun SettingsScreen(
                 onOpenAddConfig = { showAddConfigSheet = true },
                 onSelectProfile = onSelectProfile,
                 onSyncProfile = onSyncProfile,
+                onToggleSubscription = onToggleSubscription,
+                onRefreshLocalSub = onRefreshLocalSub,
                 onDeleteProfile = onDeleteProfile,
                 onUpdateSettings = { tf ->
                     val next = tf(ui.settings)
@@ -226,7 +265,8 @@ fun SettingsScreen(
             AppSettingsTabContent(
                 ui = ui,
                 onUpdateSettings = onUpdateSettings,
-                onCheckUpdates = onCheckUpdates
+                onCheckUpdates = onCheckUpdates,
+                onShowToast = onShowToast
             )
         }
     }
@@ -236,9 +276,14 @@ fun SettingsScreen(
         AddConfigBottomSheet(
             initialText = ui.pendingPairLink.orEmpty(),
             busy = ui.busy,
-            onDismiss = { showAddConfigSheet = false },
+            onDismiss = {
+                showAddConfigSheet = false
+                onClearPendingPairLink()
+            },
             onPair = { link, code -> onPairServer(link, code) { showAddConfigSheet = false } },
             onImportRaw = { raw -> onImportRaw(raw) { showAddConfigSheet = false } },
+            onImportSubscription = { name, url -> onImportSubscription(name, url) { showAddConfigSheet = false } },
+            onImportNodes = { name, raw -> onImportNodes(name, raw) { showAddConfigSheet = false } },
             onPickFile = { filePicker.launch(arrayOf("application/json", "text/*", "*/*")) },
             onShowToast = onShowToast
         )
@@ -253,7 +298,7 @@ fun SettingsScreen(
             onDismissRequest = { if (!ui.updateDownloading) onDismissUpdate() },
             title = {
                 Text(
-                    text = "发现新版本 ${upd.latestTag}",
+                    text = strings.updateDialogTitle(upd.latestTag),
                     fontWeight = FontWeight.Bold
                 )
             },
@@ -261,9 +306,8 @@ fun SettingsScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         text = buildString {
-                            append("当前版本：v${BuildConfig.VERSION_NAME}\n")
-                            append("最新版本：${upd.latestTag}")
-                            if (sizeMb.isNotEmpty()) append("（$sizeMb）")
+                            append(strings.updateVersionLine(BuildConfig.VERSION_NAME, upd.latestTag))
+                            if (sizeMb.isNotEmpty()) append(strings.updateSizeSuffix(sizeMb))
                         },
                         fontSize = 14.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -282,7 +326,7 @@ fun SettingsScreen(
                                 modifier = Modifier.fillMaxWidth()
                             )
                             Text(
-                                text = "正在下载安装包... ${ui.updateProgress}%",
+                                text = strings.updateDownloadingLine(ui.updateProgress),
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -295,7 +339,7 @@ fun SettingsScreen(
                     onClick = onDownloadUpdate,
                     enabled = !ui.updateDownloading
                 ) {
-                    Text(if (ui.updateDownloading) "下载中..." else "立即下载安装")
+                    Text(if (ui.updateDownloading) strings.updateDownloadingBtn else strings.updateDownloadNow)
                 }
             },
             dismissButton = {
@@ -313,30 +357,44 @@ fun SettingsScreen(
                             },
                             enabled = !ui.updateDownloading
                         ) {
-                            Text("浏览器打开")
+                            Text(strings.updateOpenBrowser)
                         }
                     }
                     TextButton(
                         onClick = onDismissUpdate,
                         enabled = !ui.updateDownloading
                     ) {
-                        Text("稍后")
+                        Text(strings.updateLater)
                     }
                 }
             }
         )
     }
 
-    // Modal 2: 系统设置
+    // Modal 2: 保活与系统权限引导
     if (showSystemSettingsSheet) {
         SystemSettingsBottomSheet(
             notificationsAllowed = notificationsAllowed,
             batteryUnrestricted = batteryUnrestricted,
+            locationGranted = locationGranted,
             alwaysOnDone = ui.settings.alwaysOnVpnDone,
             onDismiss = { showSystemSettingsSheet = false },
-            onOpenNotificationSettings = { openNotificationSettings(context) },
+            onOpenNotificationSettings = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notificationsAllowed) {
+                    notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    openNotificationSettings(context)
+                }
+            },
             onOpenBatterySettings = { openBatteryOptimizationSettings(context) },
             onOpenVpnSettings = { openVpnSettings(context) },
+            onRequestLocationPermission = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    keepAliveLocationLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+                } else {
+                    openAppDetailSettings(context)
+                }
+            },
             onToggleAlwaysOnDone = {
                 onUpdateSettings { it.copy(alwaysOnVpnDone = !it.alwaysOnVpnDone) }
             }
@@ -385,11 +443,14 @@ private fun ConfigTabContent(
     onSelectProfile: (String) -> Unit,
     onSyncProfile: (String) -> Unit,
     onDeleteProfile: (String) -> Unit,
+    onToggleSubscription: (String, Boolean) -> Unit,
+    onRefreshLocalSub: (String) -> Unit,
     onUpdateSettings: ((AndroidSettings) -> AndroidSettings) -> Unit,
     onOpenWifiManager: () -> Unit,
     onOpenAppPicker: () -> Unit,
     onOpenSystemSettings: () -> Unit
 ) {
+    val strings = LocalJBoxStrings.current
     LazyColumn(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 112.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -403,7 +464,7 @@ private fun ConfigTabContent(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "配置",
+                        text = strings.settingsConfigTab,
                         fontSize = 18.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface
@@ -414,7 +475,7 @@ private fun ConfigTabContent(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Add,
-                            contentDescription = "添加配置",
+                            contentDescription = strings.addConfigTitle,
                             tint = JBoxPalette.AccentBlue
                         )
                     }
@@ -423,7 +484,7 @@ private fun ConfigTabContent(
                 if (ui.profiles.isEmpty()) {
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "还没有配置，点右上角 + 添加",
+                        text = strings.profilesEmpty,
                         fontSize = 14.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.clickable { onOpenAddConfig() }
@@ -453,7 +514,7 @@ private fun ConfigTabContent(
                             Spacer(modifier = Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = prof.name.ifBlank { "未命名配置" },
+                                    text = prof.name.ifBlank { strings.profileUnnamed },
                                     fontSize = 15.sp,
                                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                                     color = MaterialTheme.colorScheme.onSurface,
@@ -461,7 +522,8 @@ private fun ConfigTabContent(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "${prof.nodeCount} 个节点 · ${if (prof.isOffline) "离线备份" else "路由器配对"}",
+                                    text = strings.profileNodeCount(prof.nodeCount) + " · " +
+                                        if (prof.isOffline) strings.profileOfflineBackup else strings.profileRouterPair,
                                     fontSize = 12.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -473,7 +535,7 @@ private fun ConfigTabContent(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Refresh,
-                                        contentDescription = "同步",
+                                        contentDescription = strings.cdSync,
                                         tint = JBoxPalette.AccentBlue,
                                         modifier = Modifier.size(18.dp)
                                     )
@@ -485,7 +547,7 @@ private fun ConfigTabContent(
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Delete,
-                                    contentDescription = "删除",
+                                    contentDescription = strings.cdDelete,
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(18.dp)
                                 )
@@ -494,6 +556,15 @@ private fun ConfigTabContent(
                     }
                 }
             }
+        }
+
+        // Card 1.5: 订阅管理（机场订阅 / 本机节点）
+        item {
+            SubscriptionManageCard(
+                ui = ui,
+                onToggle = onToggleSubscription,
+                onRefresh = onRefreshLocalSub
+            )
         }
 
         // Card 2: 连接指定 Wi-Fi 暂停 VPN
@@ -505,7 +576,7 @@ private fun ConfigTabContent(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "连接指定 Wi-Fi 暂停 VPN",
+                        text = strings.wifiPauseTitle,
                         fontSize = 17.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface,
@@ -519,9 +590,13 @@ private fun ConfigTabContent(
                     )
                 }
                 Spacer(modifier = Modifier.height(4.dp))
-                val vpnHint = if (vpn.status == VpnStatus.CONNECTED) "VPN 运行中" else "VPN 未启动"
+                val vpnHint = when (vpn.status) {
+                    VpnStatus.CONNECTED -> strings.vpnRunning
+                    VpnStatus.PAUSED -> strings.vpnAutoPaused
+                    else -> strings.vpnStopped
+                }
                 Text(
-                    text = "离开指定 Wi-Fi 后自动恢复连接  $vpnHint",
+                    text = strings.wifiPauseHint(vpnHint),
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -537,14 +612,14 @@ private fun ConfigTabContent(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "Wi-Fi 管理",
+                        text = strings.wifiManageTitle,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = "${ui.settings.pauseWifiSsids.size} 个网络",
+                            text = strings.wifiNetworkCount(ui.settings.pauseWifiSsids.size),
                             fontSize = 15.sp,
                             color = JBoxPalette.Emerald
                         )
@@ -563,14 +638,14 @@ private fun ConfigTabContent(
         item {
             GlassCard {
                 Text(
-                    text = "指定 App 进 / 不进 VPN",
+                    text = strings.perAppTitle,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Spacer(modifier = Modifier.height(12.dp))
                 PillSegmentedControl(
-                    items = listOf("只让选中的走", "选中的不走"),
+                    items = listOf(strings.perAppAllow, strings.perAppDisallow),
                     selectedIndex = if (ui.settings.perAppMode == AndroidSettings.PER_APP_ALLOW) 0 else 1,
                     onSelect = { idx ->
                         val mode = if (idx == 0) AndroidSettings.PER_APP_ALLOW else AndroidSettings.PER_APP_DISALLOW
@@ -580,7 +655,7 @@ private fun ConfigTabContent(
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
-                    text = "没选 App 时，所有 App 都进 VPN",
+                    text = strings.perAppEmptyHint,
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -596,14 +671,14 @@ private fun ConfigTabContent(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "选择 App",
+                        text = strings.selectAppsTitle,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = "${ui.settings.selectedApps.size} 个 App",
+                            text = strings.appCount(ui.settings.selectedApps.size),
                             fontSize = 15.sp,
                             color = JBoxPalette.Emerald
                         )
@@ -632,8 +707,8 @@ private fun ConfigTabContent(
                     modifier = Modifier.padding(vertical = 10.dp)
                 )
                 SwitchRowWithSubtitle(
-                    title = "关闭 QUIC",
-                    subtitle = "HTTP/3 走 UDP 不进过滤，关闭后 App 自动回退 TCP",
+                    title = strings.blockQuicTitle,
+                    subtitle = strings.blockQuicSubtitle,
                     checked = ui.settings.blockQuic,
                     onCheckedChange = { v -> onUpdateSettings { it.copy(blockQuic = v) } }
                 )
@@ -642,8 +717,8 @@ private fun ConfigTabContent(
                     modifier = Modifier.padding(vertical = 10.dp)
                 )
                 SwitchRowWithSubtitle(
-                    title = "直连不进内核",
-                    subtitle = "有些 App 异常（如 QQ 浏览器、夸克等），请保持开启",
+                    title = strings.directBypassTitle,
+                    subtitle = strings.directBypassSubtitle,
                     checked = ui.settings.directBypassCore,
                     onCheckedChange = { v -> onUpdateSettings { it.copy(directBypassCore = v) } }
                 )
@@ -652,8 +727,8 @@ private fun ConfigTabContent(
                     modifier = Modifier.padding(vertical = 10.dp)
                 )
                 SwitchRowWithSubtitle(
-                    title = "Google CN 域名重写",
-                    subtitle = "在中国大陆境内 Google Play 异常时打开",
+                    title = strings.googleCnTitle,
+                    subtitle = strings.googleCnSubtitle,
                     checked = ui.settings.googleCnRewrite,
                     onCheckedChange = { v -> onUpdateSettings { it.copy(googleCnRewrite = v) } }
                 )
@@ -670,14 +745,14 @@ private fun ConfigTabContent(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "系统设置",
+                        text = strings.keepAliveTitle,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = if (pendingSystemCount > 0) "$pendingSystemCount 项待设置" else "已就绪",
+                            text = if (pendingSystemCount > 0) strings.pendingCount(pendingSystemCount) else strings.readyState,
                             fontSize = 15.sp,
                             color = if (pendingSystemCount > 0) JBoxPalette.WarningOrange else JBoxPalette.Emerald
                         )
@@ -698,7 +773,8 @@ private fun ConfigTabContent(
 private fun AppSettingsTabContent(
     ui: MainUiState,
     onUpdateSettings: ((AndroidSettings) -> AndroidSettings) -> Unit,
-    onCheckUpdates: () -> Unit
+    onCheckUpdates: () -> Unit,
+    onShowToast: (String) -> Unit
 ) {
     val strings = LocalJBoxStrings.current
     LazyColumn(
@@ -795,7 +871,7 @@ private fun AppSettingsTabContent(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         ui.availableUpdate?.let { upd ->
                             Text(
-                                text = "发现 ${upd.latestTag}",
+                                text = strings.updateFoundShort(upd.latestTag),
                                 fontSize = 13.sp,
                                 color = JBoxPalette.Emerald,
                                 modifier = Modifier.padding(end = 4.dp)
@@ -810,6 +886,254 @@ private fun AppSettingsTabContent(
                     }
                 }
             }
+        }
+
+        item {
+            AutoRefreshCard(
+                hours = ui.settings.autoRefreshHours,
+                lastAt = ui.settings.lastAutoRefreshAt,
+                lastResult = ui.settings.lastAutoRefreshResult,
+                onPick = { h -> onUpdateSettings { it.copy(autoRefreshHours = h) } }
+            )
+        }
+
+        item {
+            SpeedtestSettingsCard(
+                settings = ui.settings,
+                onUpdateSettings = onUpdateSettings,
+                onShowToast = onShowToast
+            )
+        }
+    }
+}
+
+@Composable
+private fun AutoRefreshCard(
+    hours: Int,
+    lastAt: Long,
+    lastResult: String,
+    onPick: (Int) -> Unit
+) {
+    val strings = LocalJBoxStrings.current
+    var showDialog by remember { mutableStateOf(false) }
+
+    GlassCard {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { showDialog = true }
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = strings.autoRefreshTitle,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = strings.autoRefreshLabel(hours),
+                    fontSize = 14.sp,
+                    color = if (hours > 0) JBoxPalette.Emerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(end = 4.dp)
+                )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = strings.autoRefreshSubtitle,
+            fontSize = 13.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (lastAt > 0L) {
+            // Last run written by SubscriptionRefreshScheduler (system time zone).
+            val time = remember(lastAt) {
+                SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(lastAt))
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = strings.autoRefreshLast(time, strings.autoRefreshResultText(lastResult)),
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+
+    if (showDialog) {
+        AlertDialog(
+            onDismissRequest = { showDialog = false },
+            title = { Text(strings.autoRefreshTitle) },
+            text = {
+                Column {
+                    AndroidSettings.AUTO_REFRESH_CHOICES.forEach { h ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onPick(h)
+                                    showDialog = false
+                                },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = h == hours,
+                                onClick = {
+                                    onPick(h)
+                                    showDialog = false
+                                }
+                            )
+                            Text(text = strings.autoRefreshLabel(h), fontSize = 15.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showDialog = false }) { Text(strings.cancel) }
+            }
+        )
+    }
+}
+
+@Composable
+private fun SpeedtestSettingsCard(
+    settings: AndroidSettings,
+    onUpdateSettings: ((AndroidSettings) -> AndroidSettings) -> Unit,
+    onShowToast: (String) -> Unit
+) {
+    val strings = LocalJBoxStrings.current
+    val presets = listOf(
+        "Google 204" to "https://www.gstatic.com/generate_204",
+        "Cloudflare" to "https://cp.cloudflare.com/generate_204",
+        "Apple" to "https://captive.apple.com/hotspot-detect.html"
+    )
+    var url by remember(settings.speedtestUrl) { mutableStateOf(settings.speedtestUrl) }
+    var timeoutText by remember(settings.speedtestTimeoutMs) {
+        mutableStateOf(settings.speedtestTimeoutMs.toString())
+    }
+    var lowText by remember(settings.latencyLowMs) { mutableStateOf(settings.latencyLowMs.toString()) }
+    var medText by remember(settings.latencyMedMs) { mutableStateOf(settings.latencyMedMs.toString()) }
+
+    GlassCard {
+        Text(
+            text = strings.speedtestTitle,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = strings.speedtestSubtitle,
+            fontSize = 13.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            presets.forEach { (label, presetUrl) ->
+                val active = url.trim() == presetUrl
+                Surface(
+                    shape = CircleShape,
+                    color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier.clickable { url = presetUrl }
+                ) {
+                    Text(
+                        text = label,
+                        fontSize = 12.sp,
+                        color = if (active) Color.White else MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        OutlinedTextField(
+            value = url,
+            onValueChange = { url = it },
+            label = { Text(strings.speedtestUrlLabel) },
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = timeoutText,
+                onValueChange = { timeoutText = it.filter(Char::isDigit).take(5) },
+                label = { Text(strings.timeoutMsLabel) },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedTextField(
+                value = lowText,
+                onValueChange = { lowText = it.filter(Char::isDigit).take(5) },
+                label = { Text(strings.lowMsLabel) },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedTextField(
+                value = medText,
+                onValueChange = { medText = it.filter(Char::isDigit).take(5) },
+                label = { Text(strings.medMsLabel) },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.weight(1f)
+            )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = strings.speedtestHint,
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        Button(
+            onClick = save@{
+                val timeout = timeoutText.trim().toIntOrNull()
+                val low = lowText.trim().toIntOrNull()
+                val med = medText.trim().toIntOrNull()
+                if (url.isBlank()) {
+                    onShowToast(strings.toastSpeedtestUrlEmpty)
+                    return@save
+                }
+                if (timeout == null || low == null || med == null) {
+                    onShowToast(strings.toastThresholdNumeric)
+                    return@save
+                }
+                if (med <= low) {
+                    onShowToast(strings.toastMedGtLow)
+                    return@save
+                }
+                onUpdateSettings {
+                    it.copy(
+                        speedtestUrl = url.trim(),
+                        speedtestTimeoutMs = timeout,
+                        latencyLowMs = low,
+                        latencyMedMs = med
+                    )
+                }
+                onShowToast(strings.toastSpeedtestSaved)
+            },
+            shape = CircleShape,
+            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(vertical = 12.dp)
+        ) {
+            Text(
+                text = strings.saveSpeedtestButton,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White
+            )
         }
     }
 }
@@ -879,13 +1203,18 @@ private fun AddConfigBottomSheet(
     onDismiss: () -> Unit,
     onPair: (String, String) -> Unit,
     onImportRaw: (String) -> Unit,
+    onImportSubscription: (String, String) -> Unit,
+    onImportNodes: (String, String) -> Unit,
     onPickFile: () -> Unit,
     onShowToast: (String) -> Unit
 ) {
+    val strings = LocalJBoxStrings.current
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var input by remember(initialText) { mutableStateOf(initialText) }
     var pairCode by remember(initialText) { mutableStateOf(extractEmbeddedPairCode(initialText)) }
+    var subMode by remember { mutableStateOf(false) } // false: 路由器配置, true: 机场订阅 / 节点
+    var subName by remember { mutableStateOf("") }
     val trimmed = input.trim()
     val looksLikePairUrl = trimmed.startsWith("jbox://", ignoreCase = true) ||
         trimmed.startsWith("http://", ignoreCase = true) ||
@@ -904,19 +1233,19 @@ private fun AddConfigBottomSheet(
                 pairCode = embedded
                 onPair(contents, embedded)
             } else {
-                onShowToast("已扫描路由器链接，请输入面板上的 4 位配对码后点击「立即导入」")
+                onShowToast(strings.toastScannedNeedCode)
             }
         } else if (contents.startsWith("{")) {
             onImportRaw(contents)
         } else {
-            onShowToast("已扫描内容，请确认后点击「立即导入」")
+            onShowToast(strings.toastScannedConfirm)
         }
     }
 
     fun startQrScan() {
         val options = ScanOptions().apply {
             setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-            setPrompt("将路由器 J-Box 二维码对准取景框")
+            setPrompt(strings.qrPrompt)
             setBeepEnabled(false)
             setOrientationLocked(true)
         }
@@ -929,7 +1258,7 @@ private fun AddConfigBottomSheet(
         if (granted) {
             startQrScan()
         } else {
-            onShowToast("需要相机权限才能扫码导入")
+            onShowToast(strings.toastCameraNeeded)
         }
     }
 
@@ -961,14 +1290,14 @@ private fun AddConfigBottomSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "添加配置",
+                        text = strings.addConfigTitle,
                         fontSize = 20.sp,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "节点分流、本地分流都从这里导入",
+                        text = strings.addConfigSubtitle,
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -976,11 +1305,20 @@ private fun AddConfigBottomSheet(
                 IconButton(onClick = onDismiss) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
-                        contentDescription = "关闭",
+                        contentDescription = strings.cdClose,
                         tint = MaterialTheme.colorScheme.onSurface
                     )
                 }
             }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            PillSegmentedControl(
+                items = listOf(strings.subTabRouter, strings.subTabAirport),
+                selectedIndex = if (subMode) 1 else 0,
+                onSelect = { idx -> subMode = (idx == 1) },
+                modifier = Modifier.fillMaxWidth()
+            )
 
             Spacer(modifier = Modifier.height(14.dp))
 
@@ -989,7 +1327,7 @@ private fun AddConfigBottomSheet(
                 onValueChange = { input = it },
                 placeholder = {
                     Text(
-                        text = "粘贴路由器配对链接、离线备份 JSON 或分享链接，一行一条",
+                        text = if (subMode) strings.subUrlPlaceholder else strings.addConfigPlaceholder,
                         fontSize = 14.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1006,12 +1344,24 @@ private fun AddConfigBottomSheet(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            if (looksLikePairUrl) {
+            if (subMode) {
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = subName,
+                    onValueChange = { subName = it },
+                    label = { Text(strings.subNameLabel) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            if (looksLikePairUrl && !subMode) {
                 Spacer(modifier = Modifier.height(10.dp))
                 OutlinedTextField(
                     value = pairCode,
                     onValueChange = { pairCode = it.take(8) },
-                    label = { Text("路由器配对码（若链接中已包含可留空）") },
+                    label = { Text(strings.pairCodeLabel) },
                     singleLine = true,
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth()
@@ -1020,7 +1370,7 @@ private fun AddConfigBottomSheet(
 
             Spacer(modifier = Modifier.height(12.dp))
             Text(
-                text = "扫码导入路由器配置时，请连接同一局域网，或确认可通过公网访问路由器面板。",
+                text = if (subMode) strings.rawNodesPlaceholder else strings.addConfigHint,
                 fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1030,8 +1380,20 @@ private fun AddConfigBottomSheet(
             if (trimmed.isNotEmpty()) {
                 Button(
                     onClick = {
-                        if (looksLikePairUrl) onPair(trimmed, pairCode.trim())
-                        else onImportRaw(trimmed)
+                        if (subMode) {
+                            val name = subName.trim()
+                            when {
+                                trimmed.isEmpty() -> onShowToast(strings.toastSubUrlEmpty)
+                                trimmed.startsWith("http://", ignoreCase = true) ||
+                                    trimmed.startsWith("https://", ignoreCase = true) ->
+                                    onImportSubscription(name, trimmed)
+                                else -> onImportNodes(name, trimmed)
+                            }
+                        } else if (looksLikePairUrl) {
+                            onPair(trimmed, pairCode.trim())
+                        } else {
+                            onImportRaw(trimmed)
+                        }
                     },
                     enabled = !busy,
                     shape = CircleShape,
@@ -1040,7 +1402,7 @@ private fun AddConfigBottomSheet(
                     contentPadding = PaddingValues(vertical = 13.dp)
                 ) {
                     Text(
-                        text = if (busy) "导入中..." else "立即导入",
+                        text = if (busy) strings.importing else strings.importNow,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = Color.White,
@@ -1054,6 +1416,7 @@ private fun AddConfigBottomSheet(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (!subMode) {
                 Button(
                     onClick = { onTapScanQr() },
                     enabled = !busy,
@@ -1063,19 +1426,20 @@ private fun AddConfigBottomSheet(
                     contentPadding = PaddingValues(vertical = 12.dp)
                 ) {
                     Text(
-                        text = "扫码导入",
+                        text = strings.scanQr,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = Color.White,
                         maxLines = 1
                     )
                 }
+                }
 
                 Button(
                     onClick = {
                         val clip = clipboard.getText()?.text?.trim().orEmpty()
                         if (clip.isEmpty()) {
-                            onShowToast("剪贴板为空")
+                            onShowToast(strings.toastClipboardEmpty)
                         } else {
                             input = clip
                             val embedded = extractEmbeddedPairCode(clip)
@@ -1094,7 +1458,7 @@ private fun AddConfigBottomSheet(
                     contentPadding = PaddingValues(vertical = 12.dp)
                 ) {
                     Text(
-                        text = "粘贴配置",
+                        text = strings.pasteConfig,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = Color.White,
@@ -1102,6 +1466,7 @@ private fun AddConfigBottomSheet(
                     )
                 }
 
+                if (!subMode) {
                 Button(
                     onClick = onPickFile,
                     enabled = !busy,
@@ -1111,12 +1476,13 @@ private fun AddConfigBottomSheet(
                     contentPadding = PaddingValues(vertical = 12.dp)
                 ) {
                     Text(
-                        text = "选择文件",
+                        text = strings.pickFile,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = Color.White,
                         maxLines = 1
                     )
+                }
                 }
             }
 
@@ -1125,18 +1491,173 @@ private fun AddConfigBottomSheet(
     }
 }
 
+@Composable
+private fun SubscriptionManageCard(
+    ui: MainUiState,
+    onToggle: (String, Boolean) -> Unit,
+    onRefresh: (String) -> Unit
+) {
+    val strings = LocalJBoxStrings.current
+    val subs = ui.subscriptions
+
+    GlassCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = strings.subManageTitle,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f)
+            )
+            if (subs.isNotEmpty()) {
+                IconButton(
+                    onClick = { onRefresh("") },
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = strings.subRefreshNow,
+                        tint = JBoxPalette.AccentBlue,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = strings.subManageSubtitle,
+            fontSize = 13.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        if (subs.isEmpty()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = strings.subNoSubs,
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
+            subs.forEachIndexed { idx, sub ->
+                if (idx > 0) {
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = sub.name.ifBlank { strings.profileUnnamed },
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            Text(
+                                text = strings.profileNodeCount(sub.nodeCount),
+                                fontSize = 12.sp,
+                                color = JBoxPalette.Emerald
+                            )
+                            if (sub.url.isEmpty()) {
+                                Text(
+                                    text = strings.subNoUrl,
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = strings.subTrafficLine(
+                                formatJboxBytes(sub.download + sub.upload),
+                                if (sub.total > 0L) formatJboxBytes(sub.total) else ""
+                            ),
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = if (sub.expire > 0L) {
+                                strings.subExpireDate(
+                                    SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+                                        .format(Date(sub.expire * 1000L))
+                                )
+                            } else {
+                                strings.subNoExpire
+                            },
+                            fontSize = 12.sp,
+                            color = if (sub.expire > 0L && sub.expire * 1000L < System.currentTimeMillis()) {
+                                JBoxPalette.WarningOrange
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                    if (sub.url.isNotEmpty()) {
+                        IconButton(
+                            onClick = { onRefresh(sub.id) },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = strings.subRefreshNow,
+                                tint = JBoxPalette.AccentBlue,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    EmeraldSwitch(
+                        checked = sub.enabled,
+                        onCheckedChange = { onToggle(sub.id, it) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** "1.2 GB" style byte formatting for the subscription quota lines. */
+private fun formatJboxBytes(v: Long): String {
+    var value = v.toDouble()
+    var unit = "B"
+    for (u in listOf("KB", "MB", "GB", "TB")) {
+        if (value < 1024.0) break
+        value /= 1024.0
+        unit = u
+    }
+    return if (unit == "B") "$v B" else String.format(Locale.getDefault(), "%.1f %s", value, unit)
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SystemSettingsBottomSheet(
     notificationsAllowed: Boolean,
     batteryUnrestricted: Boolean,
+    locationGranted: Boolean,
     alwaysOnDone: Boolean,
     onDismiss: () -> Unit,
     onOpenNotificationSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     onOpenVpnSettings: () -> Unit,
+    onRequestLocationPermission: () -> Unit,
     onToggleAlwaysOnDone: () -> Unit
 ) {
+    val strings = LocalJBoxStrings.current
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -1146,6 +1667,7 @@ private fun SystemSettingsBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 4.dp)
         ) {
             Row(
@@ -1155,14 +1677,14 @@ private fun SystemSettingsBottomSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "系统设置",
+                        text = strings.keepAliveSheetTitle,
                         fontSize = 20.sp,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "以下设置由系统掌管，只有你能改",
+                        text = strings.keepAliveSheetSubtitle,
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1170,7 +1692,7 @@ private fun SystemSettingsBottomSheet(
                 IconButton(onClick = onDismiss) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
-                        contentDescription = "关闭",
+                        contentDescription = strings.cdClose,
                         tint = MaterialTheme.colorScheme.onSurface
                     )
                 }
@@ -1182,23 +1704,9 @@ private fun SystemSettingsBottomSheet(
             )
 
             SystemSettingItemRow(
-                title = "允许通知",
-                subtitle = "关了系统会把 VPN 当后台程序清理",
-                badgeText = if (notificationsAllowed) "✓ 已允许" else "ⓘ 待设置",
-                badgeDone = notificationsAllowed,
-                onBadgeClick = null,
-                onActionClick = onOpenNotificationSettings
-            )
-
-            HorizontalDivider(
-                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
-                modifier = Modifier.padding(vertical = 14.dp)
-            )
-
-            SystemSettingItemRow(
-                title = "不受电池优化限制",
-                subtitle = "熄屏后不会为了省电冻结 VPN",
-                badgeText = if (batteryUnrestricted) "✓ 已允许" else "ⓘ 待设置",
+                title = strings.batteryTitle,
+                subtitle = strings.batterySubtitle,
+                badgeText = if (batteryUnrestricted) strings.badgeAllowed else strings.badgePending,
                 badgeDone = batteryUnrestricted,
                 onBadgeClick = null,
                 onActionClick = onOpenBatterySettings
@@ -1210,12 +1718,40 @@ private fun SystemSettingsBottomSheet(
             )
 
             SystemSettingItemRow(
-                title = "系统「始终开启的 VPN」",
-                subtitle = "不是必须，后台老断线时再开",
-                badgeText = if (alwaysOnDone) "✓ 已标记完成" else "ⓘ 设好了，标记完成",
+                title = strings.alwaysOnTitle,
+                subtitle = strings.alwaysOnSubtitle,
+                badgeText = if (alwaysOnDone) strings.badgeAlwaysOnDone else strings.badgeAlwaysOnTodo,
                 badgeDone = alwaysOnDone,
                 onBadgeClick = onToggleAlwaysOnDone,
                 onActionClick = onOpenVpnSettings
+            )
+
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+                modifier = Modifier.padding(vertical = 14.dp)
+            )
+
+            SystemSettingItemRow(
+                title = strings.notifTitle,
+                subtitle = strings.notifSubtitle,
+                badgeText = if (notificationsAllowed) strings.badgeAllowed else strings.badgePending,
+                badgeDone = notificationsAllowed,
+                onBadgeClick = null,
+                onActionClick = onOpenNotificationSettings
+            )
+
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+                modifier = Modifier.padding(vertical = 14.dp)
+            )
+
+            SystemSettingItemRow(
+                title = strings.locationTitle,
+                subtitle = strings.locationSubtitle,
+                badgeText = if (locationGranted) strings.badgeAllowed else strings.badgeLocationPending,
+                badgeDone = locationGranted,
+                onBadgeClick = null,
+                onActionClick = onRequestLocationPermission
             )
 
             Spacer(modifier = Modifier.height(28.dp))
@@ -1232,6 +1768,7 @@ private fun SystemSettingItemRow(
     onBadgeClick: (() -> Unit)?,
     onActionClick: () -> Unit
 ) {
+    val strings = LocalJBoxStrings.current
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1273,7 +1810,7 @@ private fun SystemSettingItemRow(
             contentPadding = PaddingValues(vertical = 12.dp)
         ) {
             Text(
-                text = "去设置",
+                text = strings.goToSettings,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = Color.White
@@ -1289,6 +1826,7 @@ private fun WifiSsidManagerDialog(
     onAddSsid: (String) -> Unit,
     onRemoveSsid: (String) -> Unit
 ) {
+    val strings = LocalJBoxStrings.current
     val context = LocalContext.current
     var input by remember { mutableStateOf("") }
     var currentSsidHint by remember { mutableStateOf<String?>(null) }
@@ -1309,20 +1847,20 @@ private fun WifiSsidManagerDialog(
                 input = ssid
                 currentSsidHint = null
             } else {
-                currentSsidHint = "未检测到已连接的 Wi-Fi（请确认已开启定位开关）"
+                currentSsidHint = strings.wifiNoConnected
             }
         } else {
-            currentSsidHint = "需要定位权限才能读取当前 Wi-Fi 名称"
+            currentSsidHint = strings.wifiNeedLocation
         }
     }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Wi-Fi 管理") },
+        title = { Text(strings.wifiManageTitle) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "连入以下 Wi-Fi（如已装 J-Box 路由器的家庭网络）时自动暂停手机 VPN：",
+                    text = strings.wifiDialogHint,
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1333,7 +1871,7 @@ private fun WifiSsidManagerDialog(
                     OutlinedTextField(
                         value = input,
                         onValueChange = { input = it },
-                        placeholder = { Text("输入 Wi-Fi 名称 (SSID)") },
+                        placeholder = { Text(strings.wifiSsidPlaceholder) },
                         singleLine = true,
                         modifier = Modifier.weight(1f)
                     )
@@ -1344,7 +1882,7 @@ private fun WifiSsidManagerDialog(
                                 input = ""
                             }
                         }
-                    ) { Text("添加") }
+                    ) { Text(strings.add) }
                 }
                 TextButton(
                     onClick = {
@@ -1357,7 +1895,7 @@ private fun WifiSsidManagerDialog(
                                 input = ssid
                                 currentSsidHint = null
                             } else {
-                                currentSsidHint = "未检测到已连接的 Wi-Fi（请确认已开启定位开关）"
+                                currentSsidHint = strings.wifiNoConnected
                             }
                         } else {
                             locLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
@@ -1365,7 +1903,7 @@ private fun WifiSsidManagerDialog(
                     },
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
                 ) {
-                    Text("填入当前 Wi-Fi 名称", fontSize = 13.sp)
+                    Text(strings.useCurrentWifi, fontSize = 13.sp)
                 }
                 if (currentSsidHint != null) {
                     Text(
@@ -1375,7 +1913,7 @@ private fun WifiSsidManagerDialog(
                     )
                 }
                 if (ssids.isEmpty()) {
-                    Text("暂未添加 Wi-Fi", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(strings.wifiNone, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else {
                     ssids.forEach { ssid ->
                         Row(
@@ -1385,7 +1923,7 @@ private fun WifiSsidManagerDialog(
                         ) {
                             Text(text = ssid, fontSize = 14.sp)
                             IconButton(onClick = { onRemoveSsid(ssid) }, modifier = Modifier.size(28.dp)) {
-                                Icon(Icons.Rounded.Delete, contentDescription = "删除", modifier = Modifier.size(16.dp))
+                                Icon(Icons.Rounded.Delete, contentDescription = strings.cdDelete, modifier = Modifier.size(16.dp))
                             }
                         }
                     }
@@ -1393,7 +1931,7 @@ private fun WifiSsidManagerDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("完成") }
+            TextButton(onClick = onDismiss) { Text(strings.done) }
         }
     )
 }
@@ -1405,6 +1943,7 @@ private fun AppPickerDialog(
     onDismiss: () -> Unit,
     onToggleApp: (String) -> Unit
 ) {
+    val strings = LocalJBoxStrings.current
     var query by remember { mutableStateOf("") }
     val filtered = remember(apps, query) {
         if (query.isBlank()) apps
@@ -1415,13 +1954,13 @@ private fun AppPickerDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("选择 App（已选 ${selected.size} 个）") },
+        title = { Text(strings.appPickerTitle(selected.size)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
-                    placeholder = { Text("搜索应用名称或包名") },
+                    placeholder = { Text(strings.appPickerSearch) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1457,7 +1996,7 @@ private fun AppPickerDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("确定") }
+            TextButton(onClick = onDismiss) { Text(strings.ok) }
         }
     )
 }
@@ -1472,7 +2011,19 @@ private fun openNotificationSettings(context: Context) {
         putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
-    runCatching { context.startActivity(intent) }
+    runCatching { context.startActivity(intent) }.onFailure { openAppDetailSettings(context) }
+}
+
+/** Fallback page: the app's own detail screen in system settings (permissions live there). */
+private fun openAppDetailSettings(context: Context) {
+    runCatching {
+        context.startActivity(
+            Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:${context.packageName}")
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }
 }
 
 private fun openBatteryOptimizationSettings(context: Context) {

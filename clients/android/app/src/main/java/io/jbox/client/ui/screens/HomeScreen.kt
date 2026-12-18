@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.sp
 import io.jbox.client.core.ClientPrefs
 import io.jbox.client.ui.MainUiState
 import io.jbox.client.ui.theme.JBoxPalette
+import io.jbox.client.ui.theme.LocalJBoxStrings
 import io.jbox.client.ui.theme.PillSegmentedControl
 import io.jbox.client.vpn.VpnRuntimeState
 import io.jbox.client.vpn.VpnStatus
@@ -56,6 +57,8 @@ fun HomeScreen(
     val activeProfile = ui.profiles.firstOrNull { it.isActive } ?: ui.profiles.firstOrNull()
     val connected = vpn.status == VpnStatus.CONNECTED
     val connecting = vpn.status == VpnStatus.CONNECTING
+    val paused = vpn.status == VpnStatus.PAUSED
+    val strings = LocalJBoxStrings.current
 
     Column(
         modifier = Modifier
@@ -113,11 +116,13 @@ fun HomeScreen(
         val ringColor = when {
             connected -> JBoxPalette.Emerald
             connecting -> JBoxPalette.AccentBlue
+            paused -> JBoxPalette.WarningOrange
             else -> MaterialTheme.colorScheme.outline
         }
         val innerFill = when {
             connected -> JBoxPalette.Emerald.copy(alpha = 0.16f)
             connecting -> JBoxPalette.AccentBlue.copy(alpha = 0.14f)
+            paused -> JBoxPalette.WarningOrange.copy(alpha = 0.14f)
             else -> MaterialTheme.colorScheme.surface.copy(alpha = 0.45f)
         }
 
@@ -140,7 +145,11 @@ fun HomeScreen(
                         strokeWidth = 2.5.dp
                     )
                 } else {
-                    val powerColor = if (connected) JBoxPalette.Emerald else MaterialTheme.colorScheme.onSurfaceVariant
+                    val powerColor = when {
+                        connected -> JBoxPalette.Emerald
+                        paused -> JBoxPalette.WarningOrange
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
                     Canvas(modifier = Modifier.size(30.dp)) {
                         val strokePx = 2.8.dp.toPx()
                         val pad = strokePx / 2f + 2.dp.toPx()
@@ -166,14 +175,19 @@ fun HomeScreen(
                 Spacer(Modifier.height(6.dp))
                 Text(
                     text = when {
-                        activeProfile == null -> "未就绪"
-                        connected -> "已连接"
-                        connecting -> "连接中..."
-                        else -> "点击连接"
+                        activeProfile == null -> strings.homeNotReady
+                        connected -> strings.homeConnected
+                        connecting -> strings.homeConnecting
+                        vpn.status == VpnStatus.PAUSED -> strings.homePaused
+                        else -> strings.homeTapToConnect
                     },
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Medium,
-                    color = if (connected) JBoxPalette.Emerald else MaterialTheme.colorScheme.onSurfaceVariant
+                    color = when {
+                        connected -> JBoxPalette.Emerald
+                        paused -> JBoxPalette.WarningOrange
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
                 )
             }
         }
@@ -183,14 +197,14 @@ fun HomeScreen(
         // Subtitle below button
         if (activeProfile == null) {
             Text(
-                text = "先在「设置」里添加配置",
+                text = strings.homeAddConfigHint,
                 fontSize = 15.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.clickable { onOpenSettings() }
             )
         } else {
             Text(
-                text = "${activeProfile.name} · ${activeProfile.nodeCount} 节点 · ${ui.prefs.kernel}",
+                text = strings.homeProfileLine(activeProfile.name, activeProfile.nodeCount, ui.prefs.kernel),
                 fontSize = 14.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -233,15 +247,15 @@ fun HomeScreen(
                 horizontalArrangement = Arrangement.SpaceEvenly
             ) {
                 HomeStatItem(
-                    label = "活跃连接",
+                    label = strings.statActiveConnections,
                     value = if (connected) "${ui.connections.size}" else "—"
                 )
                 HomeStatItem(
-                    label = "上行",
+                    label = strings.statUpload,
                     value = if (connected) "${formatBytes(ui.traffic.upBytesPerSec)}/s" else "—"
                 )
                 HomeStatItem(
-                    label = "下行",
+                    label = strings.statDownload,
                     value = if (connected) "${formatBytes(ui.traffic.downBytesPerSec)}/s" else "—"
                 )
             }
@@ -256,7 +270,7 @@ fun HomeScreen(
                 modifier = Modifier.clickable(enabled = !ui.busy) { onSyncActive(activeProfile.id) }
             ) {
                 Text(
-                    text = if (ui.busy) "同步中..." else "同步路由器最新配置",
+                    text = if (ui.busy) strings.syncInProgress else strings.syncLatestConfig,
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onBackground,
                     modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp)

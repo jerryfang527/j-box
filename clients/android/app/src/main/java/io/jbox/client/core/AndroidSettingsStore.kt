@@ -18,6 +18,11 @@ data class AndroidSettings(
     val perAppMode: String = PER_APP_ALLOW, // "allow" | "disallow"
     val selectedApps: Set<String> = emptySet(),
     val ipv6Enabled: Boolean = false,
+    // Speed-test configuration (used by ClashApiClient + latency badge colours).
+    val speedtestUrl: String = DEFAULT_SPEEDTEST_URL,
+    val speedtestTimeoutMs: Int = DEFAULT_SPEEDTEST_TIMEOUT_MS,
+    val latencyLowMs: Int = DEFAULT_LATENCY_LOW_MS,
+    val latencyMedMs: Int = DEFAULT_LATENCY_MED_MS,
     val blockQuic: Boolean = true,
     val directBypassCore: Boolean = true,
     val googleCnRewrite: Boolean = true,
@@ -25,7 +30,13 @@ data class AndroidSettings(
     val language: String = "zh-CN", // "en" | "zh-TW" | "zh-CN"
     val themeMode: String = "system", // "system" | "light" | "dark"
     val backgroundEnabled: Boolean = true,
-    val customRules: List<CustomRule> = emptyList()
+    val customRules: List<CustomRule> = emptyList(),
+    /** Background subscription refresh interval in hours; 0 = off. Must be one of [AUTO_REFRESH_CHOICES]. */
+    val autoRefreshHours: Int = 0,
+    /** Epoch millis of the last background refresh run (written by SubscriptionRefreshScheduler). */
+    val lastAutoRefreshAt: Long = 0L,
+    /** `ok:<nodeCount>` | `skip:<reason>` | `err:<message>` from the last background refresh run. */
+    val lastAutoRefreshResult: String = ""
 ) {
     fun toKernelOptionsJson(): String {
         val arr = JSONArray()
@@ -49,6 +60,26 @@ data class AndroidSettings(
         const val PER_APP_ALLOW = "allow"
         const val PER_APP_DISALLOW = "disallow"
 
+        const val DEFAULT_SPEEDTEST_URL = "https://www.gstatic.com/generate_204"
+        const val DEFAULT_SPEEDTEST_TIMEOUT_MS = 5000
+        const val DEFAULT_LATENCY_LOW_MS = 200
+        const val DEFAULT_LATENCY_MED_MS = 500
+
+        /** Off / 6 h / 12 h / 24 h / 72 h. */
+        val AUTO_REFRESH_CHOICES: List<Int> = listOf(0, 6, 12, 24, 72)
+
+        /** Keep persisted values inside a sane range so a bad edit can never brick speed tests. */
+        fun sanitizeSpeedtest(s: AndroidSettings): AndroidSettings {
+            val low = s.latencyLowMs.coerceIn(50, 5000)
+            val med = s.latencyMedMs.coerceIn(low + 50, 10000)
+            return s.copy(
+                speedtestUrl = s.speedtestUrl.trim().ifBlank { DEFAULT_SPEEDTEST_URL },
+                speedtestTimeoutMs = s.speedtestTimeoutMs.coerceIn(1000, 30000),
+                latencyLowMs = low,
+                latencyMedMs = med
+            )
+        }
+
         val defaultChinaRules: List<CustomRule> = listOf(
             CustomRule("def-1", "domainSuffix", "googleapis.cn", "proxy", true),
             CustomRule("def-2", "domainSuffix", "google.cn", "proxy", true),
@@ -69,14 +100,15 @@ object AndroidSettingsStore {
         val raw = context.applicationContext
             .getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .getString(KEY_JSON, null) ?: return AndroidSettings()
-        return runCatching { fromJson(raw) }.getOrDefault(AndroidSettings())
+        return runCatching { AndroidSettings.sanitizeSpeedtest(fromJson(raw)) }
+            .getOrDefault(AndroidSettings())
     }
 
     fun save(context: Context, settings: AndroidSettings) {
         context.applicationContext
             .getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putString(KEY_JSON, toJson(settings))
+            .putString(KEY_JSON, toJson(AndroidSettings.sanitizeSpeedtest(settings)))
             .apply()
     }
 
@@ -97,6 +129,10 @@ object AndroidSettingsStore {
             .put("perAppMode", s.perAppMode)
             .put("selectedApps", JSONArray(s.selectedApps.toList()))
             .put("ipv6Enabled", s.ipv6Enabled)
+            .put("speedtestUrl", s.speedtestUrl)
+            .put("speedtestTimeoutMs", s.speedtestTimeoutMs)
+            .put("latencyLowMs", s.latencyLowMs)
+            .put("latencyMedMs", s.latencyMedMs)
             .put("blockQuic", s.blockQuic)
             .put("directBypassCore", s.directBypassCore)
             .put("googleCnRewrite", s.googleCnRewrite)
@@ -105,6 +141,9 @@ object AndroidSettingsStore {
             .put("themeMode", s.themeMode)
             .put("backgroundEnabled", s.backgroundEnabled)
             .put("customRules", rulesArr)
+            .put("autoRefreshHours", s.autoRefreshHours)
+            .put("lastAutoRefreshAt", s.lastAutoRefreshAt)
+            .put("lastAutoRefreshResult", s.lastAutoRefreshResult)
             .toString()
     }
 
@@ -144,6 +183,16 @@ object AndroidSettingsStore {
             perAppMode = o.optString("perAppMode", AndroidSettings.PER_APP_ALLOW),
             selectedApps = apps,
             ipv6Enabled = o.optBoolean("ipv6Enabled", false),
+            speedtestUrl = o.optString(
+                "speedtestUrl",
+                AndroidSettings.DEFAULT_SPEEDTEST_URL
+            ).ifBlank { AndroidSettings.DEFAULT_SPEEDTEST_URL },
+            speedtestTimeoutMs = o.optInt(
+                "speedtestTimeoutMs",
+                AndroidSettings.DEFAULT_SPEEDTEST_TIMEOUT_MS
+            ),
+            latencyLowMs = o.optInt("latencyLowMs", AndroidSettings.DEFAULT_LATENCY_LOW_MS),
+            latencyMedMs = o.optInt("latencyMedMs", AndroidSettings.DEFAULT_LATENCY_MED_MS),
             blockQuic = o.optBoolean("blockQuic", true),
             directBypassCore = o.optBoolean("directBypassCore", true),
             googleCnRewrite = o.optBoolean("googleCnRewrite", true),
@@ -151,7 +200,11 @@ object AndroidSettingsStore {
             language = o.optString("language", "zh-CN"),
             themeMode = o.optString("themeMode", "system"),
             backgroundEnabled = o.optBoolean("backgroundEnabled", true),
-            customRules = rules
+            customRules = rules,
+            autoRefreshHours = o.optInt("autoRefreshHours", 0)
+                .takeIf { it in AndroidSettings.AUTO_REFRESH_CHOICES } ?: 0,
+            lastAutoRefreshAt = o.optLong("lastAutoRefreshAt", 0L),
+            lastAutoRefreshResult = o.optString("lastAutoRefreshResult", "")
         )
     }
 }

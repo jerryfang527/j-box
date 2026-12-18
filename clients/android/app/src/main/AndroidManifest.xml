@@ -15,6 +15,8 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
+    <!-- Lets the periodic subscription refresh job (JobScheduler) survive a reboot. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
@@ -85,6 +87,19 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <!-- Periodic background subscription refresh. Only the system may bind (BIND_JOB_SERVICE). -->
+        <service
+            android:name=".core.SubscriptionRefreshJobService"
+            android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <receiver
+            android:name=".core.UpdateInstallReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="io.jbox.client.action.INSTALL_STATUS" />
+            </intent-filter>
+        </receiver>
 
     </application>
 </manifest>

@@ -15,11 +15,17 @@ import java.util.concurrent.TimeUnit
  */
 class ClashApiClient(
     private val controllerAddr: String,
-    private val secret: String
+    private val secret: String,
+    /** Default speed-test target; overridable per call. */
+    private val testUrl: String = AndroidSettings.DEFAULT_SPEEDTEST_URL,
+    /** Default speed-test timeout (ms); overridable per call. */
+    private val testTimeoutMs: Int = AndroidSettings.DEFAULT_SPEEDTEST_TIMEOUT_MS
 ) {
     private val http = OkHttpClient.Builder()
         .connectTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
+        // A delay test may legitimately take up to testTimeoutMs; keep the socket read
+        // timeout above it so we never cut the API call short before the kernel answers.
+        .readTimeout((testTimeoutMs / 1000L + 6L).coerceAtLeast(10L), TimeUnit.SECONDS)
         .build()
 
     private val baseUrl: String
@@ -89,10 +95,18 @@ class ClashApiClient(
         }
     }
 
+    /** Closes every active connection on the kernel (DELETE /connections). */
+    suspend fun closeAllConnections() = withContext(Dispatchers.IO) {
+        val req = reqBuilder("/connections").delete().build()
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("Clash API DELETE /connections HTTP ${resp.code}")
+        }
+    }
+
     suspend fun testNodeDelay(
         nodeName: String,
-        testUrl: String = "http://www.gstatic.com/generate_204",
-        timeoutMs: Int = 5000
+        testUrl: String = this.testUrl,
+        timeoutMs: Int = this.testTimeoutMs
     ): Int = withContext(Dispatchers.IO) {
         val encNode = URLEncoder.encode(nodeName, "UTF-8").replace("+", "%20")
         val encUrl = URLEncoder.encode(testUrl, "UTF-8")
@@ -106,8 +120,8 @@ class ClashApiClient(
 
     suspend fun testGroupDelay(
         groupName: String,
-        testUrl: String = "http://www.gstatic.com/generate_204",
-        timeoutMs: Int = 5000
+        testUrl: String = this.testUrl,
+        timeoutMs: Int = this.testTimeoutMs
     ): Map<String, Int> = withContext(Dispatchers.IO) {
         val encGroup = URLEncoder.encode(groupName, "UTF-8").replace("+", "%20")
         val encUrl = URLEncoder.encode(testUrl, "UTF-8")

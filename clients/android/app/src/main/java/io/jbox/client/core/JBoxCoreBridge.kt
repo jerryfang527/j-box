@@ -3,6 +3,7 @@ package io.jbox.client.core
 import android.content.Context
 import android.os.Build
 import io.jbox.client.BuildConfig
+import io.jbox.client.vpn.KernelProcessManager
 import jboxmobile.Core
 import jboxmobile.Jboxmobile
 import kotlinx.coroutines.Dispatchers
@@ -94,6 +95,90 @@ object JBoxCoreBridge {
             parseProfile(JSONObject(raw))
         }
 
+    /**
+     * Imports an airport subscription URL as a standalone profile (no router pairing).
+     * `proxyUrl` (e.g. `http://127.0.0.1:<mixedPort>` while the VPN runs) routes the
+     * download through the local proxy so blocked subscriptions still fetch; "" = direct.
+     */
+    suspend fun importSubscriptionUrl(
+        context: Context,
+        name: String,
+        rawUrl: String,
+        proxyUrl: String = ""
+    ): ProfileSummary = withContext(Dispatchers.IO) {
+        val raw = ensureInitialized(context).importSubscriptionURL(name, rawUrl, proxyUrl)
+        parseProfile(JSONObject(raw))
+    }
+
+    /** Parses pasted node share links / Base64 / Clash YAML into a standalone profile. */
+    suspend fun importRawNodes(context: Context, name: String, rawContent: String): ProfileSummary =
+        withContext(Dispatchers.IO) {
+            val raw = ensureInitialized(context).importRawNodes(name, rawContent)
+            parseProfile(JSONObject(raw))
+        }
+
+    /** Subscription rows (nodes, quota, expiry) of one profile; "[]" when it has no subs. */
+    suspend fun listSubscriptions(context: Context, profileId: String): List<SubscriptionInfo> =
+        withContext(Dispatchers.IO) {
+            val raw = ensureInitialized(context).listSubscriptionsJSON(profileId)
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                SubscriptionInfo(
+                    id = o.optString("id"),
+                    name = o.optString("name"),
+                    url = o.optString("url"),
+                    enabled = o.optBoolean("enabled"),
+                    nodeCount = o.optInt("nodeCount", 0),
+                    updatedAt = o.optString("updatedAt"),
+                    upload = o.optLong("upload", 0L),
+                    download = o.optLong("download", 0L),
+                    total = o.optLong("total", 0L),
+                    expire = o.optLong("expire", 0L)
+                )
+            }
+        }
+
+    /** Enables / disables one subscription (gates client-side refreshes). */
+    suspend fun toggleSubscription(
+        context: Context,
+        profileId: String,
+        subId: String,
+        enabled: Boolean
+    ) = withContext(Dispatchers.IO) {
+        ensureInitialized(context).toggleSubscription(profileId, subId, enabled)
+    }
+
+    /**
+     * Re-pulls the profile's enabled subscriptions on-device and persists nodes/quota/expiry.
+     * `subId` "" refreshes everything refreshable; `proxyUrl` routes fetches through the
+     * running kernel's local proxy when set.
+     */
+    suspend fun refreshLocalSubscriptions(
+        context: Context,
+        profileId: String,
+        subId: String = "",
+        proxyUrl: String = ""
+    ): LocalRefreshResult = withContext(Dispatchers.IO) {
+        val raw = ensureInitialized(context).refreshLocalSubscriptions(profileId, subId, proxyUrl)
+        val o = JSONObject(raw)
+        val errors = LinkedHashMap<String, String>()
+        o.optJSONObject("errors")?.let { eo ->
+            val keys = eo.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                errors[k] = eo.optString(k)
+            }
+        }
+        LocalRefreshResult(
+            updatedSubs = o.optInt("updatedSubs", 0),
+            failedSubs = o.optInt("failedSubs", 0),
+            totalNodes = o.optInt("totalNodes", 0),
+            refreshedNodes = o.optInt("refreshedNodes", 0),
+            errors = errors
+        )
+    }
+
     suspend fun selectProfile(context: Context, profileId: String) = withContext(Dispatchers.IO) {
         ensureInitialized(context).selectProfile(profileId)
     }
@@ -125,6 +210,22 @@ object JBoxCoreBridge {
                 profileName = o.optString("profileName", "")
             )
         }
+
+    /**
+     * Allocates fresh loopback ports (mixed inbound + controller API) and rewrites the
+     * generated config to use them. Must run before every kernel start.
+     */
+    fun withDynamicPorts(cfg: RuntimeConfigResult, preferredApiPort: Int = 19090): RuntimeConfigResult {
+        val preferredApi = RuntimePortPatcher.portOf(cfg.controllerAddr) ?: preferredApiPort
+        val (mixed, api) = KernelProcessManager.allocatePortPair(cfg.mixedPort, preferredApi)
+        val file = File(cfg.configPath)
+        val controllerAddr = RuntimePortPatcher.buildControllerAddr(api)
+        RuntimePortPatcher.apply(file, cfg.kernel, mixed, controllerAddr).getOrThrow()
+        if (!RuntimePortPatcher.verify(file, cfg.kernel, mixed, controllerAddr)) {
+            throw RuntimePortPatcher.PatchException("内核配置端口回读校验失败 (${file.name})")
+        }
+        return cfg.copy(mixedPort = mixed, controllerAddr = controllerAddr)
+    }
 
     private fun parseProfileList(raw: String): List<ProfileSummary> {
         val arr = JSONArray(raw)

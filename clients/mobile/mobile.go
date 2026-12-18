@@ -21,6 +21,7 @@ import (
 	"jbox/clients/core/configgen"
 	"jbox/clients/core/store"
 	"jbox/clients/core/syncclient"
+	"jbox/internal/collector"
 )
 
 // Core is the thread-safe mobile bridge exported via gomobile bind.
@@ -58,6 +59,18 @@ type RuntimeConfigResult struct {
 	ControllerSecret string `json:"controllerSecret"`
 	ProfileID        string `json:"profileId"`
 	ProfileName      string `json:"profileName"`
+	// SkippedNodes lists nodes dropped by bundle sanitization (unsupported
+	// protocol, empty server, invalid port, duplicate tag...). Omitted when
+	// empty so the existing Kotlin JSON contract stays intact.
+	SkippedNodes []SkippedNode `json:"skippedNodes,omitempty"`
+}
+
+// SkippedNode mirrors configgen.SkippedNode so the mobile facade can carry it
+// across the JSON boundary without leaking configgen's internal type.
+type SkippedNode struct {
+	Tag    string `json:"tag"`
+	Reason string `json:"reason"`
+	Detail string `json:"detail,omitempty"`
 }
 
 // NewCore initializes the J-Box mobile core backed by dataDir.
@@ -289,6 +302,74 @@ func (c *Core) ImportOfflineBackup(rawJSON, name string) (string, error) {
 	return string(b), nil
 }
 
+// ImportSubscriptionURL downloads an airport subscription and creates +
+// activates a standalone profile (SourceType "standalone", no paired router).
+// proxyURL is optional: when set (e.g. "http://127.0.0.1:7890" while the VPN
+// is running) the download is routed through that proxy so a blocked
+// subscription still fetches. Returns the new profile's ProfileSummary JSON.
+func (c *Core) ImportSubscriptionURL(name, rawURL, proxyURL string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	bundle, err := syncclient.ImportSubscriptionURL(ctx, name, rawURL, proxyURL)
+	if err != nil {
+		return "", err
+	}
+	return c.commitStandaloneBundle(bundle, name)
+}
+
+// ImportRawNodes parses pasted node content (share links one per line,
+// Base64 link lists, Clash YAML or sing-box JSON) and creates + activates a
+// standalone profile. The subscription carries no URL, so local refreshes
+// skip it. Returns the new profile's ProfileSummary JSON.
+func (c *Core) ImportRawNodes(name, rawContent string) (string, error) {
+	bundle, err := syncclient.ImportRawNodes(name, rawContent)
+	if err != nil {
+		return "", err
+	}
+	return c.commitStandaloneBundle(bundle, name)
+}
+
+// commitStandaloneBundle persists a standalone ClientSyncBundle as a new
+// activated profile (no ServerURL) and returns its summary JSON.
+func (c *Core) commitStandaloneBundle(bundle *collector.ClientSyncBundle, fallbackName string) (string, error) {
+	if bundle == nil {
+		return "", errors.New("jboxmobile: empty bundle")
+	}
+	profName := strings.TrimSpace(fallbackName)
+	if profName == "" {
+		profName = strings.TrimSpace(bundle.RouterName)
+	}
+	if profName == "" {
+		profName = "机场订阅"
+	}
+	prof := store.ServerProfile{
+		ID:         uuid.NewString(),
+		Name:       profName,
+		ServerURL:  "",
+		RouterID:   syncclient.StandaloneRouterID,
+		RouterName: profName,
+		LastSyncAt: time.Now().UTC().Format(time.RFC3339),
+		Bundle:     bundle,
+		SourceType: store.SourceStandalone,
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.st.UpsertProfile(prof); err != nil {
+		return "", err
+	}
+	prefs := c.st.GetPrefs()
+	prefs.ActiveProfileID = prof.ID
+	if err := c.st.SavePrefs(prefs); err != nil {
+		return "", err
+	}
+	c.clearKernelCaches()
+	b, err := json.Marshal(summarizeProfile(prof, prefs.ActiveProfileID))
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
 // SyncProfile fetches the latest bundle from the paired J-Box server.
 func (c *Core) SyncProfile(profileID string) (string, error) {
 	c.mu.Lock()
@@ -332,6 +413,45 @@ func (c *Core) SyncProfile(profileID string) (string, error) {
 	return string(b), nil
 }
 
+// RefreshLocalSubscriptions re-pulls the profile's enabled subscriptions on
+// the device itself (or just subID when non-empty), persists the updated
+// bundle (nodes, traffic, expiry) and returns the LocalRefreshReport JSON.
+// proxyURL routes the fetches through a local proxy when set, e.g.
+// "http://127.0.0.1:7890" while the VPN is up. An unknown subID or a
+// profile without refreshable subscriptions is an error; per-subscription
+// fetch failures are reported in the JSON, not returned as Go errors.
+func (c *Core) RefreshLocalSubscriptions(profileID, subID, proxyURL string) (string, error) {
+	c.mu.Lock()
+	prof, ok := c.st.GetProfile(profileID)
+	c.mu.Unlock()
+	if !ok {
+		return "", fmt.Errorf("jboxmobile: profile %q not found", profileID)
+	}
+	if prof.Bundle == nil {
+		return "", errors.New("jboxmobile: profile carries no subscription data")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	updated, report, err := syncclient.RefreshLocalSubscriptions(ctx, prof.Bundle, subID, proxyURL)
+	if err != nil {
+		return "", err
+	}
+	prof.Bundle = updated
+	prof.LastSyncAt = time.Now().UTC().Format(time.RFC3339)
+	prof.SyncError = ""
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.st.UpsertProfile(prof); err != nil {
+		return "", err
+	}
+	c.clearKernelCaches()
+	b, err := json.Marshal(report)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
 // SelectProfile switches the active profile ID.
 func (c *Core) SelectProfile(profileID string) error {
 	c.mu.Lock()
@@ -365,6 +485,103 @@ func (c *Core) DeleteProfile(profileID string) error {
 		}
 		return c.st.SavePrefs(prefs)
 	}
+	return nil
+}
+
+// SubSummary is one subscription row of ListSubscriptionsJSON. Traffic and
+// expiry come from the last stored Subscription-Userinfo header; all four
+// are 0 when the airport did not send one.
+type SubSummary struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	URL       string `json:"url"`
+	Enabled   bool   `json:"enabled"`
+	NodeCount int    `json:"nodeCount"`
+	UpdatedAt string `json:"updatedAt"`
+	Upload    int64  `json:"upload"`
+	Download  int64  `json:"download"`
+	Total     int64  `json:"total"`
+	Expire    int64  `json:"expire"`
+}
+
+// ListSubscriptionsJSON returns the subscriptions of one profile as a JSON
+// array of SubSummary. Unknown profile IDs are errors; a profile without
+// bundle data yields "[]".
+func (c *Core) ListSubscriptionsJSON(profileID string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prof, ok := c.st.GetProfile(profileID)
+	if !ok {
+		return "", fmt.Errorf("jboxmobile: profile %q not found", profileID)
+	}
+	if prof.Bundle == nil {
+		return "[]", nil
+	}
+	// Live node counts win over the persisted NodeCount when the bundle
+	// actually carries the nodes (manual deletions / merge results).
+	liveCount := make(map[string]int, len(prof.Bundle.Nodes))
+	for _, n := range prof.Bundle.Nodes {
+		if n.SubID != "" {
+			liveCount[n.SubID]++
+		}
+	}
+	out := make([]SubSummary, 0, len(prof.Bundle.Subscriptions))
+	for _, s := range prof.Bundle.Subscriptions {
+		row := SubSummary{
+			ID:        s.ID,
+			Name:      s.Name,
+			URL:       s.URL,
+			Enabled:   s.Enabled,
+			NodeCount: s.NodeCount,
+			UpdatedAt: s.UpdatedAt,
+		}
+		if cnt, ok := liveCount[s.ID]; ok {
+			row.NodeCount = cnt
+		}
+		if info, has := syncclient.SubscriptionUsage(s); has {
+			row.Upload = info.Upload
+			row.Download = info.Download
+			row.Total = info.Total
+			row.Expire = info.Expire
+		}
+		out = append(out, row)
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// ToggleSubscription enables or disables one subscription inside a profile
+// and persists the change. The flag gates client-side refreshes
+// (RefreshLocalSubscriptions only pulls enabled subscriptions with a URL).
+func (c *Core) ToggleSubscription(profileID, subID string, enabled bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prof, ok := c.st.GetProfile(profileID)
+	if !ok {
+		return fmt.Errorf("jboxmobile: profile %q not found", profileID)
+	}
+	if prof.Bundle == nil {
+		return errors.New("jboxmobile: profile carries no subscription data")
+	}
+	id := strings.TrimSpace(subID)
+	found := false
+	for i := range prof.Bundle.Subscriptions {
+		if prof.Bundle.Subscriptions[i].ID == id {
+			prof.Bundle.Subscriptions[i].Enabled = enabled
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("jboxmobile: subscription %q not found in profile %q", id, profileID)
+	}
+	if err := c.st.UpsertProfile(prof); err != nil {
+		return err
+	}
+	c.clearKernelCaches()
 	return nil
 }
 
@@ -436,7 +653,7 @@ func (c *Core) BuildRuntimeConfigWithOptions(kernel, workDir, optionsJSON string
 		directDNS = "223.5.5.5"
 	}
 
-	filename, content, err := configgen.BuildClientConfig(prof.Bundle, configgen.BuildOptions{
+	buildRes, err := configgen.BuildClientConfigWithReport(prof.Bundle, configgen.BuildOptions{
 		Kernel:           k,
 		ProxyMode:        configgen.ModeSysProxy,
 		MixedPort:        prefs.MixedPort,
@@ -446,9 +663,17 @@ func (c *Core) BuildRuntimeConfigWithOptions(kernel, workDir, optionsJSON string
 		ProxyDNS:         prefs.ProxyDNS,
 		FakeIP:           prefs.FakeIP,
 		RulesetDir:       c.rulesetDir,
+		// Client-mode hardening: never bind 0.0.0.0 (open proxy on public Wi-Fi).
+		AllowLAN: false,
 	})
 	if err != nil {
 		return "", err
+	}
+	filename := clientConfigFilename(k)
+	content := string(buildRes.Data)
+	skipped := make([]SkippedNode, 0, len(buildRes.SkippedNodes))
+	for _, s := range buildRes.SkippedNodes {
+		skipped = append(skipped, SkippedNode{Tag: s.Tag, Reason: s.Reason, Detail: s.Detail})
 	}
 
 	if k == configgen.KernelSingBox {
@@ -470,6 +695,7 @@ func (c *Core) BuildRuntimeConfigWithOptions(kernel, workDir, optionsJSON string
 		ControllerSecret: secret,
 		ProfileID:        prof.ID,
 		ProfileName:      prof.Name,
+		SkippedNodes:     skipped,
 	}
 	b, err := json.Marshal(res)
 	if err != nil {
@@ -744,4 +970,12 @@ func randomHex(n int) string {
 		return "jbox-android"
 	}
 	return hex.EncodeToString(b)
+}
+
+// clientConfigFilename returns the conventional config file name for a kernel.
+func clientConfigFilename(kernel string) string {
+	if kernel == configgen.KernelMihomo {
+		return "mihomo.yaml"
+	}
+	return "sing-box.json"
 }

@@ -13,13 +13,17 @@ import io.jbox.client.core.ClashApiClient
 import io.jbox.client.core.ClientPrefs
 import io.jbox.client.core.CustomRule
 import io.jbox.client.core.JBoxCoreBridge
+import io.jbox.client.core.LocalRefreshResult
 import io.jbox.client.core.ProfileSummary
 import io.jbox.client.core.ProxyGroupInfo
 import io.jbox.client.core.RouteDiagnostics
 import io.jbox.client.core.RouteTraceResult
+import io.jbox.client.core.SubscriptionInfo
+import io.jbox.client.core.SubscriptionRefreshScheduler
 import io.jbox.client.core.TrafficSnapshot
 import io.jbox.client.core.UpdateChecker
 import io.jbox.client.core.UpdateInfo
+import io.jbox.client.ui.theme.JBoxStrings
 import io.jbox.client.vpn.JBoxVpnService
 import io.jbox.client.vpn.KernelProcessManager
 import io.jbox.client.vpn.VpnRuntimeState
@@ -41,12 +45,21 @@ data class InstalledAppItem(
     val isSystem: Boolean
 )
 
+/** One point of a node's in-memory speed-test history (oldest first, max 5 kept per node). */
+data class DelayHistoryEntry(
+    val timestamp: Long,
+    val delayMs: Int
+)
+
 data class MainUiState(
     val profiles: List<ProfileSummary> = emptyList(),
     val prefs: ClientPrefs = ClientPrefs(),
     val settings: AndroidSettings = AndroidSettings(),
     val groups: List<ProxyGroupInfo> = emptyList(),
+    /** Node name → last ≤5 speed-test samples (process lifetime only). */
+    val delayHistory: Map<String, List<DelayHistoryEntry>> = emptyMap(),
     val connections: List<ActiveConnectionInfo> = emptyList(),
+    val subscriptions: List<SubscriptionInfo> = emptyList(),
     val traffic: TrafficSnapshot = TrafficSnapshot(),
     val ruleRoute: RouteTraceResult = RouteTraceResult(),
     val realRoute: RouteTraceResult = RouteTraceResult(),
@@ -64,6 +77,12 @@ data class MainUiState(
 class JBoxViewModel(application: Application) : AndroidViewModel(application) {
     private val app get() = getApplication<Application>()
 
+    /** UI language for user-facing text produced outside composition (toasts, route diagnostics). */
+    private val strings: JBoxStrings get() = JBoxStrings.of(_ui.value.settings.language)
+
+    /** Last target probed on the Route tab; re-evaluated when the UI language changes. */
+    private var lastRouteTarget: String = ""
+
     private val _ui = MutableStateFlow(MainUiState(settings = AndroidSettingsStore.load(application)))
     val ui: StateFlow<MainUiState> = _ui.asStateFlow()
 
@@ -74,6 +93,33 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
     private var toastJob: Job? = null
     private var prevUp = 0L
     private var prevDown = 0L
+
+    /** Per-node in-memory speed-test history, newest last, max 5 samples per node. */
+    private var delayHistory: Map<String, List<DelayHistoryEntry>> = emptyMap()
+
+    /** Clash API client bound to the live controller + the user's speed-test settings. */
+    private fun clashClient(addr: String, secret: String): ClashApiClient {
+        val st = _ui.value.settings
+        return ClashApiClient(
+            controllerAddr = addr,
+            secret = secret,
+            testUrl = st.speedtestUrl,
+            testTimeoutMs = st.speedtestTimeoutMs
+        )
+    }
+
+    /** Append successful samples (delay > 0) to the per-node ring buffer and publish it. */
+    private fun recordDelayHistory(entries: Map<String, Int>) {
+        val valid = entries.filterValues { it > 0 }
+        if (valid.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val next = delayHistory.toMutableMap()
+        for ((node, delay) in valid) {
+            next[node] = (next[node].orEmpty() + DelayHistoryEntry(now, delay)).takeLast(MAX_HISTORY_PER_NODE)
+        }
+        delayHistory = next
+        _ui.value = _ui.value.copy(delayHistory = next)
+    }
 
     init {
         refreshCoreState()
@@ -100,8 +146,10 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
                 val prefs = JBoxCoreBridge.getPrefs(app)
                 val settings = AndroidSettingsStore.load(app)
                 _ui.value = _ui.value.copy(profiles = profiles, prefs = prefs, settings = settings)
+            }.onSuccess {
+                loadSubscriptions()
             }.onFailure {
-                showToast("初始化失败: ${it.message}")
+                showToast(strings.toastInitFailed(it.message.orEmpty()))
             }
         }
     }
@@ -113,6 +161,11 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
             delay(2600)
             _ui.value = _ui.value.copy(toastMessage = null)
         }
+    }
+
+    /** Reloads persisted settings, e.g. the bookkeeping written by the background refresh job. */
+    fun refreshSettings() {
+        _ui.value = _ui.value.copy(settings = AndroidSettingsStore.load(app))
     }
 
     fun setPendingPairLink(link: String?) {
@@ -127,10 +180,31 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
         silentWhenConnected: Boolean,
         transform: (AndroidSettings) -> AndroidSettings
     ) {
-        val prev = _ui.value.settings
-        val next = transform(prev)
+        // The background refresh job writes lastAutoRefreshAt / lastAutoRefreshResult while the UI is
+        // closed. Start from the copy on disk so those two fields are never clobbered by a stale one.
+        val onDisk = AndroidSettingsStore.load(app)
+        val prev = _ui.value.settings.copy(
+            lastAutoRefreshAt = onDisk.lastAutoRefreshAt,
+            lastAutoRefreshResult = onDisk.lastAutoRefreshResult
+        )
+        val next = AndroidSettings.sanitizeSpeedtest(transform(prev))
         AndroidSettingsStore.save(app, next)
         _ui.value = _ui.value.copy(settings = next)
+
+        if (prev.autoRefreshHours != next.autoRefreshHours) {
+            SubscriptionRefreshScheduler.apply(app, next.autoRefreshHours)
+            showToast(
+                if (next.autoRefreshHours > 0) {
+                    strings.toastAutoRefreshOn(strings.autoRefreshLabel(next.autoRefreshHours))
+                } else {
+                    strings.toastAutoRefreshOff
+                }
+            )
+        }
+        if (prev.language != next.language && lastRouteTarget.isNotBlank()) {
+            // Route results carry localized text: recompute them in the new language.
+            runRouteQuery(lastRouteTarget)
+        }
 
         if (!silentWhenConnected && vpnState.value.status == VpnStatus.CONNECTED) {
             val vpnChanged = prev.ipv6Enabled != next.ipv6Enabled ||
@@ -140,9 +214,10 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
                 prev.perAppMode != next.perAppMode ||
                 prev.selectedApps != next.selectedApps ||
                 prev.wifiPauseEnabled != next.wifiPauseEnabled ||
-                prev.pauseWifiSsids != next.pauseWifiSsids
+                prev.pauseWifiSsids != next.pauseWifiSsids ||
+                prev.customRules != next.customRules
             if (vpnChanged) {
-                showToast("设置已保存，重新连接后生效")
+                showToast(strings.toastSavedReconnect)
             }
         }
     }
@@ -158,15 +233,15 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
             isDefault = false
         )
         applySettings(silentWhenConnected = true) { it.copy(customRules = listOf(rule) + it.customRules) }
-        showToast("已添加规则（重连后生效）")
+        showToast(strings.toastRuleAdded)
     }
 
     fun deleteCustomRule(id: String) {
         updateSettings { it.copy(customRules = it.customRules.filterNot { r -> r.id == id }) }
     }
 
-    fun loadInstalledApps() {
-        if (_ui.value.installedApps.isNotEmpty()) return
+    fun loadInstalledApps(force: Boolean = false) {
+        if (!force && _ui.value.installedApps.isNotEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             val pm = app.packageManager
             val list = pm.getInstalledApplications(0)
@@ -188,13 +263,20 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
             runCatching {
                 val updated = JBoxCoreBridge.updatePrefs(app, mapOf("kernel" to kernel))
                 _ui.value = _ui.value.copy(prefs = updated)
-                if (vpnState.value.status == VpnStatus.CONNECTED) {
-                    JBoxVpnService.switchKernel(app, kernel)
-                    showToast("正在切换到 $kernel 内核...")
-                } else {
-                    showToast("已切换内核为 $kernel")
+                when (vpnState.value.status) {
+                    VpnStatus.CONNECTED -> {
+                        JBoxVpnService.switchKernel(app, kernel)
+                        showToast(strings.toastKernelSwitching(kernel))
+                    }
+                    VpnStatus.PAUSED -> {
+                        // Sync the service's resume target without tearing down the parked TUN:
+                        // on leaving the trusted Wi-Fi it resumes on the newly selected kernel.
+                        JBoxVpnService.switchKernel(app, kernel)
+                        showToast(strings.toastKernelSwitchedPaused(kernel))
+                    }
+                    else -> showToast(strings.toastKernelSwitched(kernel))
                 }
-            }.onFailure { showToast("切换内核失败: ${it.message}") }
+            }.onFailure { showToast(strings.toastKernelSwitchFailed(it.message.orEmpty())) }
         }
     }
 
@@ -206,11 +288,11 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
             }.onSuccess { prof ->
                 refreshCoreState()
                 _ui.value = _ui.value.copy(busy = false, pendingPairLink = null)
-                showToast("已配对「${prof.name}」（${prof.nodeCount} 个节点）")
+                showToast(strings.toastPaired(prof.name, prof.nodeCount))
                 onSuccess()
             }.onFailure {
                 _ui.value = _ui.value.copy(busy = false)
-                showToast("配对失败: ${it.message}")
+                showToast(strings.toastPairFailed(it.message.orEmpty()))
             }
         }
     }
@@ -222,12 +304,12 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
                 JBoxCoreBridge.importOfflineBackup(app, rawJson, name)
             }.onSuccess { prof ->
                 refreshCoreState()
-                _ui.value = _ui.value.copy(busy = false)
-                showToast("已导入「${prof.name}」（${prof.nodeCount} 个节点）")
+                _ui.value = _ui.value.copy(busy = false, pendingPairLink = null)
+                showToast(strings.toastImported(prof.name, prof.nodeCount))
                 onSuccess()
             }.onFailure {
                 _ui.value = _ui.value.copy(busy = false)
-                showToast("导入失败: ${it.message}")
+                showToast(strings.toastImportFailed(it.message.orEmpty()))
             }
         }
     }
@@ -238,17 +320,127 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
             runCatching {
                 val raw = withContext(Dispatchers.IO) {
                     app.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                        ?: error("无法读取所选文件")
+                        ?: error(strings.errReadFile)
                 }
                 JBoxCoreBridge.importOfflineBackup(app, raw, "")
             }.onSuccess { prof ->
                 refreshCoreState()
-                _ui.value = _ui.value.copy(busy = false)
-                showToast("已导入「${prof.name}」（${prof.nodeCount} 个节点）")
+                _ui.value = _ui.value.copy(busy = false, pendingPairLink = null)
+                showToast(strings.toastImported(prof.name, prof.nodeCount))
                 onSuccess()
             }.onFailure {
                 _ui.value = _ui.value.copy(busy = false)
-                showToast("导入失败: ${it.message}")
+                showToast(strings.toastImportFailed(it.message.orEmpty()))
+            }
+        }
+    }
+
+    /** Loopback mixed port of the running kernel, usable as a local proxy for fetches. */
+    private fun localProxyUrl(): String {
+        val port = JBoxVpnService.activeMixedPort
+        return if (port > 0) "http://127.0.0.1:$port" else ""
+    }
+
+    /**
+     * Imports an airport subscription URL as a standalone profile. While the VPN is running the
+     * fetch first goes through the kernel's local mixed port (blocked subs still resolve); on
+     * failure it falls back to a direct connection automatically.
+     */
+    fun importSubscriptionUrl(name: String, url: String, onSuccess: () -> Unit = {}) {
+        val u = url.trim()
+        if (u.isEmpty()) {
+            showToast(strings.toastSubUrlEmpty)
+            return
+        }
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(busy = true)
+            runCatching {
+                val proxy = localProxyUrl()
+                if (proxy.isEmpty()) {
+                    JBoxCoreBridge.importSubscriptionUrl(app, name, u)
+                } else {
+                    runCatching {
+                        JBoxCoreBridge.importSubscriptionUrl(app, name, u, proxy)
+                    }.getOrElse { JBoxCoreBridge.importSubscriptionUrl(app, name, u) }
+                }
+            }.onSuccess { prof ->
+                refreshCoreState()
+                _ui.value = _ui.value.copy(busy = false, pendingPairLink = null)
+                showToast(strings.toastImported(prof.name, prof.nodeCount))
+                onSuccess()
+            }.onFailure {
+                _ui.value = _ui.value.copy(busy = false, pendingPairLink = null)
+                showToast(strings.toastImportFailed(it.message.orEmpty()))
+            }
+        }
+    }
+
+    /** Imports pasted node content (share links / Base64 / Clash YAML) as a standalone profile. */
+    fun importRawNodes(name: String, raw: String, onSuccess: () -> Unit = {}) {
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(busy = true)
+            runCatching {
+                JBoxCoreBridge.importRawNodes(app, name, raw)
+            }.onSuccess { prof ->
+                refreshCoreState()
+                _ui.value = _ui.value.copy(busy = false, pendingPairLink = null)
+                showToast(strings.toastImported(prof.name, prof.nodeCount))
+                onSuccess()
+            }.onFailure {
+                _ui.value = _ui.value.copy(busy = false, pendingPairLink = null)
+                showToast(strings.toastImportFailed(it.message.orEmpty()))
+            }
+        }
+    }
+
+    /** Reloads the active profile's subscription list (subscription management card). */
+    fun loadSubscriptions() {
+        viewModelScope.launch {
+            val pid = _ui.value.prefs.activeProfileId
+            val list = if (pid.isEmpty()) {
+                emptyList()
+            } else {
+                runCatching { JBoxCoreBridge.listSubscriptions(app, pid) }.getOrDefault(emptyList())
+            }
+            _ui.value = _ui.value.copy(subscriptions = list)
+        }
+    }
+
+    /** Enables / disables one subscription, then reloads the list. */
+    fun toggleSubscription(subId: String, enabled: Boolean) {
+        val pid = _ui.value.prefs.activeProfileId
+        if (pid.isEmpty()) return
+        viewModelScope.launch {
+            runCatching { JBoxCoreBridge.toggleSubscription(app, pid, subId, enabled) }
+                .onSuccess { loadSubscriptions() }
+                .onFailure { showToast(strings.toastSaveFailed(it.message.orEmpty())) }
+        }
+    }
+
+    /**
+     * Locally refreshes a subscription (`subId` "" = all enabled ones with a URL). While the
+     * VPN runs, fetches go through the kernel's local proxy. On success with changed nodes the
+     * running kernel is rebuilt + hot-restarted (TUN kept, no disconnect).
+     */
+    fun refreshLocalSubscriptions(subId: String = "") {
+        val pid = _ui.value.prefs.activeProfileId
+        if (pid.isEmpty()) return
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(busy = true)
+            runCatching {
+                JBoxCoreBridge.refreshLocalSubscriptions(app, pid, subId, localProxyUrl())
+            }.onSuccess { rep ->
+                refreshCoreState()
+                _ui.value = _ui.value.copy(busy = false)
+                if (rep.refreshedNodes > 0 && vpnState.value.status == VpnStatus.CONNECTED) {
+                    JBoxVpnService.switchKernel(app, _ui.value.prefs.kernel)
+                    showToast(strings.toastSubApplied)
+                } else {
+                    showToast(strings.subRefreshOk(rep.updatedSubs, rep.totalNodes))
+                }
+            }.onFailure {
+                _ui.value = _ui.value.copy(busy = false)
+                showToast(strings.toastSubRefreshFailed(it.message.orEmpty()))
             }
         }
     }
@@ -261,11 +453,11 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
             }.onSuccess { prof ->
                 refreshCoreState()
                 _ui.value = _ui.value.copy(busy = false)
-                showToast("同步成功：${prof.nodeCount} 个节点")
+                showToast(strings.toastSynced(prof.nodeCount))
             }.onFailure {
                 refreshCoreState()
                 _ui.value = _ui.value.copy(busy = false)
-                showToast("同步失败: ${it.message}")
+                showToast(strings.toastSyncFailed(it.message.orEmpty()))
             }
         }
     }
@@ -278,7 +470,7 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
                 if (vpnState.value.status == VpnStatus.CONNECTED) {
                     JBoxVpnService.switchKernel(app, _ui.value.prefs.kernel)
                 }
-            }.onFailure { showToast("切换配置失败: ${it.message}") }
+            }.onFailure { showToast(strings.toastSelectProfileFailed(it.message.orEmpty())) }
         }
     }
 
@@ -287,8 +479,8 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
             runCatching {
                 JBoxCoreBridge.deleteProfile(app, profileId)
                 refreshCoreState()
-                showToast("已删除配置")
-            }.onFailure { showToast("删除失败: ${it.message}") }
+                showToast(strings.toastProfileDeleted)
+            }.onFailure { showToast(strings.toastDeleteFailed(it.message.orEmpty())) }
         }
     }
 
@@ -300,8 +492,8 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
                     mapOf("directDns" to directDns.trim(), "proxyDns" to proxyDns.trim())
                 )
                 _ui.value = _ui.value.copy(prefs = updated)
-                showToast("DNS 设置已保存（重连后生效）")
-            }.onFailure { showToast("保存失败: ${it.message}") }
+                showToast(strings.toastDnsSaved)
+            }.onFailure { showToast(strings.toastSaveFailed(it.message.orEmpty())) }
         }
     }
 
@@ -311,10 +503,12 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
 
     fun runRouteQuery(domain: String) {
         if (domain.isBlank()) return
-        val ruleRes = RouteDiagnostics.evaluateRuleRoute(domain, _ui.value.settings, _ui.value.prefs)
+        val s = strings
+        lastRouteTarget = domain
+        val ruleRes = RouteDiagnostics.evaluateRuleRoute(domain, _ui.value.settings, _ui.value.prefs, s)
         _ui.value = _ui.value.copy(
             ruleRoute = ruleRes,
-            realRoute = RouteTraceResult(statusBadge = "探测中...", step5Outbound = "正在发起真实访问...")
+            realRoute = RouteTraceResult(statusBadge = s.badgeProbing, step5Outbound = s.stepProbing)
         )
         viewModelScope.launch {
             val st = vpnState.value
@@ -324,7 +518,8 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
                 mixedPort = st.mixedPort,
                 controllerAddr = st.controllerAddr,
                 controllerSecret = st.controllerSecret,
-                connected = st.status == VpnStatus.CONNECTED
+                connected = st.status == VpnStatus.CONNECTED,
+                strings = s
             )
             _ui.value = _ui.value.copy(realRoute = realRes)
         }
@@ -332,8 +527,12 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
 
     fun checkForUpdates() {
         viewModelScope.launch {
-            showToast("正在检查更新...")
-            val info = UpdateChecker.checkLatestAndroidRelease(BuildConfig.VERSION_NAME)
+            showToast(strings.toastCheckingUpdate)
+            val info = UpdateChecker.checkLatestAndroidRelease(
+                BuildConfig.VERSION_NAME,
+                JBoxVpnService.activeMixedPort,
+                language = _ui.value.settings.language
+            )
             if (info.hasUpdate) {
                 _ui.value = _ui.value.copy(availableUpdate = info, updateDownloading = false, updateProgress = 0)
             } else {
@@ -350,14 +549,14 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
     fun downloadAndInstallUpdate() {
         val info = _ui.value.availableUpdate ?: return
         if (info.apkUrl.isBlank()) {
-            showToast("该版本尚未上传 APK，请点击「浏览器打开」查看")
+            showToast(strings.toastNoApk)
             return
         }
         if (_ui.value.updateDownloading) return
         viewModelScope.launch {
             _ui.value = _ui.value.copy(updateDownloading = true, updateProgress = 0)
             runCatching {
-                UpdateChecker.downloadApk(app, info.apkUrl, info.apkName) { pct ->
+                UpdateChecker.downloadApk(app, info.apkUrl, info.apkName, JBoxVpnService.activeMixedPort) { pct ->
                     _ui.value = _ui.value.copy(updateProgress = pct)
                 }
             }.onSuccess { apkFile ->
@@ -366,11 +565,11 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
                 if (started) {
                     _ui.value = _ui.value.copy(availableUpdate = null)
                 } else {
-                    showToast("请先开启「允许安装未知应用」，返回后再次点击「立即下载安装」")
+                    showToast(strings.toastInstallPerm)
                 }
             }.onFailure { err ->
                 _ui.value = _ui.value.copy(updateDownloading = false, updateProgress = 0)
-                showToast("下载失败: ${err.message?.take(48)}（可点「浏览器打开」下载）")
+                showToast(strings.toastDownloadFailed(err.message?.take(48).orEmpty()))
             }
         }
     }
@@ -382,7 +581,7 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
         if (vpnState.value.status != VpnStatus.CONNECTED) return
         viewModelScope.launch {
             runCatching {
-                ClashApiClient(addr, secret).fetchProxyGroups()
+                clashClient(addr, secret).fetchProxyGroups()
             }.onSuccess { groups ->
                 _ui.value = _ui.value.copy(groups = groups)
             }
@@ -394,9 +593,20 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
         if (st.status != VpnStatus.CONNECTED) return
         viewModelScope.launch {
             runCatching {
-                ClashApiClient(st.controllerAddr, st.controllerSecret).selectProxy(groupName, nodeName)
+                clashClient(st.controllerAddr, st.controllerSecret).selectProxy(groupName, nodeName)
                 refreshProxies(st.controllerAddr, st.controllerSecret)
-            }.onFailure { showToast(it.message ?: "切换节点失败") }
+            }.onFailure { showToast(it.message ?: strings.toastNodeSwitchFailed) }
+        }
+    }
+
+    /** Closes every active connection on the running kernel (DELETE /connections). */
+    fun closeAllConnections() {
+        val st = vpnState.value
+        if (st.status != VpnStatus.CONNECTED) return
+        viewModelScope.launch {
+            runCatching { clashClient(st.controllerAddr, st.controllerSecret).closeAllConnections() }
+                .onSuccess { showToast(strings.toastConnectionsClosed) }
+                .onFailure { showToast(it.message ?: strings.toastConnectionsClosed) }
         }
     }
 
@@ -405,10 +615,13 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
         if (st.status != VpnStatus.CONNECTED) return
         viewModelScope.launch {
             _ui.value = _ui.value.copy(testingGroup = groupName)
+            var samples: Map<String, Int> = emptyMap()
             runCatching {
-                val client = ClashApiClient(st.controllerAddr, st.controllerSecret)
+                val client = clashClient(st.controllerAddr, st.controllerSecret)
                 val tested = client.testGroupDelay(groupName)
                 val fetched = client.fetchProxyGroups()
+                val groupNodes = fetched.firstOrNull { it.name == groupName }?.all?.toSet().orEmpty()
+                samples = tested.filterKeys { it in groupNodes }
                 fetched.map { g ->
                     if (g.name == groupName) {
                         val merged = g.delays.toMutableMap()
@@ -422,10 +635,15 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }.onSuccess { groups ->
-                _ui.value = _ui.value.copy(groups = groups, testingGroup = null)
+                recordDelayHistory(samples)
+                _ui.value = _ui.value.copy(
+                    groups = groups,
+                    testingGroup = null,
+                    delayHistory = delayHistory
+                )
             }.onFailure {
                 _ui.value = _ui.value.copy(testingGroup = null)
-                showToast("测速失败: ${it.message}")
+                showToast(strings.toastSpeedtestFailed(it.message.orEmpty()))
             }
         }
     }
@@ -435,11 +653,13 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
         if (st.status != VpnStatus.CONNECTED) return
         viewModelScope.launch {
             runCatching {
-                val delayMs = ClashApiClient(st.controllerAddr, st.controllerSecret).testNodeDelay(nodeName)
+                clashClient(st.controllerAddr, st.controllerSecret).testNodeDelay(nodeName)
+            }.onSuccess { delayMs ->
+                recordDelayHistory(mapOf(nodeName to delayMs))
                 val updated = _ui.value.groups.map { g ->
                     if (g.name == groupName) g.copy(delays = g.delays + (nodeName to delayMs)) else g
                 }
-                _ui.value = _ui.value.copy(groups = updated)
+                _ui.value = _ui.value.copy(groups = updated, delayHistory = delayHistory)
             }
         }
     }
@@ -450,7 +670,7 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
         stopPolling()
         prevUp = 0L
         prevDown = 0L
-        val client = ClashApiClient(addr, secret)
+        val client = clashClient(addr, secret)
         pollJob = viewModelScope.launch {
             while (isActive) {
                 runCatching {
@@ -472,5 +692,10 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
     private fun stopPolling() {
         pollJob?.cancel()
         pollJob = null
+    }
+
+    private companion object {
+        /** How many speed-test samples to keep per node. */
+        const val MAX_HISTORY_PER_NODE = 5
     }
 }

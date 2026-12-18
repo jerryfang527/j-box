@@ -64,6 +64,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import io.jbox.client.core.SubscriptionRefreshScheduler
 import io.jbox.client.ui.JBoxViewModel
 import io.jbox.client.ui.screens.ConnectionsScreen
 import io.jbox.client.ui.screens.HomeScreen
@@ -73,7 +74,7 @@ import io.jbox.client.ui.theme.JBoxTheme
 import io.jbox.client.ui.theme.LocalJBoxStrings
 import io.jbox.client.ui.theme.TopCapsuleToast
 import io.jbox.client.ui.theme.jboxBackgroundBrush
-import io.jbox.client.ui.theme.jboxStringsFor
+import io.jbox.client.ui.theme.JBoxStrings
 import io.jbox.client.vpn.JBoxVpnService
 import io.jbox.client.vpn.VpnStatus
 
@@ -86,7 +87,7 @@ class MainActivity : ComponentActivity() {
         if (result.resultCode == RESULT_OK) {
             JBoxVpnService.start(this, vm.ui.value.prefs.kernel)
         } else {
-            vm.showToast("未授予 VPN 权限")
+            vm.showToast(JBoxStrings.of(vm.ui.value.settings.language).toastVpnPermissionDenied)
         }
     }
 
@@ -94,17 +95,15 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { /* optional */ }
 
+    /** Guards against re-prompting on every onResume within one Activity session. */
+    private var notificationAsked = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         handleDeepLink(intent)
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
+        requestNotificationPermissionIfNeeded()
+        SubscriptionRefreshScheduler.sync(this)
 
         setContent {
             val ui by vm.ui.collectAsState()
@@ -119,7 +118,7 @@ class MainActivity : ComponentActivity() {
 
             JBoxTheme(themeMode = ui.settings.themeMode) {
                 CompositionLocalProvider(
-                    LocalJBoxStrings provides jboxStringsFor(ui.settings.language)
+                    LocalJBoxStrings provides JBoxStrings.of(ui.settings.language)
                 ) {
                 Box(
                     modifier = Modifier
@@ -154,7 +153,8 @@ class MainActivity : ComponentActivity() {
                             logs = logs,
                             onRunRouteQuery = { q -> vm.runRouteQuery(q) },
                             onToggleProbeMethod = { m -> vm.setProbeMethod(m) },
-                            onClearLogs = { vm.clearLogs() }
+                            onClearLogs = { vm.clearLogs() },
+                            onCloseAll = { vm.closeAllConnections() }
                         )
 
                         else -> SettingsScreen(
@@ -162,12 +162,17 @@ class MainActivity : ComponentActivity() {
                             vpn = vpn,
                             onPairServer = { link, code, cb -> vm.pairServer(link, code, cb) },
                             onImportRaw = { raw, cb -> vm.importBackupRaw(raw, "", cb) },
+                            onImportSubscription = { name, url, cb -> vm.importSubscriptionUrl(name, url, cb) },
+                            onImportNodes = { name, raw, cb -> vm.importRawNodes(name, raw, cb) },
+                            onToggleSubscription = { id, on -> vm.toggleSubscription(id, on) },
+                            onRefreshLocalSub = { subId -> vm.refreshLocalSubscriptions(subId) },
                             onImportUri = { uri, cb -> vm.importBackupUri(uri, cb) },
                             onSelectProfile = { id -> vm.selectProfile(id) },
                             onSyncProfile = { id -> vm.syncProfile(id) },
                             onDeleteProfile = { id -> vm.deleteProfile(id) },
                             onUpdateSettings = { tf -> vm.updateSettings(tf) },
-                            onLoadInstalledApps = { vm.loadInstalledApps() },
+                            onLoadInstalledApps = { vm.loadInstalledApps(force = true) },
+                            onClearPendingPairLink = { vm.setPendingPairLink(null) },
                             onCheckUpdates = { vm.checkForUpdates() },
                             onDownloadUpdate = { vm.downloadAndInstallUpdate() },
                             onDismissUpdate = { vm.dismissUpdateDialog() },
@@ -210,6 +215,28 @@ class MainActivity : ComponentActivity() {
         handleDeepLink(intent)
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Returning from the system settings pages: re-check the notification permission so the
+        // keep-alive guidance card reflects the real state without a restart.
+        requestNotificationPermissionIfNeeded()
+        // Also picks up bookkeeping written by the background subscription refresh job.
+        vm.refreshSettings()
+    }
+
+    /** Android 13+: ask once per Activity session if POST_NOTIFICATIONS is still missing. */
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        if (notificationAsked) return
+        notificationAsked = true
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
     private fun handleDeepLink(intent: Intent?) {
         val data = intent?.data ?: return
         if (data.scheme.equals("jbox", ignoreCase = true)) {
@@ -219,12 +246,12 @@ class MainActivity : ComponentActivity() {
 
     private fun toggleVpn() {
         val status = vm.vpnState.value.status
-        if (status == VpnStatus.CONNECTED || status == VpnStatus.CONNECTING) {
+        if (status == VpnStatus.CONNECTED || status == VpnStatus.CONNECTING || status == VpnStatus.PAUSED) {
             JBoxVpnService.stop(this)
             return
         }
         if (vm.ui.value.profiles.isEmpty()) {
-            vm.showToast("请先在「设置」里添加配置")
+            vm.showToast(JBoxStrings.of(vm.ui.value.settings.language).toastAddConfigFirst)
             return
         }
         val prepareIntent = VpnService.prepare(this)

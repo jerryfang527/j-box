@@ -6,6 +6,8 @@ import android.net.VpnService
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import io.jbox.client.core.AndroidSettingsStore
+import io.jbox.client.ui.theme.JBoxStrings
 import io.jbox.client.MainActivity
 
 /**
@@ -22,7 +24,7 @@ class JBoxTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val status = JBoxVpnService.state.value.status
-        if (status == VpnStatus.CONNECTED || status == VpnStatus.CONNECTING) {
+        if (status == VpnStatus.CONNECTED || status == VpnStatus.CONNECTING || status == VpnStatus.PAUSED) {
             JBoxVpnService.stop(this)
         } else {
             val prep = VpnService.prepare(this)
@@ -52,9 +54,14 @@ class JBoxTileService : TileService() {
         tile.state = when (s.status) {
             VpnStatus.CONNECTED -> Tile.STATE_ACTIVE
             VpnStatus.CONNECTING -> Tile.STATE_ACTIVE
+            VpnStatus.PAUSED -> Tile.STATE_ACTIVE
             else -> Tile.STATE_INACTIVE
         }
-        tile.label = if (s.status == VpnStatus.CONNECTED) "J-Box (${s.kernel})" else "J-Box"
+        tile.label = when (s.status) {
+            VpnStatus.CONNECTED -> "J-Box (${s.kernel})"
+            VpnStatus.PAUSED -> JBoxStrings.of(AndroidSettingsStore.load(this).language).tilePaused
+            else -> "J-Box"
+        }
         tile.updateTile()
     }
 }

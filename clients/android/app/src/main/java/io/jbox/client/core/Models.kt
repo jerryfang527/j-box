@@ -65,3 +65,26 @@ data class TrafficSnapshot(
     val totalUp: Long = 0,
     val totalDown: Long = 0
 )
+
+/** One subscription row of a standalone profile (airport import / pasted nodes). */
+data class SubscriptionInfo(
+    val id: String,
+    val name: String,
+    val url: String,
+    val enabled: Boolean,
+    val nodeCount: Int,
+    val updatedAt: String,
+    val upload: Long = 0L,
+    val download: Long = 0L,
+    val total: Long = 0L,
+    val expire: Long = 0L
+)
+
+/** Outcome of one client-side subscription refresh (mirrors the Go `LocalRefreshReport` JSON). */
+data class LocalRefreshResult(
+    val updatedSubs: Int = 0,
+    val failedSubs: Int = 0,
+    val totalNodes: Int = 0,
+    val refreshedNodes: Int = 0,
+    val errors: Map<String, String> = emptyMap()
+)

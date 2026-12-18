@@ -50,6 +50,7 @@ import io.jbox.client.core.AndroidSettings
 import io.jbox.client.ui.MainUiState
 import io.jbox.client.ui.theme.GlassCard
 import io.jbox.client.ui.theme.JBoxPalette
+import io.jbox.client.ui.theme.LocalJBoxStrings
 import io.jbox.client.ui.theme.PillSegmentedControl
 import io.jbox.client.vpn.VpnRuntimeState
 import io.jbox.client.vpn.VpnStatus
@@ -68,6 +69,7 @@ fun ProxiesScreen(
 ) {
     var subTab by rememberSaveable { mutableIntStateOf(0) } // 0=分流节点, 1=规则, 2=DNS
     var selectedGroupName by rememberSaveable { mutableStateOf("") }
+    val strings = LocalJBoxStrings.current
     val currentGroup = ui.groups.firstOrNull { it.name == selectedGroupName } ?: ui.groups.firstOrNull()
 
     var showAddRuleDialog by remember { mutableStateOf(false) }
@@ -85,7 +87,7 @@ fun ProxiesScreen(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             PillSegmentedControl(
-                items = listOf("分流节点", "规则", "DNS"),
+                items = listOf(strings.proxiesTabNodes, strings.proxiesTabRules, strings.proxiesTabDns),
                 selectedIndex = subTab,
                 onSelect = { subTab = it },
                 compact = true
@@ -123,7 +125,11 @@ fun ProxiesScreen(
                         contentAlignment = Alignment.TopStart
                     ) {
                         Text(
-                            text = if (vpn.status != VpnStatus.CONNECTED) "还没有节点（请先在首页连接）" else "还没有节点",
+                            text = when {
+                                vpn.status == VpnStatus.PAUSED -> strings.proxiesEmptyPaused
+                                vpn.status != VpnStatus.CONNECTED -> strings.proxiesEmptyConnectFirst
+                                else -> strings.proxiesEmpty
+                            },
                             fontSize = 18.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -153,7 +159,7 @@ fun ProxiesScreen(
 
                     if (currentGroup != null) {
                         Text(
-                            text = "${currentGroup.type} · 当前：${currentGroup.now}",
+                            text = strings.proxiesGroupLine(currentGroup.type, currentGroup.now),
                             fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp)
@@ -165,6 +171,7 @@ fun ProxiesScreen(
                             items(currentGroup.all, key = { "${currentGroup.name}:$it" }) { node ->
                                 val isSelected = node == currentGroup.now
                                 val delayMs = currentGroup.delays[node] ?: 0
+                                val hist = ui.delayHistory[node].orEmpty()
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
                                     color = if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
@@ -184,27 +191,39 @@ fun ProxiesScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
-                                        Text(
-                                            text = (if (isSelected) "● " else "") + node,
-                                            fontSize = 14.sp,
-                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = (if (isSelected) "● " else "") + node,
+                                                fontSize = 14.sp,
+                                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (hist.isNotEmpty()) {
+                                                Spacer(Modifier.height(2.dp))
+                                                Text(
+                                                    text = strings.proxiesRecent(hist.size) +
+                                                        hist.joinToString(" → ") { "${it.delayMs}ms" },
+                                                    fontSize = 11.sp,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
                                         Text(
                                             text = when {
-                                                delayMs < 0 -> "超时"
-                                                delayMs == 0 -> "测速"
+                                                delayMs < 0 -> strings.delayTimeout
+                                                delayMs == 0 -> strings.delayTest
                                                 else -> "${delayMs} ms"
                                             },
                                             fontSize = 13.sp,
                                             color = when {
                                                 delayMs < 0 -> JBoxPalette.ErrorRed
                                                 delayMs == 0 -> MaterialTheme.colorScheme.onSurfaceVariant
-                                                delayMs < 200 -> JBoxPalette.Emerald
-                                                delayMs < 500 -> JBoxPalette.WarningOrange
+                                                delayMs < ui.settings.latencyLowMs -> JBoxPalette.Emerald
+                                                delayMs < ui.settings.latencyMedMs -> JBoxPalette.WarningOrange
                                                 else -> JBoxPalette.ErrorRed
                                             },
                                             modifier = Modifier
@@ -239,20 +258,20 @@ fun ProxiesScreen(
                                 modifier = Modifier.padding(vertical = 13.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text("+ 添加规则", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                                Text(strings.addRuleButton, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
                             }
                         }
                     }
                     item {
                         Text(
-                            text = "我的规则存在这台手机上，优先于默认规则生效。",
+                            text = strings.myRulesHint,
                             fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     item {
                         Text(
-                            text = "默认规则 · 中国大陆",
+                            text = strings.defaultRulesTitle,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Medium,
                             color = MaterialTheme.colorScheme.onBackground
@@ -285,7 +304,7 @@ fun ProxiesScreen(
                                         }
                                         Spacer(Modifier.width(10.dp))
                                         Text(
-                                            text = rule.value,
+                                            text = if (rule.isDefault && rule.type == "final") strings.ruleFinalTraffic else rule.value,
                                             fontSize = 15.sp,
                                             color = MaterialTheme.colorScheme.onSurface,
                                             maxLines = 1,
@@ -295,9 +314,9 @@ fun ProxiesScreen(
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Text(
                                             text = when (rule.action) {
-                                                "direct" -> "直连"
-                                                "reject" -> "拦截"
-                                                else -> "代理"
+                                                "direct" -> strings.actionDirect
+                                                "reject" -> strings.actionReject
+                                                else -> strings.actionProxy
                                             },
                                             fontSize = 14.sp,
                                             fontWeight = FontWeight.Medium,
@@ -336,7 +355,7 @@ fun ProxiesScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        text = "DNS 策略 · 中国大陆",
+                        text = strings.dnsPolicyTitle,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.onBackground
@@ -349,21 +368,21 @@ fun ProxiesScreen(
                             verticalAlignment = Alignment.Top
                         ) {
                             Text(
-                                text = "直连 DNS",
+                                text = strings.dnsDirectLabel,
                                 fontSize = 15.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.width(86.dp)
                             )
                             Column {
                                 Text(
-                                    text = ui.prefs.directDns.ifBlank { "系统 DNS (223.5.5.5)" },
+                                    text = ui.prefs.directDns.ifBlank { strings.dnsDirectDefault },
                                     fontSize = 16.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Spacer(Modifier.height(4.dp))
                                 Text(
-                                    text = "手机当前直连解析 DNS（点击编辑）",
+                                    text = strings.dnsDirectHint,
                                     fontSize = 13.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -380,13 +399,13 @@ fun ProxiesScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "代理 DNS",
+                                text = strings.dnsProxyLabel,
                                 fontSize = 15.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.width(86.dp)
                             )
                             Text(
-                                text = ui.prefs.proxyDns.ifBlank { "TCP 1.1.1.1:53" },
+                                text = ui.prefs.proxyDns.ifBlank { strings.dnsProxyDefault },
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.onSurface
@@ -400,14 +419,23 @@ fun ProxiesScreen(
 
     if (showAddRuleDialog) {
         var typeIdx by remember { mutableIntStateOf(0) }
-        val types = listOf("domainSuffix" to "域名后缀", "domain" to "完整域名", "domainKeyword" to "关键词", "ipCidr" to "IP 段")
+        val types = listOf(
+            "domainSuffix" to strings.ruleTypeDomainSuffix,
+            "domain" to strings.ruleTypeDomain,
+            "domainKeyword" to strings.ruleTypeKeyword,
+            "ipCidr" to strings.ruleTypeIpCidr
+        )
         var actionIdx by remember { mutableIntStateOf(0) }
-        val actions = listOf("proxy" to "代理", "direct" to "直连", "reject" to "拦截")
+        val actions = listOf(
+            "proxy" to strings.actionProxy,
+            "direct" to strings.actionDirect,
+            "reject" to strings.actionReject
+        )
         var value by remember { mutableStateOf("") }
 
         AlertDialog(
             onDismissRequest = { showAddRuleDialog = false },
-            title = { Text("添加本机规则") },
+            title = { Text(strings.addRuleDialogTitle) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     PillSegmentedControl(
@@ -418,7 +446,7 @@ fun ProxiesScreen(
                     OutlinedTextField(
                         value = value,
                         onValueChange = { value = it },
-                        label = { Text("匹配值（例如 example.com）") },
+                        label = { Text(strings.ruleValueLabel) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -436,10 +464,10 @@ fun ProxiesScreen(
                         onAddRule(types[typeIdx].first, value, actions[actionIdx].first)
                         showAddRuleDialog = false
                     }
-                ) { Text("添加") }
+                ) { Text(strings.add) }
             },
             dismissButton = {
-                TextButton(onClick = { showAddRuleDialog = false }) { Text("取消") }
+                TextButton(onClick = { showAddRuleDialog = false }) { Text(strings.cancel) }
             }
         )
     }
@@ -449,20 +477,20 @@ fun ProxiesScreen(
         var pDns by remember { mutableStateOf(ui.prefs.proxyDns) }
         AlertDialog(
             onDismissRequest = { showDnsDialog = false },
-            title = { Text("编辑 DNS 策略") },
+            title = { Text(strings.editDnsDialogTitle) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = dDns,
                         onValueChange = { dDns = it },
-                        label = { Text("直连 DNS（留空默认 223.5.5.5）") },
+                        label = { Text(strings.dnsDirectFieldLabel) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
                         value = pDns,
                         onValueChange = { pDns = it },
-                        label = { Text("代理 DNS（例如 tcp://1.1.1.1:53）") },
+                        label = { Text(strings.dnsProxyFieldLabel) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -472,10 +500,10 @@ fun ProxiesScreen(
                 Button(onClick = {
                     onSaveDns(dDns, pDns)
                     showDnsDialog = false
-                }) { Text("保存") }
+                }) { Text(strings.save) }
             },
             dismissButton = {
-                TextButton(onClick = { showDnsDialog = false }) { Text("取消") }
+                TextButton(onClick = { showDnsDialog = false }) { Text(strings.cancel) }
             }
         )
     }
