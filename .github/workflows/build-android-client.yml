@@ -1,17 +1,16 @@
 name: Build J-Box Android Client
 
 on:
+  # Android builds are triggered manually via workflow_dispatch (not on tag push)
+  # to avoid clobbering locally signed Release APKs with an ephemeral runner debug
+  # keystore and to prevent Windows (client-v*) or router (v*) tags from triggering
+  # unwanted Android builds.
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. android-v0.1.0)"
+        description: "Release version tag (e.g. android-v0.3.0)"
         required: false
-        default: "android-v0.2.7"
-  push:
-    tags:
-      - "android-v*"
-      - "client-v*"
-      - "v*"
+        default: "android-v0.3.0"
 
 permissions:
   contents: write
