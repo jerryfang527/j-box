@@ -396,6 +396,33 @@ const zhCN: Dict = {
 
   'dns.googleCnRewrite': 'Google CN DNS 改写',
   'dns.googleCnRewriteDesc': '将 google.cn / googleapis.cn 等域名本地改写解析并走主代理出口',
+
+  // --- unlock badges & platform filter (ProxiesView) ---
+  'proxies.unlockFilter': '解锁筛选',
+  'proxies.unlockFilterAll': '全部',
+  'proxies.unlockStatus.unlocked': '已解锁',
+  'proxies.unlockStatus.restricted': '受限',
+  'proxies.unlockStatus.blocked': '未解锁',
+  'proxies.unlockStatus.failed': '检测失败',
+  'proxies.unlockStatus.untested': '未检测',
+
+  // --- chain proxy (SettingsView) ---
+  'settings.chainProxy': '链式代理',
+  'settings.chainProxyDesc': '前置跳板 → 落地节点：流量先经前置节点中转，再落地到目标节点',
+  'settings.chainProxyName': '名称（可选）',
+  'settings.chainProxyNamePlaceholder': '例如 香港 → 美国',
+  'settings.chainProxyFront': '前置节点 (frontTag)',
+  'settings.chainProxyFrontPlaceholder': '选择或输入前置节点标签',
+  'settings.chainProxyLanding': '落地节点 (landingTag)',
+  'settings.chainProxyLandingPlaceholder': '选择或输入落地节点标签',
+  'settings.chainProxyAdd': '添加链式代理',
+  'settings.chainProxyEmpty': '尚未配置链式代理',
+  'settings.chainProxyDelete': '删除链式代理',
+  'settings.chainProxyEnabled': '启用',
+  'settings.chainProxySaved': '链式代理已保存',
+  'settings.chainProxyFailed': '保存链式代理失败',
+  'settings.chainProxyReconnectHint': '已连接：修改需重连后生效',
+  'settings.chainProxyInvalid': '请填写前置节点与落地节点，且两者不能相同',
 }
 
 // ---------------------------------------------------------------------------
@@ -740,6 +767,33 @@ const zhTW: Dict = {
 
   'dns.googleCnRewrite': 'Google CN DNS 改寫',
   'dns.googleCnRewriteDesc': '將 google.cn / googleapis.cn 等網域本機改寫解析並走主代理出口',
+
+  // --- unlock badges & platform filter (ProxiesView) ---
+  'proxies.unlockFilter': '解鎖篩選',
+  'proxies.unlockFilterAll': '全部',
+  'proxies.unlockStatus.unlocked': '已解鎖',
+  'proxies.unlockStatus.restricted': '受限',
+  'proxies.unlockStatus.blocked': '未解鎖',
+  'proxies.unlockStatus.failed': '檢測失敗',
+  'proxies.unlockStatus.untested': '未檢測',
+
+  // --- chain proxy (SettingsView) ---
+  'settings.chainProxy': '鏈式代理',
+  'settings.chainProxyDesc': '前置跳板 → 落地節點：流量先經前置節點中轉，再落地到目標節點',
+  'settings.chainProxyName': '名稱（選用）',
+  'settings.chainProxyNamePlaceholder': '例如 香港 → 美國',
+  'settings.chainProxyFront': '前置節點 (frontTag)',
+  'settings.chainProxyFrontPlaceholder': '選擇或輸入前置節點標籤',
+  'settings.chainProxyLanding': '落地節點 (landingTag)',
+  'settings.chainProxyLandingPlaceholder': '選擇或輸入落地節點標籤',
+  'settings.chainProxyAdd': '新增鏈式代理',
+  'settings.chainProxyEmpty': '尚未設定鏈式代理',
+  'settings.chainProxyDelete': '刪除鏈式代理',
+  'settings.chainProxyEnabled': '啟用',
+  'settings.chainProxySaved': '鏈式代理已儲存',
+  'settings.chainProxyFailed': '儲存鏈式代理失敗',
+  'settings.chainProxyReconnectHint': '已連線：修改需重連後生效',
+  'settings.chainProxyInvalid': '請填寫前置節點與落地節點，且兩者不能相同',
 }
 
 // ---------------------------------------------------------------------------
@@ -1084,6 +1138,33 @@ const en: Dict = {
 
   'dns.googleCnRewrite': 'Google CN DNS rewrite',
   'dns.googleCnRewriteDesc': 'Rewrite google.cn / googleapis.cn locally and route them through the main proxy',
+
+  // --- unlock badges & platform filter (ProxiesView) ---
+  'proxies.unlockFilter': 'Unlock filter',
+  'proxies.unlockFilterAll': 'All',
+  'proxies.unlockStatus.unlocked': 'Unlocked',
+  'proxies.unlockStatus.restricted': 'Restricted',
+  'proxies.unlockStatus.blocked': 'Blocked',
+  'proxies.unlockStatus.failed': 'Check failed',
+  'proxies.unlockStatus.untested': 'Untested',
+
+  // --- chain proxy (SettingsView) ---
+  'settings.chainProxy': 'Proxy chaining',
+  'settings.chainProxyDesc': 'Front hop → landing node: traffic relays through the front node before landing on the target',
+  'settings.chainProxyName': 'Name (optional)',
+  'settings.chainProxyNamePlaceholder': 'e.g. HK → US',
+  'settings.chainProxyFront': 'Front node (frontTag)',
+  'settings.chainProxyFrontPlaceholder': 'Select or type a front node tag',
+  'settings.chainProxyLanding': 'Landing node (landingTag)',
+  'settings.chainProxyLandingPlaceholder': 'Select or type a landing node tag',
+  'settings.chainProxyAdd': 'Add chain',
+  'settings.chainProxyEmpty': 'No proxy chains configured',
+  'settings.chainProxyDelete': 'Delete chain',
+  'settings.chainProxyEnabled': 'Enabled',
+  'settings.chainProxySaved': 'Proxy chain saved',
+  'settings.chainProxyFailed': 'Failed to save proxy chain',
+  'settings.chainProxyReconnectHint': 'Connected: reconnect to apply changes',
+  'settings.chainProxyInvalid': 'Fill in both front and landing nodes; they must differ',
 }
 
 const messages: Record<Locale, Dict> = {

@@ -76,6 +76,7 @@ export const prefs = ref<Preferences>({
   googleCnRewrite: false,
   appsMode: 'all',
   appsList: [],
+  chainProxies: [],
 })
 
 export const profiles = ref<ServerProfile[]>([])

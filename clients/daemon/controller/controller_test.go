@@ -19,6 +19,7 @@ import (
 	"jbox/clients/core/runtime"
 	"jbox/clients/core/store"
 	"jbox/clients/daemon/platform"
+	"jbox/internal/collector"
 )
 
 // --- mock platform hooks ---
@@ -1303,5 +1304,132 @@ func TestCleanupStaleSystemProxyClearsNRPT(t *testing.T) {
 	ctrl.CleanupStaleSystemProxy()
 	if _, _, clears := hooks.nrptState(); clears != 1 {
 		t.Errorf("ClearNRPT calls = %d, want 1", clears)
+	}
+}
+
+// --- unlock snapshots + chain proxies (Wave B) ---
+
+func TestUnlockSnapshotsWithoutProfileReturnsEmptyMap(t *testing.T) {
+	ctrl, _ := newTestController(t, newMockHooks(""))
+	got := ctrl.UnlockSnapshots()
+	if got == nil {
+		t.Fatal("UnlockSnapshots returned nil map, want non-nil empty map")
+	}
+	if len(got) != 0 {
+		t.Errorf("UnlockSnapshots = %#v, want empty", got)
+	}
+}
+
+func TestUnlockSnapshotsReturnsDeepCopy(t *testing.T) {
+	fs := newFakeServer(t)
+	bundle := map[string]any{
+		"schemaVersion": 1,
+		"routerId":      "router-1",
+		"routerName":    "Test Router",
+		"profile": map[string]any{
+			"kernel":         "sing-box",
+			"controllerAddr": "127.0.0.1:19090",
+			"mixedPort":      7890,
+			"tunEnable":      false,
+			"directDns":      "system",
+		},
+		"nodes":  []any{},
+		"groups": []any{},
+		"unlockSnapshots": map[string]any{
+			"HK-01": []any{
+				map[string]any{"platform": "netflix", "status": "unlocked", "region": "HK", "checkedAt": "2026-12-19T10:00:00Z"},
+				map[string]any{"platform": "chatgpt", "status": "failed", "region": "HK"},
+			},
+		},
+	}
+	data, err := json.Marshal(bundle)
+	if err != nil {
+		t.Fatalf("marshal bundle: %v", err)
+	}
+	fs.setBundle(data)
+	ctrl, _ := newTestController(t, newMockHooks("HomeNet"))
+	mustPair(t, ctrl, fs)
+
+	got := ctrl.UnlockSnapshots()
+	badges := got["HK-01"]
+	if len(badges) != 2 {
+		t.Fatalf("HK-01 badges = %d, want 2 (%#v)", len(badges), got)
+	}
+	if badges[0].Platform != "netflix" || badges[0].Status != "unlocked" || badges[0].Region != "HK" {
+		t.Errorf("badge[0] = %+v", badges[0])
+	}
+	if badges[1].Platform != "chatgpt" || badges[1].Status != "failed" {
+		t.Errorf("badge[1] = %+v", badges[1])
+	}
+
+	// Mutate the returned map and slice; the stored bundle must be unaffected.
+	badges[0].Status = "mutated"
+	badges[0].Platform = "mutated"
+	got["HK-01"] = append(got["HK-01"], collector.NodeUnlockBadge{Platform: "injected", Status: "x"})
+	got["OTHER"] = []collector.NodeUnlockBadge{{Platform: "x"}}
+
+	again := ctrl.UnlockSnapshots()
+	if len(again) != 1 {
+		t.Errorf("after mutation map keys = %#v, want only HK-01", again)
+	}
+	fresh := again["HK-01"]
+	if len(fresh) != 2 {
+		t.Fatalf("after mutation badges = %d, want 2", len(fresh))
+	}
+	if fresh[0].Platform != "netflix" || fresh[0].Status != "unlocked" {
+		t.Errorf("stored badge mutated through returned copy: %+v", fresh[0])
+	}
+}
+
+func TestBuildOptionsPassesChainProxiesAndAppliesToConfig(t *testing.T) {
+	fs := newFakeServer(t)
+	bundle := bundleWithNodesJSON(t,
+		map[string]any{"id": "n1", "name": "front", "tag": "front", "protocol": "vless", "server": "1.1.1.1", "port": 443},
+		map[string]any{"id": "n2", "name": "land", "tag": "land", "protocol": "vless", "server": "2.2.2.2", "port": 443},
+	)
+	fs.setBundle(bundle)
+	ctrl, st := newTestController(t, newMockHooks("HomeNet"))
+	mustPair(t, ctrl, fs)
+
+	prefs := st.GetPrefs()
+	prefs.Kernel = store.KernelSingBox
+	prefs.ChainProxies = []store.ChainProxy{{
+		ID: "c1", Name: "front->land", FrontTag: "front", LandingTag: "land", Enabled: true,
+	}}
+	if err := st.SavePrefs(prefs); err != nil {
+		t.Fatalf("save prefs: %v", err)
+	}
+	prefs = st.GetPrefs()
+
+	ctrl.mu.Lock()
+	opts := ctrl.buildOptions(prefs)
+	ctrl.mu.Unlock()
+	if len(opts.ChainProxies) != 1 || opts.ChainProxies[0].FrontTag != "front" || opts.ChainProxies[0].LandingTag != "land" {
+		t.Fatalf("buildOptions ChainProxies = %#v", opts.ChainProxies)
+	}
+
+	ctrl.mu.Lock()
+	_, cfg, _, err := ctrl.buildConfigForPrefs(prefs)
+	ctrl.mu.Unlock()
+	if err != nil {
+		t.Fatalf("buildConfigForPrefs: %v", err)
+	}
+	var parsed struct {
+		Outbounds []map[string]any `json:"outbounds"`
+	}
+	if err := json.Unmarshal([]byte(cfg), &parsed); err != nil {
+		t.Fatalf("parse generated sing-box config: %v", err)
+	}
+	found := false
+	for _, ob := range parsed.Outbounds {
+		if ob["tag"] == "land" {
+			found = true
+			if ob["detour"] != "front" {
+				t.Errorf("land detour = %v, want front", ob["detour"])
+			}
+		}
+	}
+	if !found {
+		t.Errorf("land outbound not found in generated config")
 	}
 }

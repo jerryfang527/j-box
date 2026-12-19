@@ -95,6 +95,12 @@ type BuildOptions struct {
 	// additionally resolved through that local rewrite server.
 	GoogleCnRewrite bool
 	GoogleCnDNSAddr string
+	// ChainProxies defines the sequential proxy hops applied on top of the
+	// rendered config: for each enabled entry traffic landing on the
+	// LandingTag node is first passed through the FrontTag node/outbound.
+	// Entries whose front/landing tags are not present in the generated
+	// outbounds, or that would form a cycle, are skipped.
+	ChainProxies []store.ChainProxy
 }
 
 // appsInclude reports whether the per-app split is active in "include" mode.
@@ -834,7 +840,7 @@ func applySingBoxFakeIP(cfg map[string]any) {
 // applySingBoxClientOptions post-processes a rendered sing-box JSON config with
 // the v0.1.518 client feature toggles. It is a no-op when none are set.
 func applySingBoxClientOptions(raw string, opts BuildOptions) string {
-	if !opts.AllTraffic && !opts.IPv6 && len(opts.CustomRules) == 0 && !opts.hasClientSplit() {
+	if !opts.AllTraffic && !opts.IPv6 && len(opts.CustomRules) == 0 && !opts.hasClientSplit() && len(opts.ChainProxies) == 0 {
 		return raw
 	}
 	var cfg map[string]any
@@ -848,6 +854,7 @@ func applySingBoxClientOptions(raw string, opts BuildOptions) string {
 	applySingBoxGoogleCnDNS(cfg, opts)
 	applySingBoxAppsMode(cfg, opts)
 	applySingBoxIPv6(cfg, opts.IPv6)
+	applySingBoxChainProxies(cfg, opts.ChainProxies)
 	b, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return raw
@@ -861,7 +868,7 @@ func applySingBoxClientOptions(raw string, opts BuildOptions) string {
 // The Google CN route lines ride along with the custom rules (which stay in
 // front of them); the per-app split runs last because it decides the fallback.
 func applyMihomoClientOptions(raw string, opts BuildOptions) string {
-	if !opts.AllTraffic && len(opts.CustomRules) == 0 && !opts.hasClientSplit() {
+	if !opts.AllTraffic && len(opts.CustomRules) == 0 && !opts.hasClientSplit() && len(opts.ChainProxies) == 0 {
 		return raw
 	}
 	var cfg map[string]any
@@ -874,6 +881,7 @@ func applyMihomoClientOptions(raw string, opts BuildOptions) string {
 	}
 	applyMihomoGoogleCnDNS(cfg, opts)
 	applyMihomoAppsMode(cfg, opts)
+	applyMihomoChainProxies(cfg, opts.ChainProxies)
 	b, err := yaml.Marshal(cfg)
 	if err != nil {
 		return raw

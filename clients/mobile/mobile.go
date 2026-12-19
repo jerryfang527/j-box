@@ -597,11 +597,15 @@ type AndroidRuntimeOptions struct {
 	BlockQuic       bool         `json:"blockQuic"`
 	GoogleCnRewrite bool         `json:"googleCnRewrite"`
 	CustomRules     []CustomRule `json:"customRules"`
+	// ChainProxies are device-local proxy chains (front → landing) applied on
+	// top of the active profile's own chains. Invalid entries (empty or equal
+	// tags, cycles) fail the build instead of being dropped silently.
+	ChainProxies []store.ChainProxy `json:"chainProxies"`
 }
 
 // CustomRule is a device-local routing rule that takes precedence over default rules.
 type CustomRule struct {
-	Type   string `json:"type"`   // "domainSuffix" | "domain" | "domainKeyword" | "ipCidr" | "geosite" | "geoip"
+	Type   string `json:"type"` // "domainSuffix" | "domain" | "domainKeyword" | "ipCidr" | "geosite" | "geoip"
 	Value  string `json:"value"`
 	Action string `json:"action"` // "proxy" | "direct" | "reject"
 }
@@ -624,6 +628,13 @@ func (c *Core) BuildRuntimeConfigWithOptions(kernel, workDir, optionsJSON string
 	}
 	if prof.Bundle == nil {
 		return "", errors.New("当前配置缺少节点数据，请先同步配置")
+	}
+	// The Android app owns its chain list (AndroidSettings.chainProxies); the
+	// profile-level chains from prefs come first and the device ones last.
+	chains := append([]store.ChainProxy{}, prefs.ChainProxies...)
+	chains = append(chains, androidOpts.ChainProxies...)
+	if err := configgen.ValidateChainProxies(chains); err != nil {
+		return "", fmt.Errorf("jboxmobile: %w", err)
 	}
 
 	k := strings.TrimSpace(kernel)
@@ -664,7 +675,8 @@ func (c *Core) BuildRuntimeConfigWithOptions(kernel, workDir, optionsJSON string
 		FakeIP:           prefs.FakeIP,
 		RulesetDir:       c.rulesetDir,
 		// Client-mode hardening: never bind 0.0.0.0 (open proxy on public Wi-Fi).
-		AllowLAN: false,
+		AllowLAN:     false,
+		ChainProxies: chains,
 	})
 	if err != nil {
 		return "", err
@@ -698,6 +710,34 @@ func (c *Core) BuildRuntimeConfigWithOptions(kernel, workDir, optionsJSON string
 		SkippedNodes:     skipped,
 	}
 	b, err := json.Marshal(res)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// GetUnlockSnapshotsJSON returns the streaming-unlock snapshot map (node tag →
+// badges) of profileID, or of the active profile when profileID is empty. The
+// map comes from the last sync, so it reflects what the server probed then.
+// A profile without snapshots, or with none for a given node, yields "{}".
+func (c *Core) GetUnlockSnapshotsJSON(profileID string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	id := strings.TrimSpace(profileID)
+	var prof store.ServerProfile
+	var ok bool
+	if id == "" {
+		prof, ok = c.st.ActiveProfile()
+	} else {
+		prof, ok = c.st.GetProfile(id)
+	}
+	if !ok {
+		return "", fmt.Errorf("jboxmobile: profile %q not found", id)
+	}
+	if prof.Bundle == nil || len(prof.Bundle.UnlockSnapshots) == 0 {
+		return "{}", nil
+	}
+	b, err := json.Marshal(prof.Bundle.UnlockSnapshots)
 	if err != nil {
 		return "", err
 	}

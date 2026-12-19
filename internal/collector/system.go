@@ -27,6 +27,38 @@ import (
 	"jbox/internal/storage"
 )
 
+// UnlockResult represents a single platform's unlock test result.
+type UnlockResult struct {
+	Platform  string `json:"platform"`
+	Status    string `json:"status"`
+	Region    string `json:"region,omitempty"`
+	Detail    string `json:"detail,omitempty"`
+	CheckedAt string `json:"checkedAt"`
+}
+
+// Unlock status constants.
+const (
+	UnlockStatusUnlocked   = "unlocked"
+	UnlockStatusRestricted = "restricted"
+	UnlockStatusBlocked    = "blocked"
+	UnlockStatusFailed     = "failed"
+	UnlockStatusUntested   = "untested"
+)
+
+// unlockLedgerFile is the JSON format persisted in KV storage.
+type unlockLedgerFile struct {
+	Records map[string]NodeUnlockRecord `json:"records"`
+	NodeUnlockRecord
+}
+
+// NodeUnlockRecord holds all platform results for one node.
+type NodeUnlockRecord struct {
+	NodeID    string         `json:"nodeId"`
+	NodeTag   string         `json:"nodeTag"`
+	Results   []UnlockResult `json:"results"`
+	UpdatedAt string         `json:"updatedAt"`
+}
+
 type bandwidthSample struct {
 	Mbps   float64 `json:"mbps"`
 	Failed bool    `json:"failed"`
@@ -1523,15 +1555,24 @@ type PairedClient struct {
 
 // ClientSyncBundle is the full configuration payload delivered to paired clients.
 type ClientSyncBundle struct {
-	SchemaVersion int                    `json:"schemaVersion"`
-	ExportedAt    string                 `json:"exportedAt"`
-	RouterID      string                 `json:"routerId"`
-	RouterName    string                 `json:"routerName"`
-	Profile       engine.Profile         `json:"profile"`
-	Selections    map[string]string      `json:"selections,omitempty"`
-	Subscriptions []storage.Subscription `json:"subscriptions"`
-	Nodes         []storage.Node         `json:"nodes"`
-	Groups        []storage.Group        `json:"groups"`
+	SchemaVersion   int                          `json:"schemaVersion"`
+	ExportedAt      string                       `json:"exportedAt"`
+	RouterID        string                       `json:"routerId"`
+	RouterName      string                       `json:"routerName"`
+	Profile         engine.Profile               `json:"profile"`
+	Selections      map[string]string            `json:"selections,omitempty"`
+	Subscriptions   []storage.Subscription       `json:"subscriptions"`
+	Nodes           []storage.Node               `json:"nodes"`
+	Groups          []storage.Group              `json:"groups"`
+	UnlockSnapshots map[string][]NodeUnlockBadge `json:"unlockSnapshots,omitempty"`
+}
+
+// NodeUnlockBadge represents a single node's unlock status badge
+type NodeUnlockBadge struct {
+	Platform  string `json:"platform"`
+	Status    string `json:"status"`
+	Region    string `json:"region,omitempty"`
+	CheckedAt string `json:"checkedAt,omitempty"`
 }
 
 // generatePairingCode returns a 4-digit numeric pairing code.
@@ -1846,15 +1887,16 @@ func (s *Service) HandleClientSyncBundle(w http.ResponseWriter, r *http.Request)
 		hostname = "jbox"
 	}
 	writeJSON(w, http.StatusOK, ClientSyncBundle{
-		SchemaVersion: 1,
-		ExportedAt:    time.Now().UTC().Format(time.RFC3339),
-		RouterID:      s.ensureRouterID(),
-		RouterName:    hostname,
-		Profile:       profile,
-		Selections:    liveSel,
-		Subscriptions: subs,
-		Nodes:         nodes,
-		Groups:        groups,
+		SchemaVersion:   1,
+		ExportedAt:      time.Now().UTC().Format(time.RFC3339),
+		RouterID:        s.ensureRouterID(),
+		RouterName:      hostname,
+		Profile:         profile,
+		Selections:      liveSel,
+		Subscriptions:   subs,
+		Nodes:           nodes,
+		Groups:          groups,
+		UnlockSnapshots: buildUnlockSnapshots(nodes, s.store),
 	})
 }
 
@@ -1886,4 +1928,58 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// buildUnlockSnapshots builds the unlock snapshots map for client sync bundle.
+// It reads the unlock ledger and creates NodeUnlockBadge entries for unlocked nodes.
+func buildUnlockSnapshots(nodes []storage.Node, store *storage.Store) map[string][]NodeUnlockBadge {
+	if store == nil {
+		return nil
+	}
+	var kvVal string
+	kvVal, ok, _ := store.GetKV("__internal_unlock_ledger")
+	if !ok || kvVal == "" {
+		return nil
+	}
+	// JSON解析：unlockLedgerFile format with Records map
+	var ledger unlockLedgerFile
+	if err := json.Unmarshal([]byte(kvVal), &ledger); err != nil {
+		return nil
+	}
+	// Build a map from node tag to node for quick lookup
+	nodeTagMap := make(map[string]storage.Node)
+	for _, n := range nodes {
+		if n.Tag != "" {
+			nodeTagMap[n.Tag] = n
+		}
+	}
+	// Group badges by node tag (prefer the record's NodeTag; fall back to
+	// the ledger map key which is keyed by NodeID).
+	unlockSnapshots := make(map[string][]NodeUnlockBadge)
+	for key, rec := range ledger.Records {
+		tag := strings.TrimSpace(rec.NodeTag)
+		if tag == "" {
+			tag = strings.TrimSpace(key)
+		}
+		if tag == "" {
+			continue
+		}
+		var badges []NodeUnlockBadge
+		for _, r := range rec.Results {
+			// Include unlocked, restricted, or any valid platform result
+			if r.Status == UnlockStatusUnlocked || r.Status == UnlockStatusRestricted || r.Status == UnlockStatusBlocked {
+				badge := NodeUnlockBadge{
+					Platform:  r.Platform,
+					Status:    r.Status,
+					Region:    r.Region,
+					CheckedAt: r.CheckedAt,
+				}
+				badges = append(badges, badge)
+			}
+		}
+		if len(badges) > 0 {
+			unlockSnapshots[tag] = badges
+		}
+	}
+	return unlockSnapshots
 }

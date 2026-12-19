@@ -4,6 +4,7 @@ import AppIcon from '@/components/AppIcon.vue'
 import SegmentedControl from '@/components/SegmentedControl.vue'
 import * as api from '@/api/client'
 import type {
+  ChainProxy,
   CustomRule,
   InstalledApp,
   Preferences,
@@ -521,6 +522,69 @@ function removeRule(id: string): void {
   void saveRules(draft.value.customRules.filter((r) => r.id !== id))
 }
 
+// --- proxy chaining (front hop → landing node) ---
+
+const chainName = ref('')
+const chainFront = ref('')
+const chainLanding = ref('')
+const savingChains = ref(false)
+/** Candidate node tags (proxy/group names) surfaced as a datalist when connected. */
+const nodeTags = ref<string[]>([])
+
+async function loadNodeTags(): Promise<void> {
+  try {
+    const res = await api.getProxies()
+    nodeTags.value = Object.keys(res.proxies).sort((a, b) => a.localeCompare(b, 'zh-CN'))
+  } catch {
+    nodeTags.value = []
+  }
+}
+
+async function saveChains(chains: ChainProxy[]): Promise<void> {
+  savingChains.value = true
+  try {
+    const saved = await api.updatePrefs({ chainProxies: chains })
+    prefs.value = saved
+    draft.value = { ...saved }
+    const suffix = status.value.state === 'connected' ? ` · ${t('settings.chainProxyReconnectHint')}` : ''
+    pushToast(`${t('settings.chainProxySaved')}${suffix}`, 'ok')
+  } catch (err) {
+    pushToast(err instanceof Error ? err.message : t('settings.chainProxyFailed'), 'err')
+  } finally {
+    savingChains.value = false
+  }
+}
+
+function addChain(): void {
+  const front = chainFront.value.trim()
+  const landing = chainLanding.value.trim()
+  if (!front || !landing || front === landing) {
+    pushToast(t('settings.chainProxyInvalid'), 'err')
+    return
+  }
+  const chain: ChainProxy = {
+    id: `c-${Date.now().toString(36)}`,
+    name: chainName.value.trim(),
+    frontTag: front,
+    landingTag: landing,
+    enabled: true,
+  }
+  chainName.value = ''
+  chainFront.value = ''
+  chainLanding.value = ''
+  void saveChains([...draft.value.chainProxies, chain])
+}
+
+function toggleChain(chain: ChainProxy): void {
+  void saveChains(
+    draft.value.chainProxies.map((c) => (c.id === chain.id ? { ...c, enabled: !c.enabled } : c)),
+  )
+}
+
+function removeChain(id: string): void {
+  void saveChains(draft.value.chainProxies.filter((c) => c.id !== id))
+}
+
 // --- Wi-Fi one-tap add ---
 
 function addCurrentWifi(): void {
@@ -606,6 +670,7 @@ onMounted(async () => {
     showAddPanel.value = true
   }
   await loadSubscriptions()
+  void loadNodeTags()
 })
 </script>
 
@@ -1088,6 +1153,98 @@ onMounted(async () => {
             @click="patchPref('googleCnRewrite', !draft.googleCnRewrite)"
           />
         </div>
+      </div>
+    </div>
+
+    <!-- ============ 2.7 Proxy chaining ============ -->
+    <div class="card" style="margin-bottom: 12px">
+      <div style="font-size: 13.5px; font-weight: 600; margin-bottom: 4px">{{ t('settings.chainProxy') }}</div>
+      <div class="hint" style="margin-bottom: 10px">{{ t('settings.chainProxyDesc') }}</div>
+
+      <div class="grid cols-2" style="gap: 8px; margin-bottom: 8px">
+        <div class="field">
+          <label class="label">{{ t('settings.chainProxyFront') }}</label>
+          <input
+            v-model="chainFront"
+            type="text"
+            list="chain-node-tags"
+            :placeholder="t('settings.chainProxyFrontPlaceholder')"
+            @keyup.enter="addChain"
+          />
+        </div>
+        <div class="field">
+          <label class="label">{{ t('settings.chainProxyLanding') }}</label>
+          <input
+            v-model="chainLanding"
+            type="text"
+            list="chain-node-tags"
+            :placeholder="t('settings.chainProxyLandingPlaceholder')"
+            @keyup.enter="addChain"
+          />
+        </div>
+      </div>
+
+      <div class="field" style="margin-bottom: 10px">
+        <label class="label">{{ t('settings.chainProxyName') }}</label>
+        <input
+          v-model="chainName"
+          type="text"
+          :placeholder="t('settings.chainProxyNamePlaceholder')"
+          @keyup.enter="addChain"
+        />
+      </div>
+
+      <datalist id="chain-node-tags">
+        <option v-for="tag in nodeTags" :key="tag" :value="tag" />
+      </datalist>
+
+      <button class="btn primary sm" type="button" :disabled="savingChains" @click="addChain">
+        <AppIcon name="plus" :size="13" />
+        {{ t('settings.chainProxyAdd') }}
+      </button>
+
+      <div
+        v-if="draft.chainProxies.length > 0"
+        style="margin-top: 10px; display: flex; flex-direction: column; gap: 6px"
+      >
+        <div
+          v-for="chain in draft.chainProxies"
+          :key="chain.id"
+          class="profile-item"
+          style="margin-bottom: 0; padding: 8px 12px"
+        >
+          <div class="profile-meta" style="flex: 1; min-width: 0">
+            <div class="profile-name" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+              <span v-if="chain.name" class="truncate">{{ chain.name }}</span>
+              <span class="mono" style="font-size: 11px">{{ chain.frontTag }}</span>
+              <span style="color: var(--text-faint)">→</span>
+              <span class="mono" style="font-size: 11px">{{ chain.landingTag }}</span>
+            </div>
+          </div>
+          <div class="row" style="gap: 6px; align-items: center">
+            <button
+              class="toggle"
+              :class="{ on: chain.enabled }"
+              type="button"
+              role="switch"
+              :aria-checked="chain.enabled"
+              :title="t('settings.chainProxyEnabled')"
+              @click="toggleChain(chain)"
+            />
+            <button
+              class="btn icon ghost"
+              type="button"
+              :title="t('settings.chainProxyDelete')"
+              style="color: var(--danger)"
+              @click="removeChain(chain.id)"
+            >
+              <AppIcon name="trash" :size="14" />
+            </button>
+          </div>
+        </div>
+      </div>
+      <div v-else class="hint" style="padding: 8px 0; text-align: center">
+        {{ t('settings.chainProxyEmpty') }}
       </div>
     </div>
 

@@ -14,6 +14,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"jbox/clients/core/syncclient"
+	"jbox/internal/collector"
 )
 
 func TestMobileCoreOfflineImportAndDualKernelBuild(t *testing.T) {
@@ -439,4 +440,221 @@ func TestStandaloneSubscriptionImportAndLocalRefresh(t *testing.T) {
 	if _, err := core.RefreshLocalSubscriptions("missing-profile", "", ""); err == nil {
 		t.Fatal("expected error for unknown profile id")
 	}
+}
+
+// newChainTestCore returns a core whose active profile has two nodes (HK-01, US-01)
+// and an unlock snapshot for HK-01 only.
+func newChainTestCore(t *testing.T) *Core {
+	t.Helper()
+	dataDir := t.TempDir()
+	core, err := NewCore(dataDir, "")
+	if err != nil {
+		t.Fatalf("NewCore: %v", err)
+	}
+	backupJSON := `{
+		"format": "jbox-backup", "version": 1, "routerName": "HomeRouter",
+		"nodes": [
+			{"id":"n1","tag":"HK-01","name":"HK-01","protocol":"vless","server":"hk.example.com","port":443,"uuid":"11111111-1111-1111-1111-111111111111","tls":true,"sni":"hk.example.com"},
+			{"id":"n2","tag":"US-01","name":"US-01","protocol":"vless","server":"us.example.com","port":443,"uuid":"22222222-2222-2222-2222-222222222222","tls":true,"sni":"us.example.com"}
+		],
+		"groups": [{"id":"g1","name":"香港组","type":"select","enabled":true,"nodes":["HK-01","US-01"]}],
+		"selections": {"香港组":"HK-01"},
+		"unlockSnapshots": {
+			"HK-01": [{"platform":"netflix","status":"unlocked","region":"US","checkedAt":"2026-12-19T00:00:00Z"}]
+		},
+		"profile": {"routing":{"policies":[]}}
+	}`
+	if _, err := core.ImportOfflineBackup(backupJSON, "链式测试"); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	return core
+}
+
+func TestGetUnlockSnapshotsJSON(t *testing.T) {
+	core := newChainTestCore(t)
+	prefs, err := core.GetPrefsJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p struct {
+		Active string `json:"activeProfileId"`
+	}
+	if err := json.Unmarshal([]byte(prefs), &p); err != nil {
+		t.Fatal(err)
+	}
+	activeID := p.Active
+	if activeID == "" {
+		t.Fatal("expected an active profile after import")
+	}
+
+	for name, pid := range map[string]string{"explicit": activeID, "active": ""} {
+		raw, err := core.GetUnlockSnapshotsJSON(pid)
+		if err != nil {
+			t.Fatalf("%s: GetUnlockSnapshotsJSON: %v", name, err)
+		}
+		var m map[string][]collector.NodeUnlockBadge
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			t.Fatalf("%s: parse %s: %v", name, raw, err)
+		}
+		if len(m) != 1 || len(m["HK-01"]) != 1 {
+			t.Fatalf("%s: unexpected snapshots: %s", name, raw)
+		}
+		if b := m["HK-01"][0]; b.Platform != "netflix" || b.Status != "unlocked" || b.Region != "US" {
+			t.Fatalf("%s: unexpected badge: %+v", name, b)
+		}
+	}
+
+	if _, err := core.GetUnlockSnapshotsJSON("missing-profile"); err == nil {
+		t.Fatal("expected error for unknown profile id")
+	}
+
+	// A profile without snapshots answers "{}".
+	bare, err := NewCore(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bare.ImportRawNodes("裸节点", "vless://11111111-1111-1111-1111-111111111111@hk.example.com:443?security=tls#HK-01"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := bare.GetUnlockSnapshotsJSON("")
+	if err != nil {
+		t.Fatalf("bare profile: %v", err)
+	}
+	if raw != "{}" {
+		t.Fatalf("expected {} for a profile without snapshots, got %s", raw)
+	}
+}
+
+// assertNoDetour fails when any outbound of the generated sing-box config has a detour.
+func assertNoDetour(t *testing.T, configPath, label string) {
+	t.Helper()
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Outbounds []map[string]any `json:"outbounds"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, ob := range cfg.Outbounds {
+		if _, has := ob["detour"]; has {
+			t.Errorf("%s: outbound %v must not carry a detour", label, ob["tag"])
+		}
+	}
+}
+
+func TestBuildRuntimeConfigChainProxies(t *testing.T) {
+	core := newChainTestCore(t)
+	workDir := filepath.Join(t.TempDir(), "runtime")
+	chainOpts := `{"chainProxies":[{"id":"c1","name":"HK前US后","frontTag":"HK-01","landingTag":"US-01","enabled":true}]}`
+	chainOptsDisabled := `{"chainProxies":[{"id":"c1","name":"关","frontTag":"HK-01","landingTag":"US-01","enabled":false}]}`
+
+	// Sing-Box: the landing outbound gets detour = front tag.
+	resStr, err := core.BuildRuntimeConfigWithOptions("sing-box", workDir, chainOpts)
+	if err != nil {
+		t.Fatalf("build sing-box: %v", err)
+	}
+	var res RuntimeConfigResult
+	if err := json.Unmarshal([]byte(resStr), &res); err != nil {
+		t.Fatal(err)
+	}
+	sbData, err := os.ReadFile(res.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sbCfg struct {
+		Outbounds []map[string]any `json:"outbounds"`
+	}
+	if err := json.Unmarshal(sbData, &sbCfg); err != nil {
+		t.Fatal(err)
+	}
+	assertOutbound := func(tag string) map[string]any {
+		for _, ob := range sbCfg.Outbounds {
+			if ob["tag"] == tag {
+				return ob
+			}
+		}
+		t.Fatalf("sing-box outbound %q missing", tag)
+		return nil
+	}
+	if d, _ := assertOutbound("US-01")["detour"].(string); d != "HK-01" {
+		t.Errorf("sing-box US-01 detour=%v, want HK-01", assertOutbound("US-01")["detour"])
+	}
+	if _, has := assertOutbound("HK-01")["detour"]; has {
+		t.Errorf("sing-box front HK-01 must not carry a detour")
+	}
+
+	// Mihomo: the landing proxy gets dialer-proxy = front name.
+	resStr, err = core.BuildRuntimeConfigWithOptions("mihomo", workDir, chainOpts)
+	if err != nil {
+		t.Fatalf("build mihomo: %v", err)
+	}
+	if err := json.Unmarshal([]byte(resStr), &res); err != nil {
+		t.Fatal(err)
+	}
+	mhData, err := os.ReadFile(res.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mhCfg struct {
+		Proxies []map[string]any `yaml:"proxies"`
+	}
+	if err := yaml.Unmarshal(mhData, &mhCfg); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, p := range mhCfg.Proxies {
+		if p["name"] == "US-01" {
+			found = true
+			if d, _ := p["dialer-proxy"].(string); d != "HK-01" {
+				t.Errorf("mihomo US-01 dialer-proxy=%v, want HK-01", p["dialer-proxy"])
+			}
+		}
+		if p["name"] == "HK-01" {
+			if _, has := p["dialer-proxy"]; has {
+				t.Errorf("mihomo front HK-01 must not carry dialer-proxy")
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("mihomo proxy US-01 missing")
+	}
+
+	// Disabled chain: nothing is chained (old, chain-less behaviour).
+	resStr, err = core.BuildRuntimeConfigWithOptions("sing-box", workDir, chainOptsDisabled)
+	if err != nil {
+		t.Fatalf("build disabled chain: %v", err)
+	}
+	if err := json.Unmarshal([]byte(resStr), &res); err != nil {
+		t.Fatal(err)
+	}
+	// DNS servers may carry their own detour in the base config; only outbounds matter.
+	assertNoDetour(t, res.ConfigPath, "disabled chain")
+
+	// Invalid chains are rejected instead of silently dropped.
+	for name, bad := range map[string]string{
+		"cycle":     `{"chainProxies":[{"id":"a","frontTag":"HK-01","landingTag":"US-01","enabled":true},{"id":"b","frontTag":"US-01","landingTag":"HK-01","enabled":true}]}`,
+		"self":      `{"chainProxies":[{"id":"a","frontTag":"HK-01","landingTag":"HK-01","enabled":true}]}`,
+		"emptyTags": `{"chainProxies":[{"id":"a","frontTag":"","landingTag":"US-01","enabled":true}]}`,
+	} {
+		if _, err := core.BuildRuntimeConfigWithOptions("sing-box", workDir, bad); err == nil {
+			t.Errorf("%s: expected an error for an invalid chain", name)
+		}
+	}
+
+	// Legacy option payloads (no chainProxies key) stay accepted and chain-free.
+	resStr, err = core.BuildRuntimeConfigWithOptions("sing-box", workDir, `{"blockQuic":true,"customRules":[]}`)
+	if err != nil {
+		t.Fatalf("legacy options: %v", err)
+	}
+	if err := json.Unmarshal([]byte(resStr), &res); err != nil {
+		t.Fatal(err)
+	}
+	sbData, _ = os.ReadFile(res.ConfigPath)
+	if !strings.Contains(string(sbData), `"quic"`) {
+		t.Errorf("legacy options changed behaviour")
+	}
+	assertNoDetour(t, res.ConfigPath, "legacy options")
 }

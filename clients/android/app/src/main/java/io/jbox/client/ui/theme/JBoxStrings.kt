@@ -194,6 +194,22 @@ interface JBoxStrings {
     val googleCnTitle: String
     val googleCnSubtitle: String
     val keepAliveTitle: String
+    val chainTitle: String
+    val chainSubtitle: String
+    val chainEmpty: String
+    val chainAddButton: String
+    val chainNameLabel: String
+    val chainFrontLabel: String
+    val chainLandingLabel: String
+    val chainNodeHint: String
+    val chainEnabled: String
+    val chainDisabled: String
+    val toastChainAdded: String
+    val toastChainTagsRequired: String
+    val toastChainSameNode: String
+    val toastChainCycle: String
+    val unlockFilterAll: String
+    val unlockFilterEmpty: String
     fun pendingCount(count: Int): String
     val readyState: String
     fun updateFoundShort(tag: String): String
@@ -545,6 +561,22 @@ private object StringsZhCn : JBoxStrings {
     override val googleCnTitle: String = "Google CN 域名重写"
     override val googleCnSubtitle: String = "在中国大陆境内 Google Play 异常时打开"
     override val keepAliveTitle: String = "保活与系统权限"
+    override val chainTitle: String = "链式代理（前置 → 落地）"
+    override val chainSubtitle: String = "经「前置节点」再连到「落地节点」，出口 IP 为落地节点"
+    override val chainEmpty: String = "暂无链式代理，点「添加」创建"
+    override val chainAddButton: String = "添加"
+    override val chainNameLabel: String = "名称（可选）"
+    override val chainFrontLabel: String = "前置节点"
+    override val chainLandingLabel: String = "落地节点"
+    override val chainNodeHint: String = "输入或从下方选择节点"
+    override val chainEnabled: String = "已启用"
+    override val chainDisabled: String = "已停用"
+    override val toastChainAdded: String = "链式代理已添加"
+    override val toastChainTagsRequired: String = "请选择前置节点和落地节点"
+    override val toastChainSameNode: String = "前置节点与落地节点不能相同"
+    override val toastChainCycle: String = "链式代理存在环路（如 A→B→A）"
+    override val unlockFilterAll: String = "全部"
+    override val unlockFilterEmpty: String = "当前分组没有解锁该平台的节点"
     override fun pendingCount(count: Int): String = "${count} 项待设置"
     override val readyState: String = "已就绪"
     override fun updateFoundShort(tag: String): String = "发现 ${tag}"
@@ -867,6 +899,22 @@ private object StringsZhTw : JBoxStrings {
     override val googleCnTitle: String = "Google CN 網域重寫"
     override val googleCnSubtitle: String = "在中國大陸境內 Google Play 異常時開啟"
     override val keepAliveTitle: String = "保活與系統權限"
+    override val chainTitle: String = "鏈式代理（前置 → 落地）"
+    override val chainSubtitle: String = "經「前置節點」再連到「落地節點」，出口 IP 為落地節點"
+    override val chainEmpty: String = "暫無鏈式代理，點「新增」建立"
+    override val chainAddButton: String = "新增"
+    override val chainNameLabel: String = "名稱（可選）"
+    override val chainFrontLabel: String = "前置節點"
+    override val chainLandingLabel: String = "落地節點"
+    override val chainNodeHint: String = "輸入或從下方選擇節點"
+    override val chainEnabled: String = "已啟用"
+    override val chainDisabled: String = "已停用"
+    override val toastChainAdded: String = "鏈式代理已新增"
+    override val toastChainTagsRequired: String = "請選擇前置節點和落地節點"
+    override val toastChainSameNode: String = "前置節點與落地節點不能相同"
+    override val toastChainCycle: String = "鏈式代理存在環路（如 A→B→A）"
+    override val unlockFilterAll: String = "全部"
+    override val unlockFilterEmpty: String = "目前分組沒有解鎖該平台的節點"
     override fun pendingCount(count: Int): String = "${count} 項待設定"
     override val readyState: String = "已就緒"
     override fun updateFoundShort(tag: String): String = "發現 ${tag}"
@@ -1189,6 +1237,22 @@ private object StringsEn : JBoxStrings {
     override val googleCnTitle: String = "Google CN domain rewrite"
     override val googleCnSubtitle: String = "Enable if Google Play misbehaves in mainland China"
     override val keepAliveTitle: String = "Keep-alive & permissions"
+    override val chainTitle: String = "Proxy chain (front → landing)"
+    override val chainSubtitle: String = "Connect through the front node, then exit from the landing node"
+    override val chainEmpty: String = "No proxy chains yet. Tap Add to create one."
+    override val chainAddButton: String = "Add"
+    override val chainNameLabel: String = "Name (optional)"
+    override val chainFrontLabel: String = "Front node"
+    override val chainLandingLabel: String = "Landing node"
+    override val chainNodeHint: String = "Type a node name or pick one below"
+    override val chainEnabled: String = "Enabled"
+    override val chainDisabled: String = "Disabled"
+    override val toastChainAdded: String = "Proxy chain added"
+    override val toastChainTagsRequired: String = "Choose both a front node and a landing node"
+    override val toastChainSameNode: String = "Front node and landing node must differ"
+    override val toastChainCycle: String = "Proxy chain forms a loop (e.g. A→B→A)"
+    override val unlockFilterAll: String = "All"
+    override val unlockFilterEmpty: String = "No node in this group unlocks that platform"
     override fun pendingCount(count: Int): String = "${count} to do"
     override val readyState: String = "Ready"
     override fun updateFoundShort(tag: String): String = "${tag} available"

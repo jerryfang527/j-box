@@ -25,10 +25,12 @@ import (
 	"sync"
 	"time"
 
+	"jbox/clients/core/configgen"
 	"jbox/clients/core/store"
 	"jbox/clients/core/updater"
 	"jbox/clients/daemon/controller"
 	"jbox/clients/daemon/platform"
+	"jbox/internal/collector"
 )
 
 // DefaultLogLines is the number of kernel log lines returned by
@@ -177,6 +179,8 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/prefs", s.handleGetPrefs)
 	mux.HandleFunc("PUT /api/prefs", s.handlePutPrefs)
+
+	mux.HandleFunc("GET /api/unlock-snapshots", s.handleUnlockSnapshots)
 
 	mux.HandleFunc("GET /api/proxies", s.handleGetProxies)
 	mux.HandleFunc("PUT /api/proxies/select", s.handleSelectProxy)
@@ -718,6 +722,17 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
 
 // --- preferences ---
 
+// handleUnlockSnapshots returns the node unlock ledger keyed by node tag,
+// sourced from the active profile's sync bundle via the controller. An empty
+// (nil) ledger is returned as an empty object rather than null.
+func (s *Server) handleUnlockSnapshots(w http.ResponseWriter, r *http.Request) {
+	snaps := s.ctrl.UnlockSnapshots()
+	if snaps == nil {
+		snaps = map[string][]collector.NodeUnlockBadge{}
+	}
+	writeJSON(w, http.StatusOK, snaps)
+}
+
 func (s *Server) handleGetPrefs(w http.ResponseWriter, r *http.Request) {
 	prefs := s.st.GetPrefs()
 	// Do not leak the controller secret to the frontend.
@@ -763,6 +778,8 @@ type prefsPatch struct {
 	GoogleCnRewrite  *bool     `json:"googleCnRewrite"`
 	AppsMode         *string   `json:"appsMode"`
 	AppsList         *[]string `json:"appsList"`
+	// v0.1.518 Wave B (third tier): proxy chaining.
+	ChainProxies *[]store.ChainProxy `json:"chainProxies"`
 }
 
 const autoStartName = "JBoxClient"
@@ -824,6 +841,28 @@ func newRuleID() string {
 		return strconv.FormatInt(time.Now().UnixNano(), 36)
 	}
 	return hex.EncodeToString(buf[:])
+}
+
+// validateChainProxies trims and assigns a stable ID to any chain entry that
+// lacks one, then delegates the structural check (empty fields, self-loop,
+// cycle) to configgen.ValidateChainProxies. The returned slice is a copy so
+// the caller never aliases the request body.
+func validateChainProxies(chains []store.ChainProxy) ([]store.ChainProxy, error) {
+	out := append([]store.ChainProxy(nil), chains...)
+	for i := range out {
+		c := &out[i]
+		c.ID = strings.TrimSpace(c.ID)
+		c.Name = strings.TrimSpace(c.Name)
+		c.FrontTag = strings.TrimSpace(c.FrontTag)
+		c.LandingTag = strings.TrimSpace(c.LandingTag)
+		if c.ID == "" {
+			c.ID = "chain-" + newRuleID()
+		}
+	}
+	if err := configgen.ValidateChainProxies(out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *Server) handlePutPrefs(w http.ResponseWriter, r *http.Request) {
@@ -966,6 +1005,14 @@ func (s *Server) handlePutPrefs(w http.ResponseWriter, r *http.Request) {
 			list = append(list, name)
 		}
 		prefs.AppsList = list
+	}
+	if patch.ChainProxies != nil {
+		chains, err := validateChainProxies(*patch.ChainProxies)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		prefs.ChainProxies = chains
 	}
 
 	if patch.AutoStart != nil && *patch.AutoStart != prefs.AutoStart {

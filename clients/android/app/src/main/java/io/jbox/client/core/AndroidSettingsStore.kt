@@ -36,9 +36,24 @@ data class AndroidSettings(
     /** Epoch millis of the last background refresh run (written by SubscriptionRefreshScheduler). */
     val lastAutoRefreshAt: Long = 0L,
     /** `ok:<nodeCount>` | `skip:<reason>` | `err:<message>` from the last background refresh run. */
-    val lastAutoRefreshResult: String = ""
+    val lastAutoRefreshResult: String = "",
+    /** Device-local proxy chains (front → landing), passed to the core at every config build. */
+    val chainProxies: List<ChainProxyRule> = emptyList()
 ) {
     fun toKernelOptionsJson(): String {
+        // Only structurally usable hops are sent; the core rejects the rest instead of
+        // dropping them silently, so a bad rule surfaces as a build error rather than a silent no-op.
+        val chains = JSONArray()
+        for (c in chainProxies) {
+            chains.put(
+                JSONObject()
+                    .put("id", c.id)
+                    .put("name", c.name)
+                    .put("frontTag", c.frontTag.trim())
+                    .put("landingTag", c.landingTag.trim())
+                    .put("enabled", c.enabled)
+            )
+        }
         val arr = JSONArray()
         for (r in customRules) {
             if (r.isDefault) continue
@@ -53,6 +68,7 @@ data class AndroidSettings(
             .put("blockQuic", blockQuic)
             .put("googleCnRewrite", googleCnRewrite)
             .put("customRules", arr)
+            .put("chainProxies", chains)
             .toString()
     }
 
@@ -144,6 +160,18 @@ object AndroidSettingsStore {
             .put("autoRefreshHours", s.autoRefreshHours)
             .put("lastAutoRefreshAt", s.lastAutoRefreshAt)
             .put("lastAutoRefreshResult", s.lastAutoRefreshResult)
+            .put("chainProxies", JSONArray().also { arr ->
+                for (c in s.chainProxies) {
+                    arr.put(
+                        JSONObject()
+                            .put("id", c.id)
+                            .put("name", c.name)
+                            .put("frontTag", c.frontTag)
+                            .put("landingTag", c.landingTag)
+                            .put("enabled", c.enabled)
+                    )
+                }
+            })
             .toString()
     }
 
@@ -177,6 +205,21 @@ object AndroidSettingsStore {
                 )
             }
         }
+        val chains = mutableListOf<ChainProxyRule>()
+        o.optJSONArray("chainProxies")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val c = arr.optJSONObject(i) ?: continue
+                chains.add(
+                    ChainProxyRule(
+                        id = c.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
+                        name = c.optString("name"),
+                        frontTag = c.optString("frontTag"),
+                        landingTag = c.optString("landingTag"),
+                        enabled = c.optBoolean("enabled", true)
+                    )
+                )
+            }
+        }
         return AndroidSettings(
             wifiPauseEnabled = o.optBoolean("wifiPauseEnabled", false),
             pauseWifiSsids = ssids,
@@ -204,7 +247,8 @@ object AndroidSettingsStore {
             autoRefreshHours = o.optInt("autoRefreshHours", 0)
                 .takeIf { it in AndroidSettings.AUTO_REFRESH_CHOICES } ?: 0,
             lastAutoRefreshAt = o.optLong("lastAutoRefreshAt", 0L),
-            lastAutoRefreshResult = o.optString("lastAutoRefreshResult", "")
+            lastAutoRefreshResult = o.optString("lastAutoRefreshResult", ""),
+            chainProxies = chains
         )
     }
 }

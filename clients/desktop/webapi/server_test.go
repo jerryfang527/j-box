@@ -961,3 +961,94 @@ func asTestString(v any) string {
 	s, _ := v.(string)
 	return s
 }
+
+func TestUnlockSnapshots(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+
+	// Without an active profile the endpoint answers an empty object, never null.
+	rec, body := do(t, srv, "GET", "/api/unlock-snapshots", "")
+	if rec.Code != 200 {
+		t.Fatalf("unlock-snapshots: got %d", rec.Code)
+	}
+	if len(body) != 0 {
+		t.Errorf("expected empty object, got %v", body)
+	}
+
+	// Import a backup carrying unlock snapshots, then confirm they surface
+	// keyed by node tag.
+	backup := `{
+		"format":"jbox-backup","version":1,
+		"profile":{"kernel":"sing-box"},
+		"subscriptions":[{"id":"s1","name":"Sub"}],
+		"nodes":[{"id":"n1","subId":"s1","name":"HK-01","tag":"HK-01","protocol":"ss","server":"hk.example.com","port":443}],
+		"groups":[{"id":"g1","name":"Proxy","type":"selector","members":["HK-01"]}],
+		"unlockSnapshots":{"HK-01":[{"platform":"netflix","status":"unlocked","region":"US","checkedAt":"2026-12-19T00:00:00Z"}]}
+	}`
+	rec, _ = do(t, srv, "POST", "/api/profiles/import", backup)
+	if rec.Code != 200 {
+		t.Fatalf("import unlock fixture: got %d body %s", rec.Code, rec.Body.String())
+	}
+
+	rec, body = do(t, srv, "GET", "/api/unlock-snapshots", "")
+	if rec.Code != 200 {
+		t.Fatalf("unlock-snapshots after import: got %d", rec.Code)
+	}
+	hk, ok := body["HK-01"].([]any)
+	if !ok || len(hk) != 1 {
+		t.Fatalf("unlock-snapshots HK-01 = %v", body)
+	}
+	badge := hk[0].(map[string]any)
+	if badge["platform"] != "netflix" || badge["status"] != "unlocked" || badge["region"] != "US" {
+		t.Errorf("badge = %v", badge)
+	}
+}
+
+func TestChainProxyPrefs(t *testing.T) {
+	srv, st, _ := newTestServer(t)
+
+	// A valid chain is persisted with an assigned ID.
+	putBody := `{"chainProxies":[{"name":"HK→US","frontTag":"HK-01","landingTag":"US-01","enabled":true}]}`
+	rec, body := do(t, srv, "PUT", "/api/prefs", putBody)
+	if rec.Code != 200 {
+		t.Fatalf("chainProxies PUT: got %d body %s", rec.Code, rec.Body.String())
+	}
+	prefs := body["prefs"].(map[string]any)
+	chains, ok := prefs["chainProxies"].([]any)
+	if !ok || len(chains) != 1 {
+		t.Fatalf("chainProxies = %v, want 1 entry", prefs["chainProxies"])
+	}
+	first := chains[0].(map[string]any)
+	if first["frontTag"] != "HK-01" || first["landingTag"] != "US-01" || first["enabled"] != true {
+		t.Errorf("chain[0] = %v", first)
+	}
+	if id, _ := first["id"].(string); id == "" {
+		t.Errorf("chain[0].id not assigned: %v", first)
+	}
+	if got := st.GetPrefs().ChainProxies; len(got) != 1 || got[0].ID == "" {
+		t.Errorf("chainProxies not persisted with IDs: %+v", got)
+	}
+
+	// Self-loop (front == landing) is rejected with 400.
+	rec, _ = do(t, srv, "PUT", "/api/prefs", `{"chainProxies":[{"frontTag":"A","landingTag":"A","enabled":true}]}`)
+	if rec.Code != 400 {
+		t.Errorf("self-loop: got %d, want 400", rec.Code)
+	}
+
+	// A cycle (A→B→A) is rejected with 400.
+	rec, _ = do(t, srv, "PUT", "/api/prefs",
+		`{"chainProxies":[{"frontTag":"A","landingTag":"B","enabled":true},{"frontTag":"B","landingTag":"A","enabled":true}]}`)
+	if rec.Code != 400 {
+		t.Errorf("cycle: got %d, want 400", rec.Code)
+	}
+
+	// Empty frontTag on an enabled chain is rejected with 400.
+	rec, _ = do(t, srv, "PUT", "/api/prefs", `{"chainProxies":[{"frontTag":"","landingTag":"A","enabled":true}]}`)
+	if rec.Code != 400 {
+		t.Errorf("empty frontTag: got %d, want 400", rec.Code)
+	}
+
+	// A rejected request must not clobber the previously saved chain list.
+	if got := st.GetPrefs().ChainProxies; len(got) != 1 || got[0].FrontTag != "HK-01" {
+		t.Errorf("rejected chain request mutated stored list: %+v", got)
+	}
+}

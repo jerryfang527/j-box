@@ -47,6 +47,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.jbox.client.core.AndroidSettings
+import io.jbox.client.core.UnlockPlatform
 import io.jbox.client.ui.MainUiState
 import io.jbox.client.ui.theme.GlassCard
 import io.jbox.client.ui.theme.JBoxPalette
@@ -54,6 +55,25 @@ import io.jbox.client.ui.theme.LocalJBoxStrings
 import io.jbox.client.ui.theme.PillSegmentedControl
 import io.jbox.client.vpn.VpnRuntimeState
 import io.jbox.client.vpn.VpnStatus
+
+/** 按已解锁平台筛选节点的横滑 Chip。 */
+@Composable
+private fun UnlockFilterChip(label: String, active: Boolean, onClick: () -> Unit) {
+    Surface(
+        shape = CircleShape,
+        color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        modifier = Modifier.clickable(onClick = onClick)
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (active) Color.White else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+        )
+    }
+}
 
 @Composable
 fun ProxiesScreen(
@@ -69,6 +89,8 @@ fun ProxiesScreen(
 ) {
     var subTab by rememberSaveable { mutableIntStateOf(0) } // 0=分流节点, 1=规则, 2=DNS
     var selectedGroupName by rememberSaveable { mutableStateOf("") }
+    // "" = 全部; otherwise an UnlockPlatform id. Survives recomposition, not process death.
+    var unlockFilter by rememberSaveable { mutableStateOf("") }
     val strings = LocalJBoxStrings.current
     val currentGroup = ui.groups.firstOrNull { it.name == selectedGroupName } ?: ui.groups.firstOrNull()
 
@@ -157,6 +179,27 @@ fun ProxiesScreen(
                         }
                     }
 
+                    // 解锁平台筛选横滑 Chips
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        item(key = "unlock:all") {
+                            UnlockFilterChip(
+                                label = strings.unlockFilterAll,
+                                active = unlockFilter == "",
+                                onClick = { unlockFilter = "" }
+                            )
+                        }
+                        items(UnlockPlatform.entries, key = { "unlock:" + it.id }) { platform ->
+                            UnlockFilterChip(
+                                label = platform.displayName,
+                                active = unlockFilter == platform.id,
+                                onClick = { unlockFilter = if (unlockFilter == platform.id) "" else platform.id }
+                            )
+                        }
+                    }
+
                     if (currentGroup != null) {
                         Text(
                             text = strings.proxiesGroupLine(currentGroup.type, currentGroup.now),
@@ -164,11 +207,25 @@ fun ProxiesScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp)
                         )
+                        // Filter keeps the list order; nodes without a badge for the platform drop out.
+                        val visibleNodes = currentGroup.all.filter { node ->
+                            unlockFilter == "" ||
+                                UnlockPlatform.best(ui.unlockSnapshots[node].orEmpty(), UnlockPlatform.fromId(unlockFilter) ?: return@filter true) != null
+                        }
+                        if (visibleNodes.isEmpty()) {
+                            Text(
+                                text = strings.unlockFilterEmpty,
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp)
+                            )
+                        }
                         LazyColumn(
                             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 110.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            items(currentGroup.all, key = { "${currentGroup.name}:$it" }) { node ->
+                            items(visibleNodes, key = { "${currentGroup.name}:$it" }) { node ->
+                                val unlockBadges = ui.unlockSnapshots[node].orEmpty()
                                 val isSelected = node == currentGroup.now
                                 val delayMs = currentGroup.delays[node] ?: 0
                                 val hist = ui.delayHistory[node].orEmpty()
@@ -200,6 +257,34 @@ fun ProxiesScreen(
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
+                                            if (unlockBadges.isNotEmpty()) {
+                                                Spacer(Modifier.height(4.dp))
+                                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                    for (platform in UnlockPlatform.entries) {
+                                                        val badge = UnlockPlatform.best(unlockBadges, platform) ?: continue
+                                                        val unlocked = badge.status == "unlocked"
+                                                        Surface(
+                                                            shape = RoundedCornerShape(5.dp),
+                                                            color = platform.color.copy(alpha = if (unlocked) 0.22f else 0.10f),
+                                                            border = BorderStroke(
+                                                                1.dp,
+                                                                platform.color.copy(alpha = if (unlocked) 0.9f else 0.45f)
+                                                            )
+                                                        ) {
+                                                            Text(
+                                                                // e.g. "NF US" (unlocked with region), "GPT" , "D+~" (restricted)
+                                                                text = platform.short +
+                                                                    (if (unlocked) badge.region.take(2).uppercase() else "~"),
+                                                                fontSize = 10.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                color = if (unlocked) platform.color else platform.color.copy(alpha = 0.7f),
+                                                                lineHeight = 12.sp,
+                                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             if (hist.isNotEmpty()) {
                                                 Spacer(Modifier.height(2.dp))
                                                 Text(

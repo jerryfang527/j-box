@@ -1,5 +1,7 @@
 package io.jbox.client.core
 
+import androidx.compose.ui.graphics.Color
+
 data class ProfileSummary(
     val id: String,
     val name: String,
@@ -88,3 +90,42 @@ data class LocalRefreshResult(
     val refreshedNodes: Int = 0,
     val errors: Map<String, String> = emptyMap()
 )
+
+/** One streaming-unlock result of a node, as synced in the bundle's unlockSnapshots. */
+data class NodeUnlockBadge(
+    val platform: String,
+    val status: String,   // "unlocked" | "restricted" | "blocked"
+    val region: String = "",
+    val checkedAt: String = ""
+)
+
+/** One device-local proxy chain: traffic for [landingTag] first goes through [frontTag]. */
+data class ChainProxyRule(
+    val id: String,
+    val name: String,
+    val frontTag: String,
+    val landingTag: String,
+    val enabled: Boolean
+)
+
+/** Unlock platforms shown as filter chips / badges, in display order. */
+enum class UnlockPlatform(val id: String, val short: String, val displayName: String, val color: Color) {
+    NETFLIX("netflix", "NF", "Netflix", Color(0xFFE50914)),
+    CHATGPT("chatgpt", "GPT", "ChatGPT", Color(0xFF10A37F)),
+    GEMINI("gemini", "GM", "Gemini", Color(0xFF4285F4)),
+    CLAUDE("claude", "CL", "Claude", Color(0xFFD97757)),
+    DISNEY("disney", "D+", "Disney+", Color(0xFF0E47BA)),
+    YOUTUBE("youtube", "YT", "YouTube", Color(0xFFFF0000)),
+    TIKTOK("tiktok", "TT", "TikTok", Color(0xFF00F2EA));
+
+    companion object {
+        private val byId = entries.associateBy { it.id }
+
+        fun fromId(id: String): UnlockPlatform? = byId[id.trim().lowercase()]
+
+        /** The best badge for [platform] on a node: unlocked > restricted > none. */
+        fun best(badges: List<NodeUnlockBadge>, platform: UnlockPlatform): NodeUnlockBadge? =
+            badges.filter { it.platform.equals(platform.id, ignoreCase = true) }
+                .minByOrNull { if (it.status == "unlocked") 0 else 1 }
+    }
+}

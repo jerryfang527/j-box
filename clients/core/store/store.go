@@ -93,6 +93,32 @@ type CustomRule struct {
 	Remark string `json:"remark,omitempty"`
 }
 
+// ChainProxy is one entry in a proxy chaining sequence: traffic lands on the
+// node identified by LandingTag and is first passed through the node/outbound
+// identified by FrontTag. Enabled selects whether the hop is applied when the
+// client config is generated.
+type ChainProxy struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	FrontTag   string `json:"frontTag"`
+	LandingTag string `json:"landingTag"`
+	Enabled    bool   `json:"enabled"`
+}
+
+// enabledChains returns the chain entries with Enabled set to true.
+func (p Preferences) enabledChains() []ChainProxy {
+	if len(p.ChainProxies) == 0 {
+		return nil
+	}
+	out := make([]ChainProxy, 0, len(p.ChainProxies))
+	for _, c := range p.ChainProxies {
+		if c.Enabled {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 // Preferences holds client-wide settings persisted to prefs.json.
 type Preferences struct {
 	ActiveProfileID  string   `json:"activeProfileId"`
@@ -138,6 +164,9 @@ type Preferences struct {
 	// AppsList uses the proxy) or "exclude" (AppsList always goes direct).
 	AppsMode string   `json:"appsMode,omitempty"`
 	AppsList []string `json:"appsList,omitempty"`
+	// ChainProxies defines a sequence of proxy hops: front hop -> landing hop.
+	// Each chain entry has a FrontTag (prepend proxy) and LandingTag (target proxy).
+	ChainProxies []ChainProxy `json:"chainProxies,omitempty"`
 }
 
 // Store is a JSON-file backed client store. It is safe for concurrent use.
@@ -275,6 +304,11 @@ func normalizePrefs(p Preferences) Preferences {
 		p.AppsMode = AppsModeAll
 	}
 	p.AppsList = normalizeAppsList(p.AppsList)
+	// Deep-copy the chain slice so the normalized result never aliases the
+	// caller's backing array (nil stays nil to match DefaultPreferences).
+	if p.ChainProxies != nil {
+		p.ChainProxies = append([]ChainProxy{}, p.ChainProxies...)
+	}
 	return p
 }
 
@@ -321,6 +355,9 @@ func (s *Store) GetPrefs() Preferences {
 	}
 	if s.prefs.AppsList != nil {
 		out.AppsList = append([]string{}, s.prefs.AppsList...)
+	}
+	if s.prefs.ChainProxies != nil {
+		out.ChainProxies = append([]ChainProxy{}, s.prefs.ChainProxies...)
 	}
 	return out
 }

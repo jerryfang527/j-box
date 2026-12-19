@@ -179,6 +179,33 @@ object JBoxCoreBridge {
         )
     }
 
+    /**
+     * Unlock snapshot map (node name → badges) of [profileId], or of the active profile when
+     * empty. Empty when the profile has none; failures resolve to an empty map (badges are
+     * informational and must never block the node list).
+     */
+    suspend fun loadUnlockSnapshots(context: Context, profileId: String = ""): Map<String, List<NodeUnlockBadge>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val o = JSONObject(ensureInitialized(context).getUnlockSnapshotsJSON(profileId))
+                val out = LinkedHashMap<String, List<NodeUnlockBadge>>()
+                for (nodeTag in o.keys()) {
+                    val arr = o.optJSONArray(nodeTag) ?: continue
+                    val badges = (0 until arr.length()).mapNotNull { i ->
+                        val b = arr.optJSONObject(i) ?: return@mapNotNull null
+                        NodeUnlockBadge(
+                            platform = b.optString("platform"),
+                            status = b.optString("status"),
+                            region = b.optString("region").trim(),
+                            checkedAt = b.optString("checkedAt")
+                        )
+                    }.filter { it.platform.isNotBlank() && it.status.isNotBlank() }
+                    if (badges.isNotEmpty()) out[nodeTag] = badges
+                }
+                out
+            }.getOrDefault(emptyMap())
+        }
+
     suspend fun selectProfile(context: Context, profileId: String) = withContext(Dispatchers.IO) {
         ensureInitialized(context).selectProfile(profileId)
     }

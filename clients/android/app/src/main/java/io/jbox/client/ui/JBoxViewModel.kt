@@ -10,10 +10,12 @@ import io.jbox.client.core.ActiveConnectionInfo
 import io.jbox.client.core.AndroidSettings
 import io.jbox.client.core.AndroidSettingsStore
 import io.jbox.client.core.ClashApiClient
+import io.jbox.client.core.ChainProxyRule
 import io.jbox.client.core.ClientPrefs
 import io.jbox.client.core.CustomRule
 import io.jbox.client.core.JBoxCoreBridge
 import io.jbox.client.core.LocalRefreshResult
+import io.jbox.client.core.NodeUnlockBadge
 import io.jbox.client.core.ProfileSummary
 import io.jbox.client.core.ProxyGroupInfo
 import io.jbox.client.core.RouteDiagnostics
@@ -71,7 +73,9 @@ data class MainUiState(
     val pendingPairLink: String? = null,
     val availableUpdate: UpdateInfo? = null,
     val updateDownloading: Boolean = false,
-    val updateProgress: Int = 0
+    val updateProgress: Int = 0,
+    /** Active profile's unlock snapshot: node name → badges (last sync only). */
+    val unlockSnapshots: Map<String, List<NodeUnlockBadge>> = emptyMap()
 )
 
 class JBoxViewModel(application: Application) : AndroidViewModel(application) {
@@ -145,7 +149,15 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
                 val profiles = JBoxCoreBridge.listProfiles(app)
                 val prefs = JBoxCoreBridge.getPrefs(app)
                 val settings = AndroidSettingsStore.load(app)
-                _ui.value = _ui.value.copy(profiles = profiles, prefs = prefs, settings = settings)
+                // Snapshot belongs to the profile that is active right now; a stale map from
+                // another profile would put wrong badges on same-named nodes.
+                val snapshots = JBoxCoreBridge.loadUnlockSnapshots(app, prefs.activeProfileId)
+                _ui.value = _ui.value.copy(
+                    profiles = profiles,
+                    prefs = prefs,
+                    settings = settings,
+                    unlockSnapshots = snapshots
+                )
             }.onSuccess {
                 loadSubscriptions()
             }.onFailure {
@@ -215,7 +227,8 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
                 prev.selectedApps != next.selectedApps ||
                 prev.wifiPauseEnabled != next.wifiPauseEnabled ||
                 prev.pauseWifiSsids != next.pauseWifiSsids ||
-                prev.customRules != next.customRules
+                prev.customRules != next.customRules ||
+                prev.chainProxies != next.chainProxies
             if (vpnChanged) {
                 showToast(strings.toastSavedReconnect)
             }
@@ -238,6 +251,68 @@ class JBoxViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteCustomRule(id: String) {
         updateSettings { it.copy(customRules = it.customRules.filterNot { r -> r.id == id }) }
+    }
+
+    fun addChainProxy(name: String, frontTag: String, landingTag: String) {
+        val front = frontTag.trim()
+        val landing = landingTag.trim()
+        if (front.isEmpty() || landing.isEmpty()) {
+            showToast(strings.toastChainTagsRequired)
+            return
+        }
+        if (front == landing) {
+            showToast(strings.toastChainSameNode)
+            return
+        }
+        // The core rejects cycles, so reject here as well instead of letting the next
+        // connect fail on a config build error.
+        val existing = AndroidSettingsStore.load(app).chainProxies.filter { it.enabled }
+        if (wouldFormCycle(existing, front, landing)) {
+            showToast(strings.toastChainCycle)
+            return
+        }
+        val rule = ChainProxyRule(
+            id = UUID.randomUUID().toString(),
+            name = name.trim(),
+            frontTag = front,
+            landingTag = landing,
+            enabled = true
+        )
+        applySettings(silentWhenConnected = false) { it.copy(chainProxies = it.chainProxies + rule) }
+        showToast(strings.toastChainAdded)
+    }
+
+    fun toggleChainProxy(id: String, enabled: Boolean) {
+        // Enabling a hop can close a loop with another enabled hop (A→B, then B→A).
+        if (enabled) {
+            val others = AndroidSettingsStore.load(app).chainProxies.filter { it.enabled && it.id != id }
+            val target = AndroidSettingsStore.load(app).chainProxies.firstOrNull { it.id == id }
+            if (target != null && wouldFormCycle(others, target.frontTag, target.landingTag)) {
+                showToast(strings.toastChainCycle)
+                return
+            }
+        }
+        updateSettings { s ->
+            s.copy(chainProxies = s.chainProxies.map { if (it.id == id) it.copy(enabled = enabled) else it })
+        }
+    }
+
+    fun deleteChainProxy(id: String) {
+        updateSettings { s -> s.copy(chainProxies = s.chainProxies.filterNot { it.id == id }) }
+    }
+
+    /** True when adding the hop front→landing closes a loop through the already enabled hops. */
+    private fun wouldFormCycle(enabled: List<ChainProxyRule>, front: String, landing: String): Boolean {
+        val next = HashMap<String, String>()
+        for (c in enabled) next[c.frontTag] = c.landingTag
+        var cur: String? = landing
+        var steps = 0
+        while (cur != null && steps <= next.size + 1) {
+            if (cur == front) return true
+            cur = next[cur]
+            steps++
+        }
+        return false
     }
 
     fun loadInstalledApps(force: Boolean = false) {

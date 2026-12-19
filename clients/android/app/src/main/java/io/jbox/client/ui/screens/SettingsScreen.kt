@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -92,6 +93,7 @@ import io.jbox.client.ui.theme.EmeraldSwitch
 import io.jbox.client.ui.theme.GlassCard
 import io.jbox.client.ui.theme.JBoxPalette
 import io.jbox.client.ui.theme.LocalJBoxStrings
+import io.jbox.client.ui.theme.JBoxStrings
 import io.jbox.client.ui.theme.PillSegmentedControl
 import io.jbox.client.vpn.VpnRuntimeState
 import io.jbox.client.vpn.VpnStatus
@@ -115,6 +117,9 @@ fun SettingsScreen(
     onSyncProfile: (String) -> Unit,
     onDeleteProfile: (String) -> Unit,
     onUpdateSettings: ((AndroidSettings) -> AndroidSettings) -> Unit,
+    onAddChainProxy: (String, String, String) -> Unit,
+    onToggleChainProxy: (String, Boolean) -> Unit,
+    onDeleteChainProxy: (String) -> Unit,
     onLoadInstalledApps: () -> Unit,
     onClearPendingPairLink: () -> Unit,
     onCheckUpdates: () -> Unit,
@@ -254,6 +259,9 @@ fun SettingsScreen(
                     }
                     onUpdateSettings(tf)
                 },
+                onAddChainProxy = onAddChainProxy,
+                onToggleChainProxy = onToggleChainProxy,
+                onDeleteChainProxy = onDeleteChainProxy,
                 onOpenWifiManager = { showWifiDialog = true },
                 onOpenAppPicker = {
                     onLoadInstalledApps()
@@ -446,6 +454,9 @@ private fun ConfigTabContent(
     onToggleSubscription: (String, Boolean) -> Unit,
     onRefreshLocalSub: (String) -> Unit,
     onUpdateSettings: ((AndroidSettings) -> AndroidSettings) -> Unit,
+    onAddChainProxy: (String, String, String) -> Unit,
+    onToggleChainProxy: (String, Boolean) -> Unit,
+    onDeleteChainProxy: (String) -> Unit,
     onOpenWifiManager: () -> Unit,
     onOpenAppPicker: () -> Unit,
     onOpenSystemSettings: () -> Unit
@@ -766,7 +777,194 @@ private fun ConfigTabContent(
                 }
             }
         }
+
+        // Card 5: 链式代理（前置 → 落地）
+        item {
+            var showChainDialog by remember { mutableStateOf(false) }
+            val allNodes = remember(ui.groups) { ui.groups.flatMap { it.all }.distinct().sorted() }
+            GlassCard {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = strings.chainTitle,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = strings.chainSubtitle,
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    if (ui.settings.chainProxies.isEmpty()) {
+                        Text(
+                            text = strings.chainEmpty,
+                            fontSize = 14.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 6.dp)
+                        )
+                    }
+                    ui.settings.chainProxies.forEachIndexed { idx, chain ->
+                        if (idx > 0) {
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+                                modifier = Modifier.padding(vertical = 8.dp)
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = chain.name.ifBlank { chain.frontTag + " → " + chain.landingTag },
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = chain.frontTag + " → " + chain.landingTag,
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = if (chain.enabled) strings.chainEnabled else strings.chainDisabled,
+                                fontSize = 12.sp,
+                                color = if (chain.enabled) JBoxPalette.Emerald else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            EmeraldSwitch(
+                                checked = chain.enabled,
+                                onCheckedChange = { on -> onToggleChainProxy(chain.id, on) }
+                            )
+                            IconButton(onClick = { onDeleteChainProxy(chain.id) }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Delete,
+                                    contentDescription = strings.delete,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Button(onClick = { showChainDialog = true }) {
+                        Icon(imageVector = Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(strings.chainAddButton)
+                    }
+                }
+            }
+            if (showChainDialog) {
+                ChainProxyDialog(
+                    strings = strings,
+                    candidates = allNodes,
+                    onDismiss = { showChainDialog = false },
+                    onConfirm = { name, front, landing ->
+                        onAddChainProxy(name, front, landing)
+                        showChainDialog = false
+                    }
+                )
+            }
+        }
     }
+}
+
+/** Add-chain dialog: optional name + front / landing node names, with suggestions from the live node list. */
+@Composable
+private fun ChainProxyDialog(
+    strings: JBoxStrings,
+    candidates: List<String>,
+    onDismiss: () -> Unit,
+    onConfirm: (name: String, front: String, landing: String) -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+    var front by remember { mutableStateOf("") }
+    var landing by remember { mutableStateOf("") }
+
+    @Composable
+    fun NodeField(label: String, value: String, onChange: (String) -> Unit, exclude: String) {
+        // Node names are free text; suggestions only narrow the typing (max 2 rows of 3).
+        val matches = candidates
+            .filter { it != exclude && (value.isBlank() || it.contains(value, ignoreCase = true)) }
+            .take(6)
+        Column(modifier = Modifier.padding(bottom = 16.dp)) {
+            OutlinedTextField(
+                value = value,
+                onValueChange = onChange,
+                label = { Text(label) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (matches.isNotEmpty()) {
+                Text(
+                    text = strings.chainNodeHint,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 6.dp)
+                )
+                for (row in matches.chunked(3)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(top = 4.dp)
+                    ) {
+                        for (node in row) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier.clickable { onChange(node) }
+                            ) {
+                                Text(
+                                    text = node,
+                                    fontSize = 12.sp,
+                                    color = JBoxPalette.AccentBlue,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .widthIn(max = 100.dp)
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(strings.chainTitle) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text(strings.chainNameLabel) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                NodeField(strings.chainFrontLabel, front, { front = it }, landing)
+                NodeField(strings.chainLandingLabel, landing, { landing = it }, front)
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = front.isNotBlank() && landing.isNotBlank(),
+                onClick = { onConfirm(name, front.trim(), landing.trim()) }
+            ) { Text(strings.add) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(strings.cancel) } }
+    )
 }
 
 @Composable

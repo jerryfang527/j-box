@@ -7,6 +7,7 @@
  */
 
 import type {
+  ChainProxy,
   Connection,
   ConnectionsResponse,
   CustomRule,
@@ -15,6 +16,7 @@ import type {
   DirectDnsMode,
   InstalledApp,
   LocalRefreshReport,
+  NodeUnlockBadge,
   Preferences,
   ProxiesResponse,
   ProxyInfo,
@@ -501,11 +503,27 @@ export function normalizePrefs(raw: unknown): Preferences {
     googleCnRewrite: asBool(pick(p, ['googleCnRewrite']), false),
     appsMode: normalizeAppsMode(asString(pick(p, ['appsMode']), 'all')),
     appsList: asStringArray(pick(p, ['appsList'], [])),
+    chainProxies: asChainProxies(pick(p, ['chainProxies'], [])),
   }
 }
 
 function normalizeAppsMode(value: string): Preferences['appsMode'] {
   return value === 'include' || value === 'exclude' ? value : 'all'
+}
+
+/** Parse the chainProxies array from a preferences payload. */
+function asChainProxies(value: unknown): ChainProxy[] {
+  if (!Array.isArray(value)) return []
+  return value.map((item) => {
+    const c = asRecord(item)
+    return {
+      id: asString(c.id),
+      name: asString(c.name),
+      frontTag: asString(c.frontTag),
+      landingTag: asString(c.landingTag),
+      enabled: asBool(c.enabled, false),
+    }
+  })
 }
 
 /** Parse the customRules array from a preferences payload. */
@@ -616,6 +634,32 @@ export async function getProxies(): Promise<ProxiesResponse> {
     if (typeof v === 'string' && v) groupModes[k] = v
   }
   return { proxies, groupModes }
+}
+
+/**
+ * Fetch the node unlock ledger, keyed by node tag, from
+ * GET /api/unlock-snapshots. The backend returns a bare object
+ * `{ "<nodeTag>": [{ platform, status, region, checkedAt }] }`.
+ */
+export async function getUnlockSnapshots(): Promise<Record<string, NodeUnlockBadge[]>> {
+  const raw = await get<unknown>('/unlock-snapshots')
+  const rec = asRecord(raw)
+  const out: Record<string, NodeUnlockBadge[]> = {}
+  for (const [tag, value] of Object.entries(rec)) {
+    if (!Array.isArray(value)) continue
+    out[tag] = value.map((item) => {
+      const b = asRecord(item)
+      const region = asString(b.region)
+      const checkedAt = asString(b.checkedAt)
+      return {
+        platform: asString(b.platform),
+        status: asString(b.status),
+        region: region || undefined,
+        checkedAt: checkedAt || undefined,
+      }
+    })
+  }
+  return out
 }
 
 export async function updateGroupMode(

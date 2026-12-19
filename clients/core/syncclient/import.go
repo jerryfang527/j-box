@@ -20,18 +20,19 @@ var ErrNoNodesInBackup = errors.New("导出的配置文件中不含节点，请�
 // backupEnvelope mirrors the JSON emitted by GET /api/jbox/backup on the
 // J-Box panel as well as a direct ClientSyncBundle payload.
 type backupEnvelope struct {
-	Format        string                 `json:"format"`
-	Version       int                    `json:"version"`
-	SchemaVersion int                    `json:"schemaVersion"`
-	ExportedAt    string                 `json:"exportedAt"`
-	RouterID      string                 `json:"routerId"`
-	RouterName    string                 `json:"routerName"`
-	Profile       json.RawMessage        `json:"profile"`
-	Storage       map[string]string      `json:"storage"`
-	Selections    map[string]string      `json:"selections"`
-	Subscriptions []storage.Subscription `json:"subscriptions"`
-	Nodes         []storage.Node         `json:"nodes"`
-	Groups        []json.RawMessage      `json:"groups"`
+	Format          string                                 `json:"format"`
+	Version         int                                    `json:"version"`
+	SchemaVersion   int                                    `json:"schemaVersion"`
+	ExportedAt      string                                 `json:"exportedAt"`
+	RouterID        string                                 `json:"routerId"`
+	RouterName      string                                 `json:"routerName"`
+	Profile         json.RawMessage                        `json:"profile"`
+	Storage         map[string]string                      `json:"storage"`
+	Selections      map[string]string                      `json:"selections"`
+	Subscriptions   []storage.Subscription                 `json:"subscriptions"`
+	Nodes           []storage.Node                         `json:"nodes"`
+	Groups          []json.RawMessage                      `json:"groups"`
+	UnlockSnapshots map[string][]collector.NodeUnlockBadge `json:"unlockSnapshots,omitempty"`
 }
 
 // ParseOfflineBundle converts either a J-Box panel backup JSON
@@ -102,15 +103,16 @@ func ParseOfflineBundle(data []byte) (*collector.ClientSyncBundle, error) {
 	}
 
 	return &collector.ClientSyncBundle{
-		SchemaVersion: schemaVer,
-		ExportedAt:    exportedAt,
-		RouterID:      routerID,
-		RouterName:    routerName,
-		Profile:       prof,
-		Selections:    selections,
-		Subscriptions: subs,
-		Nodes:         env.Nodes,
-		Groups:        groups,
+		SchemaVersion:   schemaVer,
+		ExportedAt:      exportedAt,
+		RouterID:        routerID,
+		RouterName:      routerName,
+		Profile:         prof,
+		Selections:      selections,
+		Subscriptions:   subs,
+		Nodes:           env.Nodes,
+		Groups:          groups,
+		UnlockSnapshots: env.UnlockSnapshots,
 	}, nil
 }
 

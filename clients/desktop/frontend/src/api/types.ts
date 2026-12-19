@@ -89,6 +89,23 @@ export interface CustomRule {
   remark?: string
 }
 
+/** One entry in a proxy chaining sequence (front hop → landing hop). */
+export interface ChainProxy {
+  id: string
+  name: string
+  frontTag: string
+  landingTag: string
+  enabled: boolean
+}
+
+/** A single node's unlock badge for one platform (from GET /api/unlock-snapshots). */
+export interface NodeUnlockBadge {
+  platform: string
+  status: string
+  region?: string
+  checkedAt?: string
+}
+
 /** Client-wide preferences. */
 export interface Preferences {
   activeProfileId: string
@@ -124,6 +141,8 @@ export interface Preferences {
   googleCnRewrite: boolean
   appsMode: 'all' | 'include' | 'exclude'
   appsList: string[]
+  /** v0.1.518 Wave B (third tier): proxy chaining. */
+  chainProxies: ChainProxy[]
 }
 
 /** One subscription inside a profile's bundle (from /api/profiles/{id}/subscriptions). */

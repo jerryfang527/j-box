@@ -310,6 +310,7 @@ func (c *Controller) buildOptions(prefs store.Preferences) configgen.BuildOption
 		AppsMode:         prefs.AppsMode,
 		AppsList:         prefs.AppsList,
 		GoogleCnRewrite:  prefs.GoogleCnRewrite,
+		ChainProxies:     prefs.ChainProxies,
 	}
 	if prefs.GoogleCnRewrite && c.googleCnServer != nil {
 		opts.GoogleCnDNSAddr = c.googleCnServer.Addr()
@@ -594,6 +595,26 @@ func (c *Controller) DNSSettings() DNSSettings {
 	if profile, ok := c.st.ActiveProfile(); ok && profile.Bundle != nil {
 		out.RouterDirectDNS = profile.Bundle.Profile.DirectDNS
 		out.RouterProxyDNS = profile.Bundle.Profile.ProxyDNS
+	}
+	return out
+}
+
+// UnlockSnapshots returns a deep copy of the active profile's node unlock
+// badges keyed by node tag. It always returns a non-nil map, even when there
+// is no active profile or the bundle carries no snapshots, so callers can
+// range over it without nil checks.
+func (c *Controller) UnlockSnapshots() map[string][]collector.NodeUnlockBadge {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := map[string][]collector.NodeUnlockBadge{}
+	profile, ok := c.st.ActiveProfile()
+	if !ok || profile.Bundle == nil {
+		return out
+	}
+	for tag, badges := range profile.Bundle.UnlockSnapshots {
+		cp := make([]collector.NodeUnlockBadge, len(badges))
+		copy(cp, badges)
+		out[tag] = cp
 	}
 	return out
 }

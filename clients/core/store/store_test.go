@@ -291,6 +291,46 @@ func TestCustomRulesRoundTrip(t *testing.T) {
 	}
 }
 
+func TestChainProxiesRoundTripAndDeepCopy(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	p := s.GetPrefs()
+	p.ChainProxies = []ChainProxy{
+		{ID: "c1", Name: "HK 前置", FrontTag: "HK-01", LandingTag: "SG-02", Enabled: true},
+		{ID: "c2", Name: "JP 前置", FrontTag: "JP-03", LandingTag: "US-04", Enabled: false},
+	}
+	if err := s.SavePrefs(p); err != nil {
+		t.Fatalf("SavePrefs: %v", err)
+	}
+
+	// Persistence across reopen.
+	s2, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	got := s2.GetPrefs()
+	if len(got.ChainProxies) != 2 {
+		t.Fatalf("chainProxies round-trip = %#v", got.ChainProxies)
+	}
+	if !got.ChainProxies[0].Enabled || got.ChainProxies[0].FrontTag != "HK-01" || got.ChainProxies[0].LandingTag != "SG-02" {
+		t.Errorf("chainProxies[0] = %#v", got.ChainProxies[0])
+	}
+	// enabledChains only reports the enabled hop.
+	if ec := got.enabledChains(); len(ec) != 1 || ec[0].ID != "c1" {
+		t.Errorf("enabledChains = %#v", ec)
+	}
+
+	// GetPrefs must return a deep copy: mutating it must not affect the store.
+	got.ChainProxies[0].FrontTag = "MUTATED"
+	after := s2.GetPrefs()
+	if after.ChainProxies[0].FrontTag == "MUTATED" {
+		t.Error("GetPrefs returned a shared ChainProxies slice")
+	}
+}
+
 func TestAtomicWriteLeavesNoTempFiles(t *testing.T) {
 	dir := t.TempDir()
 	s, err := Open(dir)
