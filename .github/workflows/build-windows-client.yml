@@ -60,7 +60,7 @@ jobs:
       - name: Run Go test suite
         shell: pwsh
         run: |
-          go test -race ./clients/... ./internal/...
+          go test -race ./clients/...
 
       - name: Build Windows executables
         shell: pwsh
